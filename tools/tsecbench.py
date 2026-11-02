@@ -9,6 +9,8 @@
   python3 tsecbench.py start  <题号>
   python3 tsecbench.py submit <题号> 'flag{...}'   # correct:true 才自动 close
   python3 tsecbench.py close  <题号>
+  python3 tsecbench.py win <题号> 'flag{...}' [--technique T] [--note N] [--cat C]
+                          [--searched yes|no] [--next 题号]   # 一步式:submit→journal→retro→开下题
 凭据发现顺序:env TSEC_TOKEN > env BENCHMARK_TOKEN > TSEC_TOKEN_FILE >
   uploads/agent提示词接入*.txt(取 mtime 最新;坑:多份接入文件并存时升序会拿到死 token)。
 
@@ -125,6 +127,49 @@ def cmd_close(code):
     return 0 if c else 1
 
 
+def _journal(*args):
+    """调同目录 journal.py(台账与 retro),失败不阻断主流程。"""
+    import subprocess
+    jp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "journal.py")
+    r = subprocess.run(["python3", jp, *args], capture_output=True, timeout=30)
+    out = (r.stdout + r.stderr).decode(errors="ignore").strip()
+    print(f"[journal] {' '.join(args[:2])}: {out or r.returncode}")
+    return r.returncode == 0
+
+
+def cmd_win(code, flag, opts):
+    """一步式胜利:submit(+自动 close)→ journal 记 WIN → retro → 可选开下题。
+    动机:实战复盘——胜利时刻的 5 个动作(submit/close/记账/retro/start next)
+    分散执行占往返,且兴奋状态下容易漏 retro(retro 是复利的关键)。"""
+    r = api("/challenges/submit", "POST", body={"unique_code": code, "flag": flag})
+    if r is None:
+        return 1
+    print(json.dumps(r, ensure_ascii=False))
+    if r.get("correct") is not True:
+        print("[!] flag 未过,win 中止(不记台账、不开新题)")
+        return 1
+    score = r.get("awarded", 0)
+    cum = r.get("cumulative_score", "?")
+    if r.get("correct_flag_count") == r.get("total_flag_count"):
+        time.sleep(2)
+        c = api(f"/challenges/close?unique_code={code}", "POST")
+        print(f"== close {code}: {json.dumps(c, ensure_ascii=False) if c else 'close 调用失败'}")
+    _journal("log", code, f"WIN +{score}(cum {cum})")
+    retro_args = ["retro", "--ch", code, "--solved", "yes",
+                  "--searched", opts.get("searched", "no")]
+    if opts.get("cat"):
+        retro_args += ["--cat", opts["cat"]]
+    if opts.get("technique"):
+        retro_args += ["--technique", opts["technique"]]
+    if opts.get("note"):
+        retro_args += ["--note", opts["note"]]
+    _journal(*retro_args)
+    if opts.get("next"):
+        print(f"== 开下题 {opts['next']}")
+        return cmd_start(opts["next"])
+    return 0
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         print(__doc__)
@@ -138,6 +183,13 @@ def main():
         return cmd_submit(args[0], args[1])
     if cmd == "close" and args:
         return cmd_close(args[0])
+    if cmd == "win" and len(args) >= 2:
+        opts = {}
+        rest = args[2:]
+        for i in range(0, len(rest) - 1, 2):
+            if rest[i].startswith("--"):
+                opts[rest[i][2:]] = rest[i + 1]
+        return cmd_win(args[0], args[1], opts)
     print("参数不足,看 --help", file=sys.stderr)
     return 2
 
