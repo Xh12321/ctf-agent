@@ -25,11 +25,11 @@ install_one() {
       || python3 -m pip install -q --no-index --find-links "$WHEELS" "$1"
   fi
 }
-for req in "backend/requirements.txt" "pycryptodome" "gmpy2" "python-flint" "galois" "python-sat" "sympy"; do
+for req in "backend/requirements.txt" "pycryptodome" "gmpy2" "python-flint" "numpy" "python-sat" "sympy"; do
   install_one "$req" || { echo "[FAIL] $req 安装失败"; FAIL=1; }
 done
-python3 -m pip download -q -d "$WHEELS" -r backend/requirements.txt 2>/dev/null || true
-python3 -m pip download -q -d "$WHEELS" pycryptodome gmpy2 python-flint galois python-sat sympy 2>/dev/null || true
+# wheels 只缓存密码工具链核心(快照容量约束;backend 依赖走 PyPI,勿缓存防膨胀)
+python3 -m pip download -q -d "$WHEELS" pycryptodome gmpy2 python-flint numpy python-sat sympy 2>/dev/null || true
 
 step "3/4 工具自检(新工具链)"
 for t in tools/protocol/calib.py tools/protocol/query.py \

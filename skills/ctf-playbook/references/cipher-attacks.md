@@ -86,7 +86,8 @@
 - `cipherlab.py`(黑盒结构分析:分离性/块周期/掩码/仿射)、
   `spnkit.py`(AES 族常量指纹 + L∘F 查表攻击)、`challload.py`
   (chall.py 通用加载器 + 合成挑战生成)。
-- wheels 常备(bootstrap 自动装):gmpy2、python-flint、galois、
-  python-sat、sympy、z3-solver、pycryptodome、fpylll、numpy。
+- wheels 常备(bootstrap 自动装,~45M):gmpy2、python-flint、python-sat、
+  sympy、numpy、pycryptodome。galois/fpylll/z3-solver 网络可用时 PyPI
+  装(GF 线代 flint 已覆盖)。
 - SAT 兜底:小状态(≤6 轮)密码可直接 python-sat 建模爆破,差分/
   积分全灭时先试 SAT 再想花活。
