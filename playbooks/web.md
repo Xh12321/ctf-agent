@@ -33,24 +33,81 @@ payload 家族要求:每引擎至少存"探测串 + RCE 头 + 已知变体坑"
 (空格/大小写/引号转义),实测差异写注释。Java 系注意:`exec()` 吃
 String[] 才带参数;回显要 `Scanner/IOUtils` 读流,或直接 OOB(dns/curl)。
 
-## 2. 认证绕过模式
+## 2. 表达式注入(EL/受限上下文)—— 先测上下文能力,再选链
+
+适用:Bean Validation 消息模板、模板引擎、规则引擎等**把用户输入拼进表达式求值**
+的场景(常伴逐子串黑名单)。这类题的胜负手不在 payload 库,而在对"这个 EL 上下文
+到底允许什么"的快速测定与降级链选择。
+
+### 2.1 探针矩阵(一批打完,别逐个猜)
+| 探针 | 判定什么 |
+|---|---|
+| `${var.length()}`(任何"结果≠输入"的表达式) | EL 求值活/死——**唯一合法的判活探针** |
+| `${var}`(自指) | **零区分度,禁止用来判死活**:求值结果=输入本身,回显看似"原样未求值",曾据此误判 EL 关闭 |
+| `${Static.method()}`、`${new X()}` | 静态类/构造解析是否可用(标识符→ImportHandler 链) |
+| `${[var,var].size()}`、`not empty var`、`a mod b`/`a div b` | 字面量与运算符(数字/算术字符被禁时的替代) |
+| `${[].getClass()}`、`${[].getClass().getClass()}` | 根对象阶梯(见 2.2) |
+
+回显三态:**求值结果** / **字面量回显**(=该表达式求值抛异常,≠EL 被关闭!)/
+**403 或 WAF 页**(=输入过滤,另一层,先画黑名单)。生成器骨架见
+`tools/templates/el_inject_gen.py`(内置三态分类)。
+
+### 2.2 根对象阶梯(静态解析死时的降级链)
+变量(`validatedValue`/`formatter`…) → 字面量对象(`[]`/`{}`/`""`)→
+`.getClass()` → **`.getClass().getClass()` = java.lang.Class** → Class 的反射方法表。
+曾把探针输出里的 `class java.lang.Class` 一眼放过、转头钻 ModuleLayer 冷门图——
+**拿到任何对象先枚举它的方法表,再考虑新的可达性图**。
+
+### 2.3 核心规则:黑名单禁的是"拼写",不是"调用"
+- 方法名/类名/参数凡能经反射以**运行时构造的字符串**传入,禁词就只挡打字:
+  `[].getClass().getClass().getMethod(<"forName"运行时拼>, var.getClass())
+  .invoke(null, <"java.io.File"运行时拼>)` —— `for`/`java`/`Runtime` 被禁也不影响。
+- **手上有任意 Class 对象 = 手上有 forName(任意类)**;目标在 `java.*`(bootstrap
+  可见:File/Files/Path/ProcessBuilder…)时**不需要**应用 ClassLoader——别去找
+  LaunchedURLClassLoader,那是死路弯路。
+- 大小写敏感黑名单:数据段全大写(`FOR`/`JAVA`/`RUNTIME` 合法)+运行时
+  `toLowerCase()` 还原;混大小写方法名按段拼:`lower("GET")+"R"+lower("UNTIME")`。
+- 无数字字面量:整数用 `[[],[],…].size()`(n 个空列表);无引号:字符串全部从
+  输入自身数据段 `substring/concat/toLowerCase` 构造。
+- 直接 `.method()` 点调用不经过字符串,禁词管不着;只有做 **invoke/getMethod 参数**
+  时方法名才需要运行时构造(`.listFiles()` 直接打,`getMethod("listRoots")` 要拼)。
+
+### 2.4 框架行为是题眼 → 先拉精确版本反编译
+EL 上下文差异(哪些 resolver、ImportHandler、`new` 支持、变量表)逐版本变化,
+**版本号/CVE 记忆推理不可靠**:`bash tools/java_dep_decompile.sh <group:artifact:version>
+[类名ERE]` 一条命令看字节码。实证:Hibernate Validator 6.x 的 SimpleELContext resolver 链
+(无静态解析、`new` 走不通、方法分派活着)5 分钟定案,替代多轮猜测。
+注意:反编译结论要落 quirks.md(产品客观行为),题目特定解法不入仓。
+
+### 2.5 源码侦察:异常依赖 = 出题人意图标注
+扫 build.gradle/pom.xml 依赖表:**非常规依赖**(javassist/jaxb/script-engine/表达式库)
+= 出题人预留的攻击面标注。先枚举"它启用什么"(类加载/脚本执行/反射),再深入
+冷门可达性图——看见了却不当回事,等于丢分。
+
+## 3. 认证绕过模式
 - PHP/JS 松散比较:传 JSON `true` 而非字符串命中 `==` 分支;
 - 默认凭据 + 报错 oracle 探测(登录失败消息差异逐字段);
 - OTP/多因子:字段缺失时的默认值、数组传参覆盖;
 - JWT:alg 混淆(none/rs256→hs256)、双视图解析(头部/负载
   用不同解析器注册键)、`kid`/`jku`/`x5u` 注入、exp 类型混淆。
 
-## 3. 路径与代理
+## 4. 路径与代理
 - 反代归一化差异(编码/分号/双斜杠/大小写)绕路由 ACL;
 - 裸奔内部端口直连(5000/8000/9001 类);api/options 等未鉴权
   端点泄露 secret/命令。
 
-## 4. 反序列化/文件上传/RCE 杂项
+## 5. 反序列化/文件上传/RCE 杂项
 - 上传:.htaccess/apjc、扩展名双写、Content-Type 欺骗、
   zip slip;
 - Java:反序列化 gadget 头部(按版本回填);
 - 已知 CVE 组件:先指纹版本再查本地 payload 表,禁止现场全网搜。
 
-## 5. 纪律
+## 6. 纪律
 - 每个 payload 打之前**本地 curl 复现环境差异**(Host/端口/路径);
 - 回显型先验证探测串再上 RCE,盲型先搭外带回连或计时 oracle。
+- **表达式/对象图探索防兔子洞**:连续 3 次可达性尝试失败,强制回到
+  "已拥有对象清单"逐一枚举方法表(oracle 里可直接
+  `getDeclaredMethods()[k].toString()` 逐条打印,比猜记忆可靠);探针输出里
+  已返回的对象别只看一眼就翻篇。
+- 受限字符集 payload 必须走生成器(`tools/templates/el_inject_gen.py`):
+  手拼必错,且本地先过 WAF 断言再发。

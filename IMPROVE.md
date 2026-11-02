@@ -58,3 +58,10 @@ refactor_check 类脚本,验证记录在台账 infra 条目)。
 - [x] P6g 驱动脚本捕获规范:play模板默认合并stdout+stderr并打tag → ✅ tools/templates/procplay.py(双管道分收[out]/[err]、feed/drain、ProcLens绑定、SIGSTOP原子snap);自测:stderr分收+快照 PASS
 - [x] P6h dbg修pump_until参数类型校验(callable误传死锁);Go目标ptrace被SIGURG切断→sys_events支持信号pass-through,或文档明确Go优先/proc被动观测 → ✅ pump_until bytes校验(人话报错)+修出并修复真死锁:pump_until命中token未resume,sys_events的waitpid(0)永等;sys_events加pass_signals=(23,)转交SIGURG续流;文档注Go优先obs;echo/rpgo路径验证+selftest 3/3
 - [x] P6i 消歧/空解自检清单:空解→假设完备性重审(边界特例);多候选→最大一致性消歧;构造类攻击→先自造oracle端到端验证再上实题 → ✅ playbooks/README.md:空解自检清单8条(triage/IO定型/stderr/radar/三板斧/旧账/复杂度/最后才searched)+lineage纪律+radar·rev登记+工具联动
+
+## P7 表达式注入+取证流(2026-11-03 复盘,EL注入题/取证外传题证据链)
+- [x] P7a tools/pcap_extract.py——pcap/pcapng→HTTP 记录流:逐连接提取+(flow,seq)重传去重+IP总长裁剪+`--field`拼hex流+`--xor-key`解码+TSval单调性自动验序(乱序给锚点表)。证据:两个取证题各自手写解析器,g-39 元组二级排序 bug(同秒并列按 data 字符串重排)烧 2 轮才定位 → ✅ selftest(合成 pcapng:重传去重/字段序/XOR round-trip/经典 pcap 分支)+实战复验(对真实抓包一发出明文)
+- [x] P7b tools/java_dep_decompile.sh——maven 坐标→jar→javap 一条龙(PATH 自动补 /usr/lib/jvm)。证据:EL 题先靠版本号/CVE 记忆推理多轮不定,反编译 SimpleELContext$1 五分钟定案(无静态解析/new 不通/方法分派活) → ✅ 实测复现 resolver 链完整输出
+- [x] P7c playbooks/web.md 新 §2「表达式注入决策树」:探针矩阵(自指探针零区分度禁判死活/字面量回显=异常≠关闭/三态分类)、根对象阶梯(变量→字面量→.getClass()→.getClass().getClass()=Class)、**黑名单禁"拼写"不禁"调用"**(反射名运行时构造/任意 Class 对象=forName/bootstrap 可见即够)、框架题眼先反编译、异常依赖=意图标注;§6 纪律加防兔子洞(3 次失败强制回已拥有清单枚举方法表)+受限字符集必走生成器
+- [x] P7d tools/templates/el_inject_gen.py——受限字符集 EL 生成器骨架:SEGMENTS 片段表自动布局+边界表、整数 [[]×n].size()、forName/getMethod 反射链引用实现、本地 WAF 断言、smoke/ls/read 三阶段、`--selftest` 离线全绿
+- [x] P7e quirks.md 两节:pcap/取证流(元组排序显式 key/解密前先验序 TSval>IP-ID>源端口/(flow,seq)去重+IP总长裁剪)+Hibernate Validator 6.x EL 上下文客观行为(标识符只认两变量/静态与 new 解析失败/实例分派活/formatter 含 for 子串)
