@@ -12,9 +12,9 @@
 - [x] P2 playbooks/——攻击家族清单库(pwn/crypto/pyjail/web/lattice)
 - [x] P2 三段式 exploit 模板(oracle→本地端到端→远端)
 - [x] P3 bootstrap 集成——自检纳入 dbg/rop;capstone/ROPgadget 离线化
-- [ ] P4 pyjail 能力探测器工具化(probe 脚本模板,先有 SOP 后有工具)
-- [ ] P4 SSTI payload 家族逐引擎回填(web.md 表格空缺列)
-- [ ] P4 格攻击维表:遇到新结构回填 lattice.md 识别特征
+- [x] P4 pyjail 能力探测器工具化(probe 脚本模板,先有 SOP 后有工具)→ ✅ tools/jailbreak/jailprobe.py:emit(语句版,多行框)/emit --expr(纯表达式双发,零内置名依赖,KeyError oracle 回传)/parse(能力地图+推荐链)/demo/selftest 全绿;pyjail.md §1 注记工具入口
+- [x] P4 SSTI payload 家族逐引擎回填(web.md 表格空缺列)→ ✅ 表扩到 15 引擎(Jinja2/Twig/Velocity/Freemarker/ERB/Smarty/Mako/Tornado/Nunjucks/Pebble/Pug/Thymeleaf/Handlebars/Django/SpEL/OGNL)+指纹细分(7*7 语义差)+Java 系回显坑注记
+- [x] P4 格攻击维表:遇到新结构回填 lattice.md 识别特征→ ✅ §1 重写为 12 行维表(结构→构造→工具,含 HNP/ECDSA nonce/LCG/背包/Coppersmith/ACD/部分私钥/BD)+触发词+维度预算
 - [ ] P5 hint 权衡公式化:3 假设被否或 20+ 轮无进展 → 显式评估 hint 分 vs 预期剩余成本
 
 ## P1 动机与验收(自解题的速度瓶颈)
