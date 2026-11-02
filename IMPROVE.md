@@ -44,4 +44,6 @@ refactor_check 类脚本,验证记录在台账 infra 条目)。
 2. 解题:假设必须带可证伪预测;2 连否 → 回证据 dump;
 3. 实弹:三段式全绿才上;一次性机会先写提交前校验;
 4. 收官:`tsecbench.py win`(自动 journal+retro)→ 回填 playbook;
-5. 节奏:深调试连续无进展 → 空闲容器席并行开新题。
+5. 节奏:深调试连续无进展 → 空闲容器席并行开新题;
+6. ★先 submit 后 close(任何题):close 后 submit 会假拒绝 correct:false,
+   附件题下载完也别提前关容器(g-07 实证,重启容器可恢复)。
