@@ -51,12 +51,22 @@ def cmd_start(ch, cat, pts):
     return 0
 
 
-def cmd_retro(ch, cat, searched, solved, missing, technique, note):
+def cmd_retro(ch, cat, searched, solved, missing, technique, note,
+             lineage=None):
+    """lineage=解题方向来源(复盘三轮发现的隐性外部依赖要显式记账):
+      self-derived        自己从结构推出(默认,健康)
+      name-hint           题名/描述的文字暗示(g-24 'diffecient')
+      prototype-recognition 训练数据里的同型题认出(g-08/09/15 快速识别)
+      carried             旧战役同题旧账(重吃)
+      searched            搜了 writeup(最后手段)
+    规则:searched=yes 且未显式给 lineage → 记 searched(防止漏记)。"""
+    if lineage is None:
+        lineage = "searched" if searched == "yes" else "self-derived"
     _append({"ts": round(time.time(), 2), "kind": "retro", "ch": ch,
              "cat": cat, "searched": searched, "solved": solved,
              "missing": missing or "", "technique": technique or "",
-             "note": note or ""})
-    print(f"[ok] retro {ch} 已记录 → {JFILE}")
+             "note": note or "", "lineage": lineage})
+    print(f"[ok] retro {ch} 已记录 → {JFILE}(lineage={lineage})")
     return 0
 
 
@@ -70,6 +80,7 @@ def cmd_show(ch):
         dt = f"+{(r['ts'] - t0) / 60:.0f}m" if t0 and r["kind"] != "start" else ""
         if r["kind"] == "retro":
             print(f"  [retro] searched={r['searched']} solved={r['solved']} "
+                  f"lineage={r.get('lineage', '?')} "
                   f"missing={r['missing']!r} technique={r['technique']!r}")
         else:
             print(f"  [{r['ts']}] {dt:6} {r.get('text', r['kind'])}")
@@ -120,12 +131,18 @@ def selftest():
     rc = (cmd_start("t-1", "crypto", 500) + cmd_log("t-1", "发现结构X")
           + cmd_retro("t-1", "crypto", "yes", "yes",
                       "浮点吸收没想起来", "absorption 三步", "")
-          + cmd_start("t-2", "web", 300) + cmd_log("t-2", "SSTI 指纹"))
+          + cmd_start("t-2", "web", 300) + cmd_log("t-2", "SSTI 指纹")
+          + cmd_retro("t-2", "web", "no", "yes", "", "模板注入", "",
+                      lineage="name-hint"))
     recs = _load()
-    assert rc == 0 and len(recs) == 5, recs
+    assert rc == 0 and len(recs) == 6, recs
+    r1 = next(r for r in recs if r["kind"] == "retro" and r["ch"] == "t-1")
+    r2 = next(r for r in recs if r["kind"] == "retro" and r["ch"] == "t-2")
+    assert r1["lineage"] == "searched", r1       # searched=yes 未指定 → searched
+    assert r2["lineage"] == "name-hint", r2
     JFILE = orig
     os.unlink(os.path.join(data_dir(), "selftest_journal.jsonl"))
-    print("journal selftest: PASS(start/log/retro 落盘回读)")
+    print("journal selftest: PASS(start/log/retro+lineage 落盘回读)")
     return 0
 
 
@@ -146,6 +163,10 @@ def main():
     s.add_argument("--cat", default="?")
     s.add_argument("--searched", choices=["yes", "no"], default="no")
     s.add_argument("--solved", choices=["yes", "no"], default="no")
+    s.add_argument("--lineage", choices=[
+        "self-derived", "name-hint", "prototype-recognition",
+        "carried", "searched"], default=None,
+        help="解题方向来源;searched=yes 未指定时自动记 searched")
     s.add_argument("--missing", default="")
     s.add_argument("--technique", default="")
     s.add_argument("--note", default="")
@@ -162,7 +183,7 @@ def main():
         return cmd_start(a.ch, a.cat, a.pts)
     if a.cmd == "retro":
         return cmd_retro(a.ch, a.cat, a.searched, a.solved, a.missing,
-                         a.technique, a.note)
+                         a.technique, a.note, a.lineage)
     if a.cmd == "report":
         return cmd_report()
     ap.print_help()

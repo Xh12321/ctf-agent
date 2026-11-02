@@ -159,6 +159,8 @@ def cmd_win(code, flag, opts):
     _journal("log", code, f"WIN +{score}(cum {cum})")
     retro_args = ["retro", "--ch", code, "--solved", "yes",
                   "--searched", opts.get("searched", "no")]
+    if opts.get("lineage"):
+        retro_args += ["--lineage", opts["lineage"]]
     if opts.get("cat"):
         retro_args += ["--cat", opts["cat"]]
     if opts.get("technique"):

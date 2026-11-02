@@ -26,6 +26,10 @@
   for ev in t.sys_events():        # syscall 事件流(entry/exit + regs)
       if ev['entry'] and ev['nr'] == 0:
           print('read(%#x, %#x, %#x)' % (ev.regs.rdi, ev.regs.rsi, ev.regs.rdx))
+
+Go 目标注意:runtime 的 SIGURG 异步抢占会让 ptrace 追踪断流/卡死,
+优先用 tools/obs.py 被动观测(/proc/pid/mem);确要追,sys_events 的
+pass_signals 默认已转交 SIGURG。
 """
 import ctypes
 import os
@@ -199,7 +203,13 @@ class Tracee:
     def pump_until(self, token: bytes, timeout=6.0, mode='syscall') -> bytes:
         """推进进程直到输出含 token;SYSCALL 模式下交错恢复 tracee。
         结构:收割 stop → 零延迟 drain+恢复(紧循环,syscall 密集型程序如
-        Rust 运行时每秒可推进数百 stop);无事件时才 select 等待。"""
+        Rust 运行时每秒可推进数百 stop);无事件时才 select 等待。
+        token 必须 bytes:str 进来 `in` 比较当场 TypeError,与其让调用方
+        对着栈回溯猜,不如这里给人话报错(rpgo 教训)。"""
+        if not isinstance(token, bytes):
+            raise TypeError(
+                f'pump_until token 需要 bytes,得到 {type(token).__name__}'
+                f'({token!r:.60})——检查是否漏了 b 前缀')
         deadline = time.time() + timeout
         if not getattr(self, '_running', True):
             self.resume(mode)  # S1:exec-trap 已收割未恢复
@@ -212,7 +222,8 @@ class Tracee:
                     raise TraceeExit(st)
                 self.drain(0)  # 零等待捞输出(write syscall 刚落管)
                 if token in self.outbuf:
-                    return self.outbuf
+                    self.resume(mode)   # 不变量:正常返回时 tracee 必须在跑
+                    return self.outbuf  # (否则后续 sys_events 的 waitpid(0) 永等=死锁)
                 self.resume(mode)
                 continue
             r, _, _ = select.select([self.out_fd], [], [], 0.02)
@@ -221,9 +232,14 @@ class Tracee:
         return self.outbuf
 
     # ---------- syscall 事件流 ----------
-    def sys_events(self, max_events=100000):
+    def sys_events(self, max_events=100000, pass_signals=(23,)):
         """生成 syscall 事件 dict:entry(bool)/nr/regs;SIGSEGV 时 yield signal 事件后停止。
-        调用前 tracee 应处于 stopped 或 syscall 模式运行中;S1 态自动恢复。"""
+        调用前 tracee 应处于 stopped 或 syscall 模式运行中;S1 态自动恢复。
+        pass_signals:这些信号 yield 后转交 tracee 并继续 trace(默认 SIGURG=23
+        ——Go runtime 异步抢占信号:吞掉会把 Go 目标卡死,直接 return 又会
+        把 trace 截断,这是 g-21 rpgo 追踪早早断流的根因)。
+        注意:Go 目标优先 tools/obs.py 被动观测(/proc/pid/mem,零 ptrace 干扰),
+        ptrace 追 Go 是下策。"""
         if not getattr(self, '_running', True):
             self.resume('syscall')
         entry = True
@@ -237,13 +253,17 @@ class Tracee:
             if sig == (SIGTRAP | 0x80):
                 yield {'entry': entry, 'nr': regs.orig_rax & 0xffffffff, 'regs': regs}
                 entry = not entry
+                self.resume('syscall')
             elif sig == SIGTRAP:
                 yield {'trap': True, 'regs': regs}
+                self.resume('syscall')
             else:
                 yield {'signal': sig, 'regs': regs,
                        'siginfo': self.getsiginfo() if sig == SIGSEGV else None}
-                return
-            self.resume('syscall')
+                if sig in pass_signals:
+                    self.resume('syscall', sig)   # 转交信号继续追(Go SIGURG)
+                else:
+                    return
 
     # ---------- 单步 + gadget 命中打印(单步追链破案法) ----------
     def step_trace(self, base, watch, max_steps=5000, verbose_filter=None):
