@@ -1,0 +1,52 @@
+# runtime: projects, loot, reports, sqlite, logs, local secrets
+backend/data/
+backend/data/**
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# secrets — never publish
+ctfagent-claude.env
+**/*.env
+!**/.env.example
+**/*.pem
+admin_bootstrap.secret
+
+# python / node
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+backend/.venv/
+backend/.pytest_cache/
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+
+# local IDE / debug
+.cursor/
+*.log
+
+# archives
+*.tar
+*.tar.gz
+*.tgz
+ctf-agent.tar.gz
+agent.tar.gz
+
+# local replay dumps (not source)
+demo/replay.json
+frontend/public/replay.json
+
+# local / unpublished
+docs/assets/viewpoint.png
+docs/assets/slogan.svg
+
+# keep tests out of the public tree
+backend/tests/
+tools/oob/hits.log
+tools/loot/loot_ledger.json
+# 爆破字典运行时词汇层(战利品/gen 并入,单次运行,永不提交)
+tools/wordlists/harvest.txt

@@ -1,0 +1,29 @@
+# Web 框架
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+
+# 数据与校验
+aiosqlite>=0.20
+pydantic>=2.7
+pydantic-settings>=2.3
+packaging>=24.0
+
+# 图与评分
+networkx>=3.3
+
+# HTTP
+httpx[socks]>=0.27
+
+# 红队/SRC 免费代理源
+pyfreeproxy>=0.5.1
+
+# 报告
+jinja2>=3.1
+weasyprint>=62
+markdown>=3.6
+
+# 控制台登录：口令哈希、RSA 密文、TOTP
+argon2-cffi>=23.1
+cryptography>=43.0
+pyotp>=2.9

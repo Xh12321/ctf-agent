@@ -1,0 +1,22 @@
+# Let's Encrypt overlay（有域名且安全组放行 80/443）。
+# .env：
+#   CTF_AGENT_PUBLIC_HOST=ctfagent.example.com
+#   CTF_AGENT_PUBLIC_ORIGIN=https://ctfagent.example.com
+#   docker compose -f compose.yaml -f deploy/compose.caddy.yaml up -d --wait
+#
+# 默认 compose 已在 :2334 提供自签 HTTPS。这份只换 Caddyfile 走公信证书。
+
+services:
+  ctfagent:
+    environment:
+      CTF_AGENT_FORCE_HTTPS: ${CTF_AGENT_FORCE_HTTPS:-true}
+      CTF_AGENT_PUBLIC_ORIGIN: ${CTF_AGENT_PUBLIC_ORIGIN:-}
+
+  caddy:
+    environment:
+      CTF_AGENT_PUBLIC_HOST: ${CTF_AGENT_PUBLIC_HOST:?set CTF_AGENT_PUBLIC_HOST to a DNS name pointing at this host}
+    volumes: !override
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./backend/data/tls:/etc/caddy/certs:ro
+      - caddy_data:/data
+      - caddy_config:/config

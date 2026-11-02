@@ -1,0 +1,146 @@
+# ctf-agent — 控制台一键镜像（本机功能口径）
+# 与根目录 Dockerfile（TSecBench 托管、CTF_AGENT_HOSTED=1、无前端）分开。
+# 构建：docker compose -f compose.yaml -f deploy/compose.build.yaml up -d --build --wait
+ARG NODE_IMAGE=docker.m.daocloud.io/library/node:20-bookworm-slim
+ARG PYTHON_IMAGE=docker.m.daocloud.io/library/python:3.12-slim-bookworm
+
+FROM ${NODE_IMAGE} AS frontend
+ENV NPM_CONFIG_REGISTRY=https://registry.npmmirror.com
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npx vite build
+
+FROM ${PYTHON_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+    PIP_TRUSTED_HOST=mirrors.aliyun.com \
+    NPM_CONFIG_REGISTRY=https://registry.npmmirror.com \
+    CTF_AGENT_HOSTED=0 \
+    CTF_AGENT_LLM_GATEWAY=0 \
+    CTF_AGENT_HOST=0.0.0.0 \
+    CTF_AGENT_PORT=2333 \
+    CTF_AGENT_PI_BIN=pi \
+    CTF_AGENT_PI_PROVIDER=deepseek \
+    CTF_AGENT_PI_MODEL=deepseek-flash \
+    CTF_AGENT_CLAUDE_MODEL=deepseek-flash \
+    CTF_AGENT_CLAUDE_FALLBACK_MODEL=deepseek-flash \
+    CTF_AGENT_SUPERVISOR_MODEL=deepseek-flash \
+    CTF_AGENT_EVOLVE_MODEL=deepseek-flash \
+    CTF_AGENT_REPORT_MODEL=deepseek-flash \
+    CTF_AGENT_ADMIN_USER=admin \
+    CTF_AGENT_CORS_ORIGINS="http://127.0.0.1:2334,http://localhost:2334,http://127.0.0.1:2333,http://localhost:2333" \
+    PI_TELEMETRY=0 \
+    PI_SKIP_VERSION_CHECK=1 \
+    PI_OFFLINE=1 \
+    HOME=/root \
+    PATH=/opt/ctf-agent/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN set -eux; \
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources; \
+    fi; \
+    if [ -f /etc/apt/sources.list ]; then \
+      sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl wget git jq vim-tiny less procps iproute2 iputils-ping \
+      gcc g++ make nasm pkg-config libffi-dev libssl-dev \
+      unzip p7zip-full xz-utils file bsdmainutils xxd binutils elfutils \
+      strace tmux openssl socat netcat-traditional \
+      libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 \
+      libpangoft2-1.0-0 libharfbuzz0b libfribidi0 \
+      shared-mime-info fonts-dejavu-core \
+      nmap gdb php-cli ruby \
+      default-mysql-client redis-tools postgresql-client \
+      smbclient libimage-exiftool-perl; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*; \
+    NODE_VER=22.18.0; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64|amd64) node_arch=linux-x64 ;; \
+      aarch64|arm64) node_arch=linux-arm64 ;; \
+      *) echo "[docker] 不支持的 Node 架构 $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://npmmirror.com/mirrors/node/v${NODE_VER}/node-v${NODE_VER}-${node_arch}.tar.xz" \
+      | tar -xJ -C /usr/local --strip-components=1; \
+    node --version; \
+    npm --version
+
+# 渗透工具：仓库没有的跳过，避免整层失败
+RUN set -eux; \
+    apt-get update; \
+    for p in \
+      ncat gdbserver sqlmap nikto gobuster dirb wfuzz hydra john \
+      radare2 binwalk sslscan foremost steghide python3-impacket \
+      python3-pycryptodome python3-sympy python3-bs4 python3-pil \
+      ffuf feroxbuster masscan whatweb wafw00f hashid enum4linux tshark checksec \
+      nuclei gobuster dnsutils ldap-utils snmp nfs-common \
+      sshpass proxychains4 hashcat medusa ncrack \
+      smbmap exploitdb theharvester cewl onesixtyone \
+      tesseract-ocr wordlists seclists dirbuster dnsmap \
+    ; do \
+      apt-get install -y --no-install-recommends "$p" || echo "[docker] skip $p"; \
+    done; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
+
+# chisel(立足后反向隧道,SKILL 引用 /opt/ctf-agent/tools/chisel/);下载失败不阻断构建
+RUN mkdir -p /opt/ctf-agent/tools/chisel && \
+    (curl -fsSL https://github.com/jpillora/chisel/releases/download/v1.9.0/chisel_1.9.0_linux_amd64.gz \
+      | gunzip > /opt/ctf-agent/tools/chisel/chisel_linux_amd64 && \
+     chmod 0755 /opt/ctf-agent/tools/chisel/chisel_linux_amd64) \
+    || echo "[docker] chisel download skipped (offline build?)"
+
+COPY scripts/docker-seed-wordlists.sh /tmp/docker-seed-wordlists.sh
+RUN chmod 0755 /tmp/docker-seed-wordlists.sh && /tmp/docker-seed-wordlists.sh && rm -f /tmp/docker-seed-wordlists.sh
+
+WORKDIR /opt/ctf-agent/backend
+
+COPY backend/requirements.txt /opt/ctf-agent/backend/requirements.txt
+
+RUN set -eux; \
+    python3 -m venv /opt/ctf-agent/venv; \
+    /opt/ctf-agent/venv/bin/pip install --upgrade pip; \
+    /opt/ctf-agent/venv/bin/pip install --no-cache-dir -r /opt/ctf-agent/backend/requirements.txt; \
+    npm install -g @earendil-works/pi-coding-agent; \
+    npm cache clean --force; \
+    rm -rf /root/.npm; \
+    mkdir -p /opt/ctf-agent/backend/data/workspaces \
+             /opt/ctf-agent/backend/data/loot \
+             /opt/ctf-agent/backend/data/reports \
+             /opt/ctf-agent/backend/data/logs \
+             /opt/ctf-agent/frontend/dist; \
+    command -v pi >/dev/null; \
+    pi --version || true
+
+COPY backend/ctfagent /opt/ctf-agent/backend/ctfagent
+COPY skills /opt/ctf-agent/skills
+COPY pi/extensions /opt/ctf-agent/pi/extensions
+COPY tools /opt/ctf-agent/tools
+COPY --from=frontend /src/frontend/dist /opt/ctf-agent/frontend/dist
+COPY VERSION /opt/ctf-agent/VERSION
+COPY scripts/docker-console-entrypoint.sh /opt/ctf-agent/docker-console-entrypoint.sh
+COPY scripts/ctfagent-upgrade.sh /opt/ctf-agent/scripts/ctfagent-upgrade.sh
+
+RUN chmod 0755 /opt/ctf-agent/docker-console-entrypoint.sh /opt/ctf-agent/scripts/ctfagent-upgrade.sh \
+    && find /opt/ctf-agent/backend/ctfagent -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true \
+    && test -f /opt/ctf-agent/frontend/dist/index.html \
+    && test -f /opt/ctf-agent/VERSION \
+    && test -f /opt/ctf-agent/skills/recon-fanout/SKILL.md \
+    && test -f /opt/ctf-agent/pi/extensions/ctfagent-tools.ts
+
+EXPOSE 2333 2334
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=90s --retries=18 \
+    CMD python3 -m ctfagent.healthcheck
+
+ENTRYPOINT ["/opt/ctf-agent/docker-console-entrypoint.sh"]

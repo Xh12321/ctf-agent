@@ -1,0 +1,2 @@
+Vendored production build of the ctf-agent frontend.
+Local copy; rebuild from frontend/ sources when needed.

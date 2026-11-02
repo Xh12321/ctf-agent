@@ -1,0 +1,29 @@
+[Unit]
+Description=ctf-agent console :2334 (reverse proxy to API :2333)
+After=network-online.target ctfagent-flash-backend.service
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=20
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO__
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=CTF_AGENT_PORT=2333
+Environment=CTF_AGENT_FRONTEND_PORT=2334
+ExecStartPre=/bin/mkdir -p __REPO__/backend/data/logs
+ExecStartPre=/bin/bash __REPO__/scripts/ensure-console-tls.sh __REPO__/backend/data/tls
+ExecStart=/bin/bash __REPO__/scripts/console-2334-proxy.sh
+Restart=always
+RestartSec=2
+TimeoutStopSec=20
+KillMode=mixed
+KillSignal=SIGTERM
+
+StandardOutput=append:__REPO__/backend/data/logs/frontend.log
+StandardError=append:__REPO__/backend/data/logs/frontend.err.log
+SyslogIdentifier=ctfagent-frontend
+
+[Install]
+WantedBy=multi-user.target
