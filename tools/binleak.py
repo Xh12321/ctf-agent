@@ -35,10 +35,26 @@ BANNED_DEFAULT = {0x0A}          # read()/read_line() 最常见的终止字节
 
 
 # ------------------------------------------------------------------ ELF 体检
+def _have(tool: str) -> bool:
+    return shutil.which(tool) is not None
+
+
 def elf_report(path: str) -> dict:
-    """不依赖 pyelftools：用 readelf/nm/strings 拿关键属性（沙箱无 pyelftools）。"""
+    """不依赖 pyelftools：用 readelf/nm/strings 拿关键属性。
+
+    精简镜像里可能没有 binutils/strings → 返回 {error: ...} 并给出安装提示，
+    不要抛 FileNotFoundError（那会让 agent 误判成"二进制有问题"）。
+    """
     out: dict = {"path": path}
-    hdr = subprocess.run(["readelf", "-hW", path], capture_output=True, text=True).stdout
+    missing = [t for t in ("readelf", "nm", "strings") if not _have(t)]
+    if missing:
+        out["error"] = f"缺少 {','.join(missing)}；先跑 tools/preflight.sh --fix 或装 binutils"
+        return out
+    r = subprocess.run(["readelf", "-hW", path], capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        out["error"] = f"readelf 无法解析该文件（rc={r.returncode}）"
+        return out
+    hdr = r.stdout
     m = re.search(r"Type:\s+(\S+)", hdr)
     out["type"] = m.group(1) if m else "?"
     out["pie"] = out["type"] == "DYN"
@@ -69,6 +85,8 @@ def _symbols(path: str) -> set[str]:
 
 
 def _strings(path: str, minlen: int = 5) -> str:
+    if not _have("strings"):
+        return ""
     r = subprocess.run(["strings", "-n", str(minlen), path], capture_output=True, text=True)
     return r.stdout
 
@@ -211,9 +229,10 @@ def main() -> int:
     if a.selftest:
         return selftest()
     if a.cmd == "elf":
-        for k, v in elf_report(a.path).items():
+        rep = elf_report(a.path)
+        for k, v in rep.items():
             print(f"  {k:12} {v}")
-        return 0
+        return 1 if "error" in rep else 0
     if a.cmd == "base":
         r = leak_to_base(int(a.leak, 0), int(a.offset, 0))
         print(f"  base = {r['base']:#x}   aligned={r['aligned']}")

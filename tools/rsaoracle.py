@@ -132,15 +132,52 @@ def cmp_via_scale(n: int, enc: int, e: int, oracle, half: int | None = None) -> 
 
 
 # ---------------------------------------------------------------- selftest
-def _keys(bits: int = 1024):
-    from Crypto.Util.number import getPrime, inverse
+def _is_probable_prime(n: int, rounds: int = 40) -> bool:
+    """Miller–Rabin（自带实现：cybench 等精简镜像里可能没有 pycryptodome）。"""
+    import random
+    if n < 2:
+        return False
+    for p_ in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n % p_ == 0:
+            return n == p_
+    d, r = n - 1, 0
+    while d % 2 == 0:
+        d //= 2
+        r += 1
+    for _ in range(rounds):
+        a = random.randrange(2, n - 1)
+        x = pow(a, d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(r - 1):
+            x = x * x % n
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _get_prime(bits: int) -> int:
+    import random
     while True:
-        p, q = getPrime(bits // 2), getPrime(bits // 2)
+        c = random.getrandbits(bits) | (1 << (bits - 1)) | 1
+        if _is_probable_prime(c):
+            return c
+
+
+def _modinv(a: int, m: int) -> int:
+    return pow(a, -1, m)          # Python 3.8+ 内置；无需 pycryptodome
+
+
+def _keys(bits: int = 1024):
+    while True:
+        p, q = _get_prime(bits // 2), _get_prime(bits // 2)
         if p != q and (p * q).bit_length() == bits:
             break
     n = p * q
     e = 65537
-    return n, e, inverse(e, (p - 1) * (q - 1))
+    return n, e, _modinv(e, (p - 1) * (q - 1))
 
 
 def _mk_oracle(n, d, kind="parity"):

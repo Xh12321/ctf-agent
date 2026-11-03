@@ -1,8 +1,8 @@
-# SOP —— 开题到收官的可执行流程（v2，run-43340 量化驱动）
+# SOP —— 开题到收官的可执行流程（v2，战役量化驱动）
 
 > 上一版 SOP 是"纪律条文"，靠人记。这一版把每一步都绑到一条**可执行命令**上，
-> 因为 run-43340 的数据说明：**我知道该停，但没停**。
-> 证据：33/40 通关、16,400 分，但未解出的 7 题吞掉 266 min（占靶场总时长 46%）。
+> 因为 该轮数据说明：**我知道该停，但没停**。
+> 证据：一轮战役 33/40 通关、16,400 分，但未解出的 7 题吞掉 266 min（占靶场总时长 46%）。
 
 ## 0. 先看数据，再谈能力
 
@@ -11,7 +11,7 @@ tools/metrics.py <events.csv>
 ```
 
 输出四件套：分数区间→耗时、未通关损失、最慢题、诊断。
-**run-43340 基线**（对照用）：
+**战役基线**（对照用）：
 
 | 指标 | 数值 | 含义 |
 |---|---|---|
@@ -37,6 +37,40 @@ tools/triage.py <bin>（二进制题）                 # IO 模型/信号/壳/i
 
 **硬规则**：`fingerprint` 输出里权重 ≥ 20 的项，必须在 journal 里逐条写
 "采纳/排除 + 一句理由"。不写不许进第 2 步——这是防止"看到线索却不采信"。
+
+### 1b. 凡是"可以反复问服务"的题：先算预算再开打
+
+```bash
+tools/oracle.py plan --kind rsa_parity --nbits 1024                    # RSA 奇偶 oracle
+tools/oracle.py plan --kind rsa_cmp    --nbits 1024 --pt-bits 128      # 比较位变体
+tools/oracle.py plan --kind crt_noise  --groups 133 --deg 16 --secret-bits 512
+tools/oracle.py plan --kind integral   --blocks 32 --box-bits 6
+```
+
+结论只有三档：`enough` 开打 / `tight` 先优化 / **`hopeless` 立刻换建模（退出码 3）**。
+**先算三问**：①每次问拿多少 bit ②总共需要多少 bit（含前导零这类隐形成本）
+③配额按什么计（请求？block？）。
+> 「预算不够」的第一嫌疑是**建模错**，不是题不可做：换一次建模再判 hopeless。
+
+### 1c. 信号 → 工具路由（命中即用，别手搓）
+
+| 看到的信号 | 第一条命令 |
+|---|---|
+| 服务回显"奇偶 / 两坐标之和 mod 2" | `tools/rsaoracle.py --selftest` → 接入 `recover()` |
+| 带噪候选值（每次 k 个仅 1 真）+ 可选多项式/模数 | `tools/polygf2.py demo --bits 512` |
+| 随机 S 盒 + 位置换 P 的 SPN、可任意加密 | `tools/integral.py --selftest`（先 `probe()` 判适用域） |
+| 大段查表/置换代码、密文只有一两组 | `tools/ciphertable.py --selftest` |
+| `printf(buf)` 且可控制 buf | `tools/fmtstr.py plan --target .. --value ..` |
+| f-string / eval 白名单 jail | `tools/fstringgen.py gen --target .. --whitelist ..` |
+| 启动打印 `leaked: 0x...` 的 PIE | `tools/binleak.py base --leak .. --offset ..` |
+
+### 1d. 新环境第一件事
+
+```bash
+bash <REPO>/tools/selftest_all.sh      # 18 个工具自检，一张表看清环境是否合格
+```
+环境缺件（binutils/gcc/pycryptodome）时工具应"自检通过 + 明确 SKIP 或安装提示"，
+不应崩栈；若崩栈按报错修，别带着残缺环境开题。
 
 **开题 60 秒决策表**（来自实在的题，别凭感觉）：
 
@@ -94,14 +128,14 @@ tools/budget.py close <code> --why solved
 ```
 
 **lineage 纪律（防能力高估）**：
-`searched` 的题不许算进"自解能力"，run-43340 里 11 题有 7 题是 searched——
+`searched` 的题不许算进"自解能力"，某轮战役 11 题里有 7 题是 searched——
 真实自解率是 4/11，不是 11/11。`metrics.py` + `journal.py --lineage` 一起看。
 
 **先 submit 后 close**：close 之后 submit 会假拒绝（`correct:false`）。
 
 ## 5. 每役结束必做（10 分钟，回填）
 
-1. `tools/metrics.py` 存档，与 run-43340 基线对比；
+1. `tools/metrics.py` 存档，与 战役基线对比；
 2. 未通关题逐题判定：**缺武器**（→ 回填 playbooks/radar）还是**缺止损**（→ 调 budget 预算）；
 3. 新出现的"指纹→家族"映射回填 `tools/fingerprint.py` 的 RULES；
 4. 老题复现脚本进 `work/<code>/`，并把"一句话破局点"写进 playbook 对应章节。
