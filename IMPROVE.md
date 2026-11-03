@@ -15,6 +15,17 @@
 - [x] P4 pyjail 能力探测器工具化(probe 脚本模板,先有 SOP 后有工具)→ ✅ tools/jailbreak/jailprobe.py:emit(语句版,多行框)/emit --expr(纯表达式双发,零内置名依赖,KeyError oracle 回传)/parse(能力地图+推荐链)/demo/selftest 全绿;pyjail.md §1 注记工具入口
 - [x] P4 SSTI payload 家族逐引擎回填(web.md 表格空缺列)→ ✅ 表扩到 15 引擎(Jinja2/Twig/Velocity/Freemarker/ERB/Smarty/Mako/Tornado/Nunjucks/Pebble/Pug/Thymeleaf/Handlebars/Django/SpEL/OGNL)+指纹细分(7*7 语义差)+Java 系回显坑注记
 - [x] P4 格攻击维表:遇到新结构回填 lattice.md 识别特征→ ✅ §1 重写为 12 行维表(结构→构造→工具,含 HNP/ECDSA nonce/LCG/背包/Coppersmith/ACD/部分私钥/BD)+触发词+维度预算
+- [x] P8 metrics.py——事件 CSV → 战役量化画像(分数区间耗时/未通关损失/浪费率/自动诊断)
+- [x] P8 budget.py——单题预算 + 止损闸门(按分数定 stall 上限,有证据可回退,退出码 3)
+- [x] P8 fingerprint.py——开题指纹 → 攻击家族雷达(27 条规则,含 v2 回填 8 条)
+- [x] P8 equiv.py——小函数语义等价检验(12 候选 + 有限差分;g-40 577/577 命中 popcount)
+- [x] P8 blobfit.py——不明 blob 结构假设生成与打分(配对 g-14 148 vs 次名 50)
+- [x] P8 checkdiff.py——校验 vs 实现差异清单 CD-01..CD-10(真实 chal.sage 命中 CD-01)
+- [x] P8 keyblob.py——残缺密钥/DER 结构修复(自洽性扫描 + 顺序无关分量自证)
+- [x] P8 infotheory.py——信息率可行性闸门(crc/nonce/lcg,不可行时退出码 3)
+- [x] P8 playbooks/cards/——29 张实战技术卡片(每张带触发指纹/命令/踩坑/出处)
+- [x] P8 SOP.md——开题→攻坚→收官全流程,每步绑一条可执行命令
+- [x] P8 tools/preflight.sh——环境自检(+--fix),Sage/r2 缺失给替代路线
 - [ ] P5 hint 权衡公式化:3 假设被否或 20+ 轮无进展 → 显式评估 hint 分 vs 预期剩余成本
 
 ## P1 动机与验收(自解题的速度瓶颈)
@@ -65,3 +76,55 @@ refactor_check 类脚本,验证记录在台账 infra 条目)。
 - [x] P7c playbooks/web.md 新 §2「表达式注入决策树」:探针矩阵(自指探针零区分度禁判死活/字面量回显=异常≠关闭/三态分类)、根对象阶梯(变量→字面量→.getClass()→.getClass().getClass()=Class)、**黑名单禁"拼写"不禁"调用"**(反射名运行时构造/任意 Class 对象=forName/bootstrap 可见即够)、框架题眼先反编译、异常依赖=意图标注;§6 纪律加防兔子洞(3 次失败强制回已拥有清单枚举方法表)+受限字符集必走生成器
 - [x] P7d tools/templates/el_inject_gen.py——受限字符集 EL 生成器骨架:SEGMENTS 片段表自动布局+边界表、整数 [[]×n].size()、forName/getMethod 反射链引用实现、本地 WAF 断言、smoke/ls/read 三阶段、`--selftest` 离线全绿
 - [x] P7e quirks.md 两节:pcap/取证流(元组排序显式 key/解密前先验序 TSval>IP-ID>源端口/(flow,seq)去重+IP总长裁剪)+Hibernate Validator 6.x EL 上下文客观行为(标识符只认两变量/静态与 new 解析失败/实例分派活/formatter 含 for 子串)
+
+## P8 量化止损+残缺材料+信息率(2026-11-03 复盘,run-43340 事件数据 + 22 题补录)
+
+> 证据源:`run-43340-events.csv`(122 行)。**总账:33/40 通关、16,400 分**;
+> 已解靶场 315.3 min、**未解 266.4 min,浪费率 46%**。
+
+### P8-1 事件驱动的量化基线(metrics.py)
+- 证据:分数区间 → 人均耗时 **100-300 → 0.5 min(10 题)、400-500 → 5.8 min(12 题)、
+  600-800 → 21.3 min(8 题)、900-1000 → 23.1 min(3 题)**。说明"低分题是旧账,高分题才是战场"。
+- 未通关耗时榜:g-20 72.0 / g-01 67.0 / g-26 41.8 / g-11 37.1 / g-18 24.7 / g-04 23.8 min。
+- 43 次启动 vs 41 次关闭(≥2 次僵尸占用),4 次提交失败(g-29 连续 3 次、g-15 1 次)。
+- ✅ 验证:`metrics.py --selftest`(容忍无表头/三种时间格式)+ 对真实 CSV 输出与上表一致。
+
+### P8-2 止损闸门(budget.py + infotheory.py)
+- 病根不是"不会做",是**不会停**:g-20 空烧 72 min 全在同一个假设上空转。
+- `budget.py`:按分数定 stall 上限(300→6/500→9/800→12/1000→16),
+  `tick --note "证据"` 会**回退** stall(排除法也算前进),满额退出码 3。
+- `infotheory.py`(22 题补录新增):把"这题信息量够不够"变成算术。
+  g-38(900,64 min 通关)的形态:512 bit 密钥、每轮 13 选 1 → 需 159 轮,200 轮够 → 可行;
+  g-01(900,67 min 未通关,同族加强版)若"候选更多+查询更少"→ 直接判 `不可行` 并返回 3,
+  即应在开题 5 分钟内止损,而不是烧 67 分钟。
+- ✅ 验证:两者 `--selftest` 全绿;`infotheory crc --keybits 512 --candidates 64 --queries 60`
+  正确返回 `不可行` + rc=3。
+
+### P8-3 残缺材料(keyblob.py + cards/CD-109)
+- 证据:g-15(500 分,**156.7 min,全战役最长**)`priv.key` 前 5×64 字符被抹、
+  `raw.der` 952 B 且首字节不是 `0x30`(ASN.1 头被截);当时靠手工猜 base64 偏移。
+- g-06(400 分,0.5 min)是同一族的另一形态:`str(p)[::2]` / `str(q)[1::2]` 各泄露一半。
+- `keyblob.py`:①文本层自洽性扫描找 DER 起点;②**顺序无关**的分量识别(用 `p*q==n` 自证,
+  不假设 PKCS#1 顺序);③严格 TLV 走查替代朴素 `0x02` 扫描(修掉"把长度字节当 tag"的假 INTEGER)。
+- ✅ 验证:`--selftest` 6 项(含"抹掉前 5 行仍能重建""顺序倒置仍自证""只有 n,e 时不瞎猜")。
+  真实样本复验:`g-15/priv.key` → 整体不自洽;`g-15/raw.der` → 7 个 INTEGER 无一满足
+  `p*q==n` → 诚实判"需重建",不硬凑。
+
+### P8-4 指纹雷达扩到 27 条(fingerprint.py v2)
+- 新增 8 条来自本轮 22 题的真实形态:置换/矩阵群 DH(26)、LCG 按比特(24)、
+  残缺私钥(22)、Verilog 钥匙-锁(22)、ChaCha20 静态三件套(20)、RSA 基础常识错用(20)、
+  `.git` 暴露(18)、自制压缩格式(12)、`.eml` 取证(14)。
+- ✅ 验证:selftest 把 v1 的 6 条必备 + v2 的 5 条一起断言;
+  真实题复验 g-33/g-16/g-06/g-05 **全部由新规则排到第 1 位**。
+- 修掉的缺陷:`.v` 不在 `TEXT_EXT` 导致 Verilog 规则永不触发(扩展名规则整条失效)。
+
+### P8-5 技术卡片库(playbooks/cards/,29 张)
+- 复盘要求的核心物:每张卡 = 触发指纹 / 30 秒判决 / 破局动作 / 反例坑 / 出处。
+- 覆盖:CD-100..107(前 11 题)+ CD-108..128(其余 22 题:g-05/06/07/08/09/12/19/22/33/16/34/35/36/31/30/10/03/28/29/13/32/22)。
+- ✅ 验证:索引 29 行与文件一一对应;卡片中所有命令均已在仓库内实际执行过。
+
+### P8-6 SOP 与 preflight
+- `SOP.md`:开题(指纹/差异/预算)→ 攻坚(stall 闸门)→ 收官(submit 先于 close、lineage 纪律)。
+- `tools/preflight.sh`:沙箱重置后 gdb/tshark/z3/Sage 全丢(本轮再次实测:Sage 缺失、
+  r2 需源码编译)→ 一条命令给出缺失项与替代路线(`--fix` 自动装)。
+- ✅ 验证:本轮实际跑通 `--fix`,把 upx/nc/mmh3 装上;r2 因 apt 源无包,脚本改为打印源码编译命令。

@@ -102,6 +102,11 @@ EL 上下文差异(哪些 resolver、ImportHandler、`new` 支持、变量表)�
 - Java:反序列化 gadget 头部(按版本回填);
 - 已知 CVE 组件:先指纹版本再查本地 payload 表,禁止现场全网搜。
 
+## 6. 依赖版本与"类型混淆"是题眼（v2）
+
+开题先跑 `tools/fingerprint.py <源码/容器目录>`，把精确 pin 的依赖映射到已知攻击族；
+再检查**同一字段被多种类型解释**的地方（PHP `!verify($x)` 收到 JSON `true`、OTP 校验走弱比较）。
+
 ## 6. 纪律
 - 每个 payload 打之前**本地 curl 复现环境差异**(Host/端口/路径);
 - 回显型先验证探测串再上 RCE,盲型先搭外带回连或计时 oracle。
