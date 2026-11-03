@@ -1,7 +1,7 @@
 #!/bin/bash
 # java_dep_decompile —— maven 坐标 → jar → javap 一条龙。
 #
-# 动机(g-28 血泪):框架行为是题眼时(Bean Validation EL 上下文、模板引擎
+# 动机(实战教训):框架行为是题眼时(Bean Validation EL 上下文、模板引擎
 # resolver 链、反序列化 gadget 可用性),靠版本号/CVE 记忆推理不可靠且烧轮次;
 # 拉精确版本 jar 看 javap 字节码 5 分钟定案。**先反编译,后推理。**
 #

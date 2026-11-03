@@ -2,9 +2,9 @@
 """keyblob.py — 残缺密钥/残缺 DER 的结构修复助手（P8 工具 #7）
 
 来自两题的真实代价：
-  g-15（500 分，156.7 min，最长）priv.key 前 5×64 字符被抹 + raw.der 头部被截,
+  500 分档（156.7 min，全役最长）priv.key 前 5×64 字符被抹 + raw.der 头部被截,
         当时的做法是手工猜 base64 偏移,没有自洽性扫描器。
-  g-06（400 分，0.5 min）str(p)[::2] / str(q)[1::2] 各泄露一半十进制位,
+  400 分档（0.5 min）str(p)[::2] / str(q)[1::2] 各泄露一半十进制位,
         需要"逐位重构 + 自校验"的骨架。
 
 本工具只做**结构层**的事（找边界、判类型、给出可解性判定），
@@ -254,7 +254,7 @@ def selftest():
     import tempfile
     fails = []
 
-    # 1) 造一个真的 512bit RSA 私钥 DER, 再按 g-15 的方式抹掉前 5 行
+    # 1) 造一个真的 512bit RSA 私钥 DER, 再按该形态的方式抹掉前 5 行
     from Crypto.PublicKey import RSA
     k = RSA.generate(1024)
     der = k.export_key(format="DER")

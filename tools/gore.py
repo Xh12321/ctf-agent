@@ -9,7 +9,7 @@
 
 库用法:
     from gore import GoBin
-    g = GoBin('rpgo')
+    g = GoBin('<go 二进制路径>')
     g.main_funcs()             # [(vaddr, 'main.move'), ...]
     g.lookup(0x492340)         # 'main.main+0x0'
     g.objdump('main.move')     # 直接吐该函数反汇编

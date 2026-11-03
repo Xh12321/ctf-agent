@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""polygf2.py — GF(2) 多项式环 + 带噪声 CRT 求解（g-01 沉淀）
+"""polygf2.py — GF(2) 多项式环 + 带噪声 CRT 求解
 
-g-01（SekaiCTF 2023 Noisier CRC，900 分）67 min 没做出来。真正的卡点不是写不出
-高斯消元，而是**没有先算自由度**：直接按 noisy-crc 的 3n 基向量思路做，16n−13n=3n
-在 n≤133 时只有 399 bit，盖不住 512-bit secret，于是无论怎么调都"差一点"。
+适用形态：服务对**同一秘密**做带噪回显（每次 k 个候选、仅 1 真），且允许攻击者
+**自选模数/多项式**（典型是"随机多项式 CRC 预言机"，900 分档）。
 
-参考解的杀手锏是一句差分恒等式（本工具把它实现成可求解的线性系统）：
+历史失败点不是写不出高斯消元，而是**没有先算自由度**：直接按"每轮 3n 个基向量"
+的思路做，16n−13n=3n 在某组参数下只有 399 bit，盖不住 512-bit secret，于是无论
+怎么调都"差一点"。
+
+杀手锏是一句差分恒等式（本工具把它实现成可求解的线性系统）：
 
     secret + Σ_i c_{i,0}·A_i  =  Σ_i (c_{i,j} − c_{i,0})·A_i
 
@@ -20,7 +23,7 @@ g-01（SekaiCTF 2023 Noisier CRC，900 分）67 min 没做出来。真正的卡�
 2. CRT 基 e_i ≡ 1 (mod f_i)、≡ 0 (mod f_j)。
 3. `build_system()`：把 (f_i, 3 个候选) 直接变成比特矩阵，未知数 = secret 比特 + 2q 个 t。
 4. `solve_gf2()`：比特集高斯消元，行式增量消元（17k 行 × 800 列仍然秒级）。
-5. `budget()`：**先算再打** —— 给出q、deg f、候选数下的可恢复位数，不足就别打。
+5. `budget()`：**先算再打** —— 给出 q、deg f、候选数下的可恢复位数，不足就别打。
 
 ## 实测（selftest）
 
@@ -295,7 +298,7 @@ def selftest() -> int:
         check("toy 恢复值通过 CRC 自校验",
               all(crc_of(sec, f) in c for f, c in zip(fs, cds)))
 
-    # 3) full 端到端：512-bit secret（g-01 真实规模）
+    # 3) full 端到端：512-bit secret（真实规模）
     import time
     t0 = time.time()
     sec2 = rng.getrandbits(512) | (1 << 511)

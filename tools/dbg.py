@@ -205,7 +205,7 @@ class Tracee:
         结构:收割 stop → 零延迟 drain+恢复(紧循环,syscall 密集型程序如
         Rust 运行时每秒可推进数百 stop);无事件时才 select 等待。
         token 必须 bytes:str 进来 `in` 比较当场 TypeError,与其让调用方
-        对着栈回溯猜,不如这里给人话报错(rpgo 教训)。"""
+        对着栈回溯猜,不如这里给人话报错(追踪断流教训)。"""
         if not isinstance(token, bytes):
             raise TypeError(
                 f'pump_until token 需要 bytes,得到 {type(token).__name__}'
@@ -237,7 +237,7 @@ class Tracee:
         调用前 tracee 应处于 stopped 或 syscall 模式运行中;S1 态自动恢复。
         pass_signals:这些信号 yield 后转交 tracee 并继续 trace(默认 SIGURG=23
         ——Go runtime 异步抢占信号:吞掉会把 Go 目标卡死,直接 return 又会
-        把 trace 截断,这是 g-21 rpgo 追踪早早断流的根因)。
+        把 trace 截断,这是追踪早早断流的根因)。
         注意:Go 目标优先 tools/obs.py 被动观测(/proc/pid/mem,零 ptrace 干扰),
         ptrace 追 Go 是下策。"""
         if not getattr(self, '_running', True):

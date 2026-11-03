@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # preflight.sh — 开题前的环境自检（每役/每沙箱重置后必跑）
 # 根因(run-43340): 沙箱重置后 gdb/tshark/z3/pycryptodome/Sage 全丢,
-# 而 Sage 缺失直接导致 g-17 只能纸上推理、多花时间。
+# 而 Sage 缺失会直接导致只能纸上推理、多花时间。
 # 用法: bash tools/preflight.sh [--fix]
 set -u
 FIX=0; [ "${1:-}" = "--fix" ] && FIX=1

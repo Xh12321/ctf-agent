@@ -3,10 +3,10 @@
 
 根因(实战 run-43340):7 道靠外部知识的题里 6 道的突破口不是"挖得更深",
 而是"认出这是什么"——
-  · g-37 只要认出 `python_jwt==3.3.3` 就该直接命中 CVE-2022-39227,不必搜;
-  · g-28 只要提取到 sink `buildConstraintViolationWithTemplate` 就该定性 EL 注入;
-  · g-24 只要认出 mmh3 就该联想到通用多碰撞(Aumasson–Bernstein);
-  · g-03 只要认出"前置缓存丢弃 Forwarded/Transfer-Encoding"就该想到缓存投毒。
+  · 只要认出 `python_jwt==3.3.3` 就该直接命中 CVE-2022-39227,不必搜;
+  · 只要提取到 sink `buildConstraintViolationWithTemplate` 就该定性 EL 注入;
+  · 只要认出 mmh3 就该联想到通用多碰撞(Aumasson–Bernstein);
+  · 只要认出"前置缓存丢弃 Forwarded/Transfer-Encoding"就该想到缓存投毒。
 现有 kbfind 是"关键词→行"的全文检索,需要人先想到关键词。
 本工具反过来:**扫目录/文件 → 自动算指纹 → 直接给攻击族 + 对应 playbook 章节**。
 
@@ -120,7 +120,7 @@ RULES: list[Rule] = [
          "自定义 __setattr__/__getattribute__/黑名单 + 只允许少量类",
          "先 jailprobe.py emit --expr 画能力地图；再看哪个 opcode/属性未被拦",
          pats=(r"banned", r"mgetattr", r"Smuggling contraband"), weight=20),
-    # ---------- v2 回填：来自 g-33/g-16/g-06/g-19/g-22/g-05 的真实形态 ----------
+    # ---------- v2 回填：来自 6 类真实形态（DH/lcg/半位泄露/Verilog/单素数 RSA） ----------
     Rule("perm-group-dh", "置换/矩阵群上的 DH（不是数论题）", "crypto.md §4 / cards CD-110",
          "自定义 __mul__/__pow__ 快速幂 + 元素是 list(range(N)) 的排列",
          "循环分解求每个轮换的 DLP，再 CRT 合并；注意 hash(tuple) 跨进程不一致，必须同进程复算",
@@ -256,30 +256,30 @@ SELFTEST = {
     "requirements.txt": "uwsgi\nFlask\nrequests\npython_jwt==3.3.3\n",
     "CountryValidator.java": "constraintContext.buildConstraintViolationWithTemplate(message)\n",
     "rcache.go": 'cacheKey := method + " " + path\nheadersToRemove := [5]string{"Transfer-Encoding", "Expect", "Forwarded"}\n',
-    "diffecient.py": "import mmh3\nclass BloomFilter:\n    def _add(self, item):\n        self.__digests.add(self.hash(item, i) % self.__m)\n",
+    "bloom.py": "import mmh3\nclass BloomFilter:\n    def _add(self, item):\n        self.__digests.add(self.hash(item, i) % self.__m)\n",
     "chal.sage": "class CSIDH:\n    self.primes = set(primes)\n    security_level *= (2 * MAX_STEPS + 1)\n",
     "source.py": "def happiness(x):\n    return x - sum((x >> i) for i in range(1, x.bit_length()))\n",
 }
 
 
 V2_SELFTEST = {
-    # g-33: 置换群上的 DH
+    # 置换群上的 DH
     "perm.py": "class Permutation:\n"
                "    def __mul__(self, other):\n        return Permutation([])\n"
                "    def __pow__(self, power):\n        ctr = self\n"
                "        while power > 0:\n            power //= 2\n",
-    # g-16: 双 LCG
+    # 双 LCG
     "enc.py": "class LCG:\n    def __next__(self):\n"
               "        self.value = (self.value * self.mult + self.add) % self.mod\n"
               "        return self.value\n",
-    # g-06: 半位泄露
+    # 半位泄露
     "leak.py": "f.write(f'p = {str(cipher.key.p)[::2]}\\n')\n"
                "f.write(f'q = {str(cipher.key.q)[1::2]}')\n",
-    # g-19: Verilog 钥匙-锁
+    # Verilog 钥匙-锁
     "top.v": "module top(input [63:0] key, output lock);\n"
              "  wire [63:0] t = {key[31:0], key[63:32]} ^ 64'hdead;\n"
              "  assign lock = (t == 64'h1234);\nendmodule\n",
-    # g-05: 单素数 RSA
+    # 单素数 RSA
     "rsa.py": "n = math.prod([getPrime(1024) for _ in range(2**0)])\n"
               "e = 0x10001\nc = pow(m, e, n)\n",
 }
@@ -297,7 +297,7 @@ def selftest() -> int:
                 "csidh-chk", "popcount-bag"}
         missing = need - fams
         assert not missing, f"漏检: {missing}"
-        # v2 新增规则的回归断言（来自 g-33/g-16/g-06/g-05 的真实形态）
+        # v2 新增规则的回归断言（来自 4 类真实形态）
         for name, body in V2_SELFTEST.items():
             (root / name).write_text(body, encoding="utf-8")
         hits2 = scan([root])

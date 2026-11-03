@@ -2,8 +2,8 @@
 """budget.py — 单题投入预算与强制止损闸门
 
 根因(实战 run-43340 量化):33/40 通关、16,400 分,但**未通关的 7 题吞掉
-266.4 min,占靶场总时长 46%**。其中 g-20 空烧 72 min、g-01 67 min、
-g-26 42 min——这三题合计 181 min,足够把 600-800 区间再刷 8 题。
+266.4 min,占靶场总时长 46%**。其中三题分别空烧 72 / 67 / 42 min——合计 181 min,
+足够把 600-800 区间再刷 8 题。
 真正的问题不是"不会做",而是"不会停"。
 
 设计原则:
@@ -13,11 +13,11 @@ g-26 42 min——这三题合计 181 min,足够把 600-800 区间再刷 8 题。
 4. 状态落盘(JSON),跨会话可恢复——这是"假设账本"的时间维度。
 
 用法:
-  budget.py open  g-20 --score 500           # 开题,建账
-  budget.py tick  g-20 --note "strace 无 write"   # 记一次进展(有证据)
-  budget.py tick  g-20 --stall               # 记一次无进展
-  budget.py status [g-20]                    # 看剩余预算/是否该止损
-  budget.py close g-20 --why solved|abandon
+  budget.py open  <任务名> --score 500       # 开题,建账
+  budget.py tick  <任务名> --note "strace 无 write"   # 记一次进展(有证据)
+  budget.py tick  <任务名> --stall           # 记一次无进展
+  budget.py status [任务名]                  # 看剩余预算/是否该止损
+  budget.py close <任务名> --why solved|abandon
   budget.py report                           # 全战役预算执行情况
   budget.py --selftest
 

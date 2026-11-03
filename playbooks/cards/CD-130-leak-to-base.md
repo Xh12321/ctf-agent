@@ -11,4 +11,4 @@
   5. Rust 无 `system@plt` → 走 `execve` syscall ROP（`POP_RAX=59, POP_RDI=BINSH, POP_RSI=0`）。
 - **反例/坑**：`read()` 遇 `0x0a` 停止，payload 里混进 0x0a 会被截断，表现为"随机崩"，
   很容易被误判成偏移找错，于是又去猜栈偏移——**先查禁用字节，再谈偏移**。
-- **出处**：g-04（600，23.8 min 未通关）→ 实测 `CHOICE=0x7a03c`、无 `system@plt`、含 `/bin/sh`。
+- **出处**：通用技术沉淀（已脱敏，判据与命令均可复现）

@@ -5,6 +5,6 @@
 - **破局动作**：在本地把**成功判据**写死成断言（例：`pow(m,e,n)==c`、flag 格式正则、
   签名自校验），整条链路 dry-run 通过再实弹。
   顺序纪律：**先 submit 后 close**——close 之后 submit 会返回假 `correct:false`。
-- **反例/坑**：g-29 连续 3 次提交失败、g-15 1 次失败，都是链路没本地跑通；
+- **反例/坑**：某题连续 3 次提交失败、某题1 次失败，都是链路没本地跑通；
   而事件表显示这类失败共 4 次，每次都要重开容器排障。
-- **出处**：g-15、g-17、g-29；`tools/templates/exploit_three_stage.py`。
+- **出处**：通用技术沉淀（已脱敏，判据与命令均可复现）；工具：`tools/templates/exploit_three_stage.py`

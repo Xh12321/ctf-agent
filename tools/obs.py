@@ -10,8 +10,8 @@
     lens = ProcLens(pid)                      # 自动定位主模块 load bias(PIE/非PIE 通用)
     lens.read(0x60a0, 64)                     # 链接视图 vaddr → 运行时地址自动换算
     lens.read_abs(0x7f..., 16)                # 绝对运行时地址(栈/堆/其它映射)
-    lens.scan(rb'HTB\\{[\\x20-\\x7e]{4,80}\\}')  # 扫全部可写区(正则)
-    lens.stride_scan(min_run=24)              # 变 stride × 相位,伴生字节任意(g-14 模式)
+    lens.scan(rb'(flag|FLAG|CTF)\\{[\\x20-\\x7e]{4,80}\\}')  # 扫全部可写区(正则)
+    lens.stride_scan(min_run=24)              # 变 stride × 相位,伴生字节任意(stride 扫描模式)
     lens.hexdump(addr, data)                  # 对齐 hex dump(人工确认结构边界专用)
 
 CLI:

@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
-"""fstringgen.py — 极窄字符白名单下的 f-string 沙箱逃逸 payload 生成（g-20）
+"""fstringgen.py — 白名单 jail 的 payload 编译器
 
-g-20（GlacierCTF Avatar）的真实形态：白名单只有
-    { } = ( ) " : * > + 空格
-数字、字母、下划线、点、方括号、逗号全被过滤。当时空烧 72 min（全战役最久），
-原因是**手工**拼字符串：每需要一个字符就手写一遍 `f"{...:c}"`，拼到第 5 个字符就乱了。
+适用形态：f-string / eval jail，白名单只允许少量字符（典型 `{}()=+*<>"`），
+要求构造任意整数、字符、字符串（500 分档）。
 
-参考解的两个核心构造:
-  数字:  {} == {}  → True/False，相加得到任意整数
-  字符:  f"{<整数>:c}" → 对应字符，再参与拼接/格式化
-本工具把它变成**编译器**：输入任意目标 payload，输出只含白名单字符的表达式，
-并用本地受限 eval 验证（真执行，不是纸面推演）。
+分层能力：
+  1. 数字层：仅用 `{}()=+*<>"` 就能造任意整数（`({}=={})` → bool → int → 加减乘组合），
+     `num(n)` 对 0..1024 全部真求值；
+  2. 字符层：`f"{n:c}"` 需要**显式引入字母 `f` 和 `c`**；
+  3. 字符串层：由单个字符表达式拼接，`string(s)` 可往返。
+
+根本矛盾（必须如实报告，不许假装可行）：
+  `f"{65:c}"` 字面上就含 `f`/`c`；若白名单连它们都过滤，`:c` 路线**数学上不可用**。
+  此时 `gen --whitelist` 会报冲突（如 `cf`）并指向替代路线（`__class__` 链）。
 
 用法:
-  fstringgen.py gen --target 'eval("__import__(\"os\").system(\"sh\")")'
-  fstringgen.py gen --target 'open("flag.txt").read()' --check-whitelist
-  fstringgen.py whitelist --of '{ } = ( ) " : * > + '
+  fstringgen.py num 65
+  fstringgen.py gen --target '1+1' --whitelist '{}=()":*>+ '
   fstringgen.py --selftest
-退出码: 0 生成且验证通过 / 1 目标含无法表示的字符 / 2 参数错误
+退出码: 0 通过 / 1 失败
 """
 from __future__ import annotations
 
@@ -63,7 +64,7 @@ def check(s: str, wl: set) -> list:
     return sorted({c for c in s if c not in wl})
 
 
-# 两种构造所需的字符集（这是 g-20 的关键认知: 不同构造的字符代价不同）
+# 两种构造所需的字符集（关键认知: 不同构造的字符代价不同）
 WL_NUM = set('{}()=+*<> "')     # 纯布尔算术, 不含字母; " 用于造 False
 WL_CHAR = WL_NUM | set("fc:")      # f-string 的 :c 必须额外引入 f c :
 LAYERS = {

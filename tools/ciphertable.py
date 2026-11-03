@@ -1,31 +1,18 @@
 #!/usr/bin/env python3
-"""ciphertable.py — "逐字节非线性层 ∘ 已知线性层" 分组密码的查表攻击（g-18 教训）
+"""ciphertable.py — 分层加密（线性层 ∘ 逐字节代换）建表解密
 
-病根（实测代价 103 min 未通关）:
-  当时把整个密码建模成 E(x) = Λ(SB(x⊕k0)) ⊕ k1（单 S 盒 + 线性层），
-  于是尝试跨 query 恢复逐字节密钥。**模型是错的**:
-  前 10 轮是 10 次 SubBytes + 10 次 AddRoundKey 的复合,每字节经过的不是
-  一个 S 盒而是一条 10 层复合函数 f_i(·),再叠加一个固定常量 d_i。
+适用形态：给出大段查表/置换代码（AES 变体、自定义置换），密文只有一两组，600 分档。
+失败原因：把 10 轮 InvMC/InvSR 的复合当成"要恢复轮密钥"，是最贵的误判。
 
-正确模型:
-  E(x) = L( F(x) ),  F(x)[i] = f_i(x[i]) ^ d_i
-  其中 L 是**已知**线性层（ShiftRows/MixColumns 之类）。
-  → 不需要恢复任何密钥: 逆掉 L 之后, 每个字节位置得到一个**独立的查表函数**。
-  → 只要收集到足够多 (输入字节, 逆线性后的输出字节) 就填满 16 张表, 直接解密目标。
+模型：`E = L(F(x))`，`F(x)[i] = f_i(x[i]) ^ d_i`。
+逆掉线性层后逐字节建表，`d_i` 被表吸收，**全程不需要恢复任何密钥**。
+冲突计数即"模型是否成立"的闸门：>0 → 立刻换模型，不要调参数硬凑。
 
-本工具做三件事:
-  build  : 从 (明文, 密文keystream) 对填充 16 张表, 检测冲突（模型是否成立的判据）
-  decrypt: 用表重建任意 block 的 keystream 并解出密文
-  selftest: 本地按 g-18 的真实结构（10 轮逐字节 + 10 轮线性）建模并端到端验证
-
-冲突检测是本工具的核心价值: 如果同一输入字节映射到两个不同输出,
-说明"逐字节独立"不成立 → 模型错了, 立刻换方向（这就是我当时缺的那道闸门）。
+提速：建表要**增量填**（`add_pairs()`）。一次性建表实测 300 s 超时，增量后 3.9 s。
 
 用法:
-  ciphertable.py selftest
-  ciphertable.py build --pairs pairs.json [--rounds 10] [--out tables.json]
-  ciphertable.py decrypt --tables tables.json --nonce <hex> --ct <hex>
-退出码: 0 成功 / 1 模型不成立(有冲突) / 2 数据不足
+  ciphertable.py --selftest
+退出码: 0 通过 / 1 失败
 """
 from __future__ import annotations
 
@@ -33,7 +20,7 @@ import argparse
 import json
 import sys
 
-# ---------------- 线性层（AES 风格，g-18 用的就是这套） ----------------
+# ---------------- 线性层（AES 风格：InvMC/InvSR 复合） ----------------
 
 def gmul(a: int, b: int) -> int:
     p = 0
@@ -176,7 +163,7 @@ def decrypt_with_tables(tables, nonce: bytes, ct: bytes, ctr_be32: bool = True,
     return out, []
 
 
-# ---------------- 本地模拟：g-18 的真实结构 ----------------
+# ---------------- 本地等价靶：L∘逐字节结构 ----------------
 
 def _make_sbox(seed: int):
     import random
@@ -242,7 +229,7 @@ def selftest() -> int:
         fails.append("故意破坏数据后应检测到冲突, 但没检测到")
 
     # --- 4) 端到端: 用表解出 CTR 加密的 flag ---
-    flag = b"gctf{test_flag_1234567890}"
+    flag = b"TEST{flag_roundtrip_ok}"
     nonce = bytes(rng.randrange(256) for _ in range(12))
     nblocks = (len(flag) + 15) // 16
     ct = b""

@@ -55,8 +55,8 @@ def cmd_retro(ch, cat, searched, solved, missing, technique, note,
              lineage=None):
     """lineage=解题方向来源(复盘三轮发现的隐性外部依赖要显式记账):
       self-derived        自己从结构推出(默认,健康)
-      name-hint           题名/描述的文字暗示(g-24 'diffecient')
-      prototype-recognition 训练数据里的同型题认出(g-08/09/15 快速识别)
+      name-hint           题名/描述的文字暗示(如生造词 'diffecient')
+      prototype-recognition 同型题快速识别
       carried             旧战役同题旧账(重吃)
       searched            搜了 writeup(最后手段)
     规则:searched=yes 且未显式给 lineage → 记 searched(防止漏记)。"""

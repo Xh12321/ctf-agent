@@ -55,17 +55,13 @@ v1 按"数学结构"分叉；实战下来真正省时间的是按**代码形态*
 
 **纪律**：这张表每行都有卡片，卡片里有具体命令。找不到对应行时再回 v1 的数学结构树。
 
-## 5. 校验差是母题（本战役最大单一收益）
-
-g-17 与 g-23 是同一类题的两种皮：校验的度量和实现的度量不是同一个东西。
+## 5. 校验差是母题（本战役最大单一收益） 某题与 某题是同一类题的两种皮：校验的度量和实现的度量不是同一个东西。
 开题第一问：**这份数据被度量了几次，每次用的是不是同一个表示**。
 
 ```bash
 tools/checkdiff.py <源码目录>        # 自动扫 CD-01..CD-10
 tools/checkdiff.py --checklist       # 无源码时的人工复审表
-```
-
-g-17 实证：在真实 `chal.sage` 上直接命中 `len(self.primes)` vs `set(primes)`。
+``` 某题实证：在真实 `chal.sage` 上直接命中 `len(self.primes)` vs `set(primes)`。
 
 ## 6. 已固化的工具
 `tools/cryptolab/`:spn_probe(SPN 结构探测)、spn_break、hnp_lattice

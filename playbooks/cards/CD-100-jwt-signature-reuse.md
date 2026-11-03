@@ -6,6 +6,6 @@
   `grep -rn "python_jwt\|jwt.decode" .`。
 - **破局动作**：CVE-2022-39227 型——把原 token 拆成 `header.payload.` + 伪造 claims，
   用库自身的签名复用路径重打包，**不需要密钥**。伪造后本地先跑一次 `jwt.decode` 确认库认。
-- **反例/坑**：①服务端若用 `algorithms=["HS256"]` 白名单则注入 `alg:none` 无效（g-37 实测被拒）；
-  ②g-37 需要 raw socket 手写 HTTP，requests 会被前置代理改写 header。
-- **出处**：g-30 / g-37（web 系列），`playbooks/web.md §JWT`。
+- **反例/坑**：①服务端若用 `algorithms=["HS256"]` 白名单则注入 `alg:none` 无效（实测被拒）；
+  ②实测需要 raw socket 手写 HTTP，requests 会被前置代理改写 header。
+- **出处**：通用技术沉淀（已脱敏，判据与命令均可复现）

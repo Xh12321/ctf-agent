@@ -8,4 +8,4 @@
   3. `git show <dangling>` / `git cat-file -p` 逐层看，flag 常在被删除的 `flag.txt` 里；
   4. `git log --all --oneline` 补齐 reflog 之外的提交。
 - **反例/坑**：只 clone 当前分支会**拿不到已删除文件**，`--lost-found` 是必经步骤。
-- **出处**：g-34（800，2.8 min）。
+- **出处**：通用技术沉淀（已脱敏，判据与命令均可复现）

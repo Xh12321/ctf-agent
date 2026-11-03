@@ -61,7 +61,7 @@
 | `tools/oracle.py` | `oracle.py plan --kind rsa_parity\|rsa_cmp\|crt_noise\|integral` | **开打前算预算**(enough/tight/hopeless,rc=3 止损) |
 | `tools/polygf2.py` | `polygf2.py budget --groups 133 --deg 16` / `demo --bits 512` | GF(2) 多项式环 + 噪声 CRT 差分求解 |
 | `tools/rsaoracle.py` | `rsaoracle.py --selftest` / `--budget --pt-bits 128` | RSA 奇偶预言机 1024 轮等分恢复 |
-| `tools/integral.py` | `integral.py --selftest` / `keysched --sbox ...` | SPN 积分攻击 + 逆密钥编排 |
+| `tools/integral.py` | `integral.py --selftest` / `keysched --sbox ...` | SPN 积分攻击 + 逆密钥编排（自带 `probe()` 适用域判定，域外拒答） |
 | `tools/ciphertable.py` | `ciphertable.py --selftest` | 分层加密(L∘逐字节)建表解密 |
 | `tools/fmtstr.py` | `fmtstr.py plan --target 0x... --value 0x...` | 格式化字符串最短 payload |
 | `tools/fstringgen.py` | `fstringgen.py num 65` / `gen --target '1+1' --whitelist '...'` | 白名单 jail payload 编译器 |

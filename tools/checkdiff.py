@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """checkdiff.py — 校验逻辑 vs 使用逻辑 差异扫描
 
-根因(实战 g-17 WalkingToTheSeaSide +600):漏洞是
+根因(+600 分档实战):漏洞是
     security_level *= (2*MAX_STEPS+1)      # 按 **list 长度** 累乘
     self.primes = set(primes)              # 实际使用时 **去重**
 把 "3,5,7" 重复 74 次即通过强度检查,p 实际只有 419 → 共享秘密可穷举。
 同类(本战役):
-  · g-23 冰川交易所: float 的 -inf/NaN 绕过余额校验
-  · g-40/g-06 类: 校验用 len(),实际按字节/位处理
+  · 交易所类: float 的 -inf/NaN 绕过余额校验
+  · 通用形态: 校验用 len(),实际按字节/位处理
 
 这类漏洞**不靠灵感,靠清单**。本工具把清单做成静态扫描:
 对给定源码目录,逐条检查"同一个值的两种视图不一致"。
@@ -180,11 +180,11 @@ def selftest() -> int:
         hits = scan_file(root / "chal.sage")
         ids = {h["id"] for h in hits}
         assert "CD-01" in ids, f"漏检 list-vs-set: {ids}"
-        print("[+] CD-01（list 长度 vs set 去重）命中 —— 即 g-17 的真实漏洞")
+        print("[+] CD-01（list 长度 vs set 去重）命中 —— 即该形态的真实漏洞")
         fh = scan_file(root / "exchange.py")
         fids = {h["id"] for h in fh}
         assert "CD-02" in fids, f"漏检浮点: {fids}"
-        print("[+] CD-02（浮点特殊值）命中 —— 即 g-23 的真实漏洞")
+        print("[+] CD-02（浮点特殊值）命中 —— 即该形态的真实漏洞")
         # 干净代码不应误报高严重度
         (root / "clean.py").write_text("def f(x):\n    return x + 1\n", encoding="utf-8")
         ch = scan_file(root / "clean.py")

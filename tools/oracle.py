@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""oracle.py — 查询/信息预算核算器：先算再打（g-01 / g-26 / g-27 共同沉淀）
+"""oracle.py — 查询/信息预算核算器：先算再打
 
-P9 的 7 道题里，**三道 crypto 的失败方式完全一样**：没有先算预算就开打。
+带噪/受限查询类题目的**共同失败方式**：没有先算预算就开打。
 
-  g-01：按 3n 基向量算可恢复 399 bit < 512 bit secret → 理论上就不可能，
-        正确的 12n 差分（4n=532）才成立。67 min 全耗在"差一点"上。
-  g-26：把奇偶预言机当比较位算，误以为要 1920 次；实际 LSB=回绕位，1024 次足够。
-  g-27：把 96-bit 密钥当 2^96 搜索空间；实际积分攻击下只要 16×64=1024 个 block，
-        配额 50000 只用 2%。
+  · 带噪 CRT：按"每轮 3n 基向量"算只能恢复 399 bit < 512 bit secret → 看似不可能，
+    而正确的 12n 差分（4n=532）是可做的。空转 67 min 全耗在"差一点"上。
+  · RSA 奇偶：误当比较位算出 1920 次；实际 LSB=回绕位，1024 次足够。
+  · 积分攻击：把 96-bit 密钥当 2^96 搜索空间；实际只要 16×64 个 block。
 
 本工具把这三类预算做成一个入口，并且**在开打前**给出明确结论：
-  enough / tight / hopeless（hopeless → 退出码 3，止损换思路）。
-"hopeless 就立刻换建模"这一步，是这几题最贵的教训。
+  enough / tight / hopeless（hopeless → 退出码 3，止损换建模）。
+"预算不够时第一嫌疑是建模错，而不是题不可做" —— 这是最贵的教训。
 
 用法:
   oracle.py plan --kind rsa_parity   --nbits 1024
@@ -90,25 +89,25 @@ def selftest() -> int:
             fails += 1
 
     r = plan_rsa_parity(nbits=1024)
-    check("g-26: parity 1024 轮够用", r["queries"] == 1025 and r["verdict"] == ENOUGH)
+    check("parity 模型 1024 轮够用", r["queries"] == 1025 and r["verdict"] == ENOUGH)
 
     c = plan_rsa_cmp(nbits=1024, pt_bits=128)
-    check("g-26: 比较位建模要 1920 轮（更贵的错误建模）",
+    check("比较位建模要 1920 轮（更贵的错误建模）",
           c["queries"] == 1920 and c["verdict"] == TIGHT)
 
     d = plan_crt_noise(groups=133, deg=16, secret_bits=512)
-    check("g-01: 13n 不够、12n 够 → enough 且有据", d["verdict"] == ENOUGH
+    check("13n 不够、12n 够 → enough 且有据", d["verdict"] == ENOUGH
           and d["recover_direct"] < 512 <= d["recover_diff"],
           f"{d['recover_direct']}/{d['recover_diff']}")
 
     h = plan_crt_noise(groups=40, deg=16, secret_bits=512)
-    check("g-01: 组数太少 → hopeless（该立刻换思路，别硬调）",
+    check("组数太少 → hopeless（该立刻换思路，别硬调）",
           h["verdict"] == HOPELESS, h["verdict"])
 
     i = plan_integral(blocks=16, box_bits=6, quota=50000)
-    check("g-27: 1024 block 占配额 2% 且分离 16×",
+    check("32 结构占配额 4% 且分离 ≥2.5×",
           i["queries"] == 1024 and i["quota_ratio"] <= 0.03, str(i["quota_ratio"]))
-    check("g-27: 结构数降到 1 → 判据分离度塌到 1/64",
+    check("结构数降到 1 → 判据分离度塌到 1/64",
           plan_integral(blocks=1)["separation"] < 0.1)
 
     # 交叉校验：预算器与真正求解器的结论必须一致（防止"文档说够、代码解不出"）

@@ -93,7 +93,7 @@ class ProcPlay:
 
     def snap(self, spec):
         """原子快照:SIGSTOP → 读 {name:(vaddr,n)} → SIGCONT。
-        g-16 flecs 教训:运行中直读会看到撕裂状态。"""
+        教训:运行中直读会看到撕裂状态。"""
         self.lens.stop()
         try:
             return {k: v for k, v in self.lens.snapshot(spec).items()}
@@ -130,7 +130,7 @@ class ProcPlay:
 
 # ================= 你的交互脚本 =================
 def play(pp: ProcPlay):
-    # 逐命令节奏示例(g-21 风格):
+    # 逐命令节奏示例:
     #   pp.feed_drain('look')
     #   st = pp.snap({'gold': (0x4e20, 8), 'hp': (0x4e28, 4)})
     #   for cmd in plan: pp.feed_drain(cmd)

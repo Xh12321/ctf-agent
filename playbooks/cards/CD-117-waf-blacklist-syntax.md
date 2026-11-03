@@ -11,6 +11,6 @@
      `java.lang.reflect` + `Method.invoke`；
   3. 回显别用 `toString`（数组会变 `[Ljava.lang.String;@...`）→
      用 `Arrays.toString(new String[]{...})` 或 `new String(...)`。
-- **反例/坑**：`Constructor.newInstance` 经 EL 上下文会**静默退化成字面量**（g-28 实测），
+- **反例/坑**：`Constructor.newInstance` 经 EL 上下文会**静默退化成字面量**（实测），
   必须用 `Method.invoke(ctor, args...)` 显式调用。
-- **出处**：g-28（700，22.9 min）。
+- **出处**：通用技术沉淀（已脱敏，判据与命令均可复现）

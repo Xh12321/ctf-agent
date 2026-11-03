@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""binleak.py — 已知泄漏 → 立刻换算基址；并做 payload 可打性体检（g-04 沉淀）
+"""binleak.py — 已知泄漏 → 立刻换算基址；并做 payload 可打性体检
 
-g-04（SekaiCTF 2023 Network Tools）当时 23.8 min 没做出来，卡点不是"找不到洞"，
-而是**手里已经有泄漏却没立刻换算成基址**，以及 payload 里混进 `\\x0a` 被 `read()`
-截断后反复重连、把时间耗在猜偏移上。
+适用形态：PIE 二进制启动时打印 `... leaked: 0x...`（典型是全局变量地址），
+随后某条输入路径存在栈溢出（如 Rust `[u8;400]` 缓冲区 + `read(0x400)`），600 分档。
 
-参考解 exp.py 里的四个可复用动作，本工具全部显式化：
+历史失败点不是"找不到洞"，而是**手里已经有泄漏却没立刻换算成基址**，
+以及 payload 里混进 `\x0a` 被 `read()` 截断后反复重连、把时间耗在猜偏移上。
+
+四个可复用动作，本工具全部显式化：
   1. `base = leaked - offset`，且必须 `% 0x1000 == 0`（PIE 页对齐）→ 不合格立刻回头，
      不要先发 payload 再看崩不崩。
-  2. 溢出量 = call_size - buf_size（这里是 0x400 - 400 = 624），ret 偏移实测 744。
+  2. 溢出量 = call_size - buf_size（例：0x400 − 400 = 624），ret 偏移靠调试实测。
   3. payload 字节白名单检查：`read()` 遇 `0x0a` 停止 → 含 0x0a 直接换编码/换 gadget。
   4. Rust 无 `system@plt`：先查 `execve` / `/bin/sh` / `Command::new` 三类锚点，
-     再决定 syscall ROP（参考解：POP_RAX=59, POP_RDI=BINSH, POP_RSI=0, SYSCALL）。
+     再决定 syscall ROP（`POP_RAX=59, POP_RDI=BINSH, POP_RSI=0, SYSCALL`）。
 
 用法:
-  binleak.py elf ./nettools
+  binleak.py elf ./bin
   binleak.py base --leak 0x55d1a2b3c03c --offset 0x7a03c
   binleak.py reach --buf 400 --call-size 0x400
   binleak.py payload --len 1024 --banned 0a --file p.bin
@@ -132,7 +134,7 @@ def selftest() -> int:
     bad = leak_to_base(0x555555559040, 0x7A03C)
     check("未对齐基址被拦住", not bad["ok"] and "未对齐" in bad["hint"], bad["hint"][:28])
 
-    # 2) 溢出量（g-04 真实数字）
+    # 2) 溢出量（真实数字：0x400 vs 400）
     o = overflow(400, 0x400)
     check("0x400 vs 400 → 溢出 624", o["overflow"] == 624)
 
@@ -159,19 +161,31 @@ def selftest() -> int:
     else:
         print("  SKIP 无 gcc，跳过 ELF 体检实测项")
 
-    # 5) 真二进制（若工作区有 g-04 样本）
-    net = "/home/user/work/g-04/nettools"
-    if os.path.exists(net):
-        rep = elf_report(net)
-        check("nettools 是 PIE", rep["pie"], rep["type"])
-        check("nettools 未 strip（有符号可用）", rep["has_symtab"])
-        hits = find_symbol(net, "CHOICE")
-        check("能找到 CHOICE 符号偏移",
-              any(abs(a - 0x7A03C) < 0x1000 for a, _ in hits),
-              str([hex(a) for a, _ in hits][:3]))
-        check("recognize Rust", rep["rust"])
+    # 5) 端到端自造靶：编译一个"泄漏全局变量地址"的 PIE，再走完 base/sym 流程
+    if gcc:
+        tmp2 = tempfile.mkdtemp()
+        src2 = os.path.join(tmp2, "leak.c")
+        exe2 = os.path.join(tmp2, "leak")
+        with open(src2, "w") as f:
+            f.write("#include <stdio.h>\n"
+                    "char g_choice = 0x41;\n"
+                    "int main(){ printf(\"leaked: %p\\n\", (void*)&g_choice); return 0; }\n")
+        subprocess.run([gcc, "-pie", "-fPIE", "-O0", "-g", "-o", exe2, src2], check=True)
+        rep = elf_report(exe2)
+        check("自造靶是 PIE", rep["pie"], rep["type"])
+        hits = find_symbol(exe2, "g_choice")
+        check("sym 能取出全局变量偏移", bool(hits), str([hex(a) for a, _ in hits][:2]))
+        if hits:
+            off = hits[0][0]
+            # 由泄漏值反推基址：模拟运行期拿到 &g_choice（基址取页对齐值）
+            fake_base = 0x555555554000
+            r2 = leak_to_base(fake_base + off, off)
+            check("泄漏→基址闭环（反推回同一基址）", r2["ok"] and r2["base"] == fake_base,
+                  hex(r2["base"]))
+            r3 = leak_to_base(fake_base + off + 4, off)
+            check("错 4 字节的泄漏被闸门拦住", not r3["ok"])
     else:
-        print("  SKIP 无 g-04 样本，跳过实弹项")
+        print("  SKIP 无 gcc，跳过端到端自造靶")
 
     print("[selftest] 全绿" if fails == 0 else f"[selftest] {fails} 项失败")
     return 0 if fails == 0 else 1

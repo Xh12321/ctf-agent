@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """equiv.py — 小函数语义等价性检验器（crypto/rev 的通用杠杆）
 
-根因(实战 g-40 +1000):破局点不是"更强的攻击",而是证明
+根因(+1000 分档实战):破局点不是"更强的攻击",而是证明
     happiness(x) = x - Σ_{i≥1} (x>>i) = popcount(x)
 一旦证明它等于 popcount,密文立刻变成 bit 的线性方程,4 次采样解超定组。
 我在这道题上花的时间几乎全在"想到这一步",而不是算。
 
 同类杠杆(本战役另见):
-  · ECS 题把 5 层指针解引用看成"表+索引映射"(g-14)
-  · MD5(moves) 当 AES key 前先确认是"输入哈希"而非"硬编码"(g-21)
+  · ECS 题把 5 层指针解引用看成"表+索引映射"
+  · MD5(moves) 当 AES key 前先确认是"输入哈希"而非"硬编码"
   · popcount 型背包(bag)与 bitsum 型背包的区别决定能否线性化
 
 本工具做三件事:
@@ -61,7 +61,7 @@ CANDIDATES: dict[str, Callable[[int], int]] = {
 
 HINTS = {
     "popcount(x)": "→ 与 bit 线性相关：每个密文值都是 mask·bits 的内积，"
-                   "多采样即解超定线性组（g-40 的解法）",
+                   "多采样即解超定线性组（通用解法）",
     "parity(x)": "→ 仅 1 bit 信息，多层采样后仍是 GF(2) 线性，可用高斯消元",
     "bit_length(x)": "→ 是 log2 的整数近似，常用于长度泄露，可做区间二分",
     "x.bit_length()-1 (log2 floor)": "→ 同上，注意 off-by-one",
@@ -180,13 +180,13 @@ def render(fn_src: str, results, domain, extra: list[str]) -> str:
 
 
 def selftest() -> int:
-    # 1) g-40 的真实函数必须被判成 popcount
+    # 1) 被审计的真实函数必须被判成 popcount
     fn = lambda x: x - sum((x >> i) for i in range(1, x.bit_length()))
     dom = default_domain()
     res = test(fn, dom)
     hits = {n for n, ok, tot in res if ok == tot}
     assert "popcount(x)" in hits, hits
-    print("[+] g-40 happiness → popcount 判定通过")
+    print("[+] happiness → popcount 判定通过")
 
     # 2) 恒等不误报
     res2 = test(lambda x: x, dom)
