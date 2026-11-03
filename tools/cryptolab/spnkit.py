@@ -444,7 +444,7 @@ def cmd_attack(args):
             print("[!] 达到查询上限")
             return 1
 
-# ---------------- selftest:本地 mock shuffled-AES ----------------
+# ---------------- selftest:本地 mock 查表型 AES 变体 ----------------
 
 def selftest():
     rnd = random.Random(42)

@@ -14,7 +14,7 @@
 用法:
   blobfit.py --hex 1530 1b72 ...            # 直接给 hex
   blobfit.py --file blob.bin                # 从文件读
-  blobfit.py --hex ... --flag-format "HTB{}"  # 指定 flag 形态(默认自动识别)
+  blobfit.py --hex ... --flag-format "FLAG{}"  # 指定 flag 形态(默认自动识别)
   blobfit.py --hex ... --top 5              # 只看前 N
   blobfit.py --selftest
 

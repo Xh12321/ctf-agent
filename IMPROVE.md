@@ -62,12 +62,12 @@ refactor_check 类脚本,验证记录在台账 infra 条目)。
 ## P6 运行态观测+识别雷达(2026-11-03 复盘,13题证据链)
 - [x] P6a tools/obs.py——ProcLens:maps→PIE基址自动换算;snapshot(vaddr/符号→bytes);变stride扫描器(相位×伴生字节任意);结构对齐hex dump。证据:三题连续手搓同一套代码,其中一题忘PIE基址EIO浪费一轮 → ✅ 自测全绿(PIE/非PIE靶+CLI);修掉3个潜伏bug:maps路径split(“(deleted)”尾巴)、无捕获组scan、stop()的waitpid(0)死锁(改WUNTRACED);另加header_vaddr(非PIE的ELF头不在vaddr0)
 - [x] P6b tools/patch.py——vaddr↔file offset自动换算(program headers);旧字节断言+切片长度严格校验(不匹配直接raise);patch后反汇编回读;exit→jmp $挂死模式一键化。证据:bytearray切片6≠10插入错位浪费两轮 → ✅ 金标准测试:库/CLI 两种方式复刻当年 app_patched 逐字节一致;expect拦截/n≥2/防覆盖路径全过
-- [x] P6c tools/gore.py——pclntab解析(go1.20布局:pclnOff@+64)恢复stripped符号;Go string数组/全局提取。证据:gore类题手搓解析器 → ✅ 自测:rpgo 全部 main.* 符号与手推一致(main.main@0x492340),lookup/objdump 子命令可用
+- [x] P6c tools/gore.py——pclntab解析(go1.20布局:pclnOff@+64)恢复stripped符号;Go string数组/全局提取。证据:此类题此前手搓解析器 → ✅ 自测:样例 Go 二进制全部 main.* 符号与手推一致,lookup/objdump 子命令可用
 - [x] P6d 静态分诊=开题第0步(SOP+journal加triage字段):IO模型(stdin/argv/file)、PLT imports、signal注册、init_array、壳magic、stdout/stderr分流。证据:黑盒试CLI浪费一轮;log→stderr只看stdout误判零输出 → ✅ tools/triage.py;自测:信号11/16/17/18四处理器全中(与手分析一致)、纯stdin模型题正确报IO建议、UPX正确检出;修lea负偏移/imports列正则两bug
 - [x] P6e playbook各族补「入口特征」列=特征→攻击族雷达:布隆+可插入→误报/差分;残缺PEM→DER扫描;双LCG按比特→gcd恢复;signal handler组装状态→patch挂死+dump;比较密文→密钥流推导(输出XOR已知明文);.eml→MIME遍历+多层解码链。查表代替回忆 → ✅ playbooks/radar.md(文件/行为/密码/web/玩法五节特征表+纪律)
 - [x] P6f retro加knowledge_lineage字段(self-derived/name-hint/prototype-recognition/carried/searched)——防"秒杀其实是旧账"的能力高估 → ✅ journal.py --lineage(searched=yes未显式给自动记searched)+selftest;tsecbench win --lineage 透传
 - [x] P6g 驱动脚本捕获规范:play模板默认合并stdout+stderr并打tag → ✅ tools/templates/procplay.py(双管道分收[out]/[err]、feed/drain、ProcLens绑定、SIGSTOP原子snap);自测:stderr分收+快照 PASS
-- [x] P6h dbg修pump_until参数类型校验(callable误传死锁);Go目标ptrace被SIGURG切断→sys_events支持信号pass-through,或文档明确Go优先/proc被动观测 → ✅ pump_until bytes校验(人话报错)+修出并修复真死锁:pump_until命中token未resume,sys_events的waitpid(0)永等;sys_events加pass_signals=(23,)转交SIGURG续流;文档注Go优先obs;echo/rpgo路径验证+selftest 3/3
+- [x] P6h dbg修pump_until参数类型校验(callable误传死锁);Go目标ptrace被SIGURG切断→sys_events支持信号pass-through,或文档明确Go优先/proc被动观测 → ✅ pump_until bytes校验(人话报错)+修出并修复真死锁:pump_until命中token未resume,sys_events的waitpid(0)永等;sys_events加pass_signals=(23,)转交SIGURG续流;文档注Go优先obs;echo/样例 Go 二进制路径验证 + selftest 3/3
 - [x] P6i 消歧/空解自检清单:空解→假设完备性重审(边界特例);多候选→最大一致性消歧;构造类攻击→先自造oracle端到端验证再上实题 → ✅ playbooks/README.md:空解自检清单8条(triage/IO定型/stderr/radar/三板斧/旧账/复杂度/最后才searched)+lineage纪律+radar·rev登记+工具联动
 
 ## P7 表达式注入+取证流(2026-11-03 复盘,EL注入题/取证外传题证据链)
