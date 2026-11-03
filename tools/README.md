@@ -48,3 +48,21 @@
 | pcap_extract（自研） | `tools/pcap_extract.py` | `python3 <REPO>/tools/pcap_extract.py <file.pcapng> [--field data] [--xor-key 'k3y']`（pcap/pcapng→HTTP 请求流:逐连接提取+重传去重+IP总长裁剪;`--field` 拼各请求 JSON 体字段为 hex 流,`--xor-key` 直出明文;自动 TSval 单调性验序,乱序给锚点表;取证流题第一发,`--selftest`） |
 | java_dep_decompile（自研） | `tools/java_dep_decompile.sh` | `bash <REPO>/tools/java_dep_decompile.sh <group:artifact:version> [类名ERE] [--sig]`（maven central→jar→javap 一条龙;框架行为是题眼时**先反编译后推理**,版本号记忆不可靠;`--sig` 只看签名;实测复现 HV SimpleELContext resolver 链） |
 | el_inject_gen（自研模板） | `tools/templates/el_inject_gen.py` | 复制到挑战目录后改配置区再 `smoke`/`ls <a> <b>`/`read <k>`（受限字符集 EL 注入生成器:数据段大写+运行时 toLowerCase、整数 `[[]×n].size()`、反射名运行时拼、本地 WAF 断言+回显三态分类;配合 playbooks/web.md §2 决策树,`--selftest`） |
+
+## 复盘沉淀的自研工具(P8 + P9,全部带 `--selftest`,退出码 0=通过)
+
+| 工具 | 用法 | 一句话 |
+|------|------|--------|
+| `tools/budget.py` | `budget.py tick --note "证据"` | 按分值定 stall 上限,满额 rc=3 止损 |
+| `tools/metrics.py` | `metrics.py --events run-x.csv` | 事件表→分数档位耗时基线 |
+| `tools/infotheory.py` | `infotheory.py crc --keybits 512 --candidates 64 --queries 60` | 信息率算"武器够不够",不够 rc=3 |
+| `tools/keyblob.py` | `keyblob.py --key priv.key --der raw.der` | 残缺私钥/DER 重建(顺序无关自证) |
+| `tools/fingerprint.py` | `fingerprint.py classify <dir>` | 27 条规则指纹雷达 |
+| `tools/oracle.py` | `oracle.py plan --kind rsa_parity\|rsa_cmp\|crt_noise\|integral` | **开打前算预算**(enough/tight/hopeless,rc=3 止损) |
+| `tools/polygf2.py` | `polygf2.py budget --groups 133 --deg 16` / `demo --bits 512` | GF(2) 多项式环 + 噪声 CRT 差分求解 |
+| `tools/rsaoracle.py` | `rsaoracle.py --selftest` / `--budget --pt-bits 128` | RSA 奇偶预言机 1024 轮等分恢复 |
+| `tools/integral.py` | `integral.py --selftest` / `keysched --sbox ...` | SPN 积分攻击 + 逆密钥编排 |
+| `tools/ciphertable.py` | `ciphertable.py --selftest` | 分层加密(L∘逐字节)建表解密 |
+| `tools/fmtstr.py` | `fmtstr.py plan --target 0x... --value 0x...` | 格式化字符串最短 payload |
+| `tools/fstringgen.py` | `fstringgen.py num 65` / `gen --target '1+1' --whitelist '...'` | 白名单 jail payload 编译器 |
+| `tools/binleak.py` | `binleak.py elf ./bin` / `base --leak 0x.. --offset 0x..` / `payload --file p.bin` | PIE 基址换算硬闸门 + payload 字节体检 |
