@@ -16,7 +16,7 @@ fi
 if [ -n "${1:-}" ]; then
   CANDS=("$1")
 else
-  mapfile -t CANDS < <(ls -t /home/user/uploads/vpn_config*.txt 2>/dev/null || true)
+  mapfile -t CANDS < <(ls -t "${TSEC_UPLOADS:-/home/user/uploads}"/vpn_config*.txt 2>/dev/null || true)
 fi
 [ ${#CANDS[@]} -eq 0 ] && { echo "[-] 未找到 VPN 配置(uploads/vpn_config*.txt)"; exit 1; }
 

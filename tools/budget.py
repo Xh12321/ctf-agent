@@ -19,6 +19,8 @@
   budget.py status [任务名]                  # 看剩余预算/是否该止损
   budget.py close <任务名> --why solved|abandon
   budget.py report                           # 全战役预算执行情况
+  budget.py hint --score 700 --stall-rounds 22 --rejected 3 --p-solve 0.25
+                                             # P5:hint 权衡闸门(4=该买,0=继续自己解)
   budget.py --selftest
 
 退出码:0=可继续;3=触发止损(gating 用);1=输入错误
@@ -122,6 +124,69 @@ def _stop_advice(code: str, t: dict) -> str:
     return "\n".join(lines)
 
 
+
+# ---------------- P5: hint 权衡闸门 ----------------
+# 触发条件(硬门槛): 3 个假设被否 或 20+ 轮无进展 —— 不到这个点不许买。
+HINT_TRIGGER_ROUNDS = 20
+HINT_TRIGGER_REJECTED = 3
+# 买 hint 后把握的上限/加成(经验值,可按平台反馈调)
+P_AFTER_BONUS = 0.45
+P_AFTER_CAP = 0.95
+# hint 修复通常要额外花的轮次(读提示 + 重设实验)
+HINT_EXTRA_ROUNDS = 0.5
+
+
+def hint_eval(score: int, stall_rounds: int, rejected: int, p_solve: float,
+              cycle_min: float, hint_penalty: float, open_rate: float,
+              p_after: float | None = None) -> dict:
+    """比较「继续硬解」与「买 hint」的期望值(单位统一为分)。
+
+    EV_cont = p_solve * score - (1/p_solve) * cycle_min * open_rate
+    EV_hint = p_after * score * (1 - hint_penalty)
+              - HINT_EXTRA_ROUNDS * cycle_min * open_rate
+    其中 (1/p_solve)*cycle_min 是「还要几轮」的几何期望换算成的分钟数,
+    open_rate(分/分钟)把「这段时间本可以开新题赚的分」折算成机会成本。
+    """
+    p_solve = max(min(p_solve, 0.99), 0.01)
+    pa = p_after if p_after is not None else min(P_AFTER_CAP, p_solve + P_AFTER_BONUS)
+    exp_rounds = 1.0 / p_solve
+    exp_min = exp_rounds * cycle_min
+    ev_cont = p_solve * score - exp_min * open_rate
+    ev_hint = pa * score * (1.0 - hint_penalty) - HINT_EXTRA_ROUNDS * cycle_min * open_rate
+    triggered = (stall_rounds >= HINT_TRIGGER_ROUNDS) or (rejected >= HINT_TRIGGER_REJECTED)
+    return {
+        "triggered": triggered, "exp_rounds": exp_rounds, "exp_min": exp_min,
+        "ev_cont": ev_cont, "ev_hint": ev_hint, "delta": ev_hint - ev_cont,
+        "p_after": pa, "buy": triggered and ev_hint > ev_cont,
+    }
+
+
+def cmd_hint(a) -> int:
+    r = hint_eval(a.score, a.stall_rounds, a.rejected, a.p_solve,
+                  a.cycle_min, a.hint_penalty, a.open_rate,
+                  getattr(a, "p_after", None))
+    print(f"  门槛：无进展 {a.stall_rounds} 轮(需 ≥{HINT_TRIGGER_ROUNDS}) / "
+          f"已否假设 {a.rejected} 个(需 ≥{HINT_TRIGGER_REJECTED}) → "
+          f"{'已触发' if r['triggered'] else '未触发，继续自己解'}")
+    print(f"  继续硬解：期望还要 {r['exp_rounds']:.1f} 轮 ≈ {r['exp_min']:.0f} min，"
+          f"EV_cont = {a.p_solve:.2f}×{a.score} - {r['exp_min']:.0f}×{a.open_rate:.0f}"
+          f" = {r['ev_cont']:+.0f} 分")
+    print(f"  买 hint ：把握升到 {r['p_after']:.2f}，扣分 {a.hint_penalty*100:.0f}%"
+          f"(={a.score*a.hint_penalty:.0f} 分)，"
+          f"EV_hint = {r['p_after']:.2f}×{a.score}×{1-a.hint_penalty:.2f}"
+          f" - {HINT_EXTRA_ROUNDS*a.cycle_min*a.open_rate:.0f} = {r['ev_hint']:+.0f} 分")
+    print(f"  Δ = {r['delta']:+.0f} 分")
+    if r["buy"]:
+        print("  ⇒ 该买：Δ>0 且已过门槛。买完立刻写下「提示改变了哪个假设」。")
+        return 4
+    if r["triggered"]:
+        print("  ⇒ 别买：Δ≤0。买 hint 的分数损失大于继续解/换题的期望收益，"
+              "按止损闸门走「换题/降级」。")
+    else:
+        print("  ⇒ 别买：还没到门槛，先把第 3 个假设做完再问。")
+    return 0
+
+
 def cmd_status(s: dict, code: str | None) -> int:
     tasks = s["tasks"]
     codes = [code] if code else [c for c, t in tasks.items() if t.get("status") == "open"]
@@ -209,6 +274,19 @@ def selftest() -> int:
         assert cmd_report(s) == 0
         assert limit_for(200) == 6 and limit_for(500) == 9
         assert limit_for(800) == 12 and limit_for(1000) == 16
+        # P5: hint 闸门三态
+        r = hint_eval(700, 2, 0, 0.6, 8, 0.2, 25)          # 没到门槛
+        assert not r["triggered"] and not r["buy"], r
+        r = hint_eval(700, 25, 1, 0.05, 8, 0.2, 25)        # 卡死 → 该买
+        assert r["triggered"] and r["buy"] and r["delta"] > 0, r
+        r = hint_eval(700, 25, 1, 0.80, 8, 0.50, 25)       # 已很有把握+扣分重 → 别买
+        assert r["triggered"] and not r["buy"], r
+        import types
+        ns = types.SimpleNamespace(score=700, stall_rounds=25, rejected=1, p_solve=0.05,
+                                   cycle_min=8, hint_penalty=0.2, open_rate=25,
+                                   p_after=None)
+        assert cmd_hint(ns) == 4
+        print("[+] hint 闸门：未触发/该买/扣分过高不该买 三态一致")
     STATE = old
     print("[+] selftest OK")
     return 0
@@ -224,6 +302,19 @@ def main() -> int:
     c = sub.add_parser("close"); c.add_argument("code")
     c.add_argument("--why", choices=["solved", "abandon"], required=True)
     sub.add_parser("report")
+    h = sub.add_parser("hint", help="P5:hint 权衡闸门(rc=4 表示该买)")
+    h.add_argument("--score", type=int, required=True)
+    h.add_argument("--stall-rounds", type=int, default=0, dest="stall_rounds")
+    h.add_argument("--rejected", type=int, default=0, help="已被否掉的假设个数")
+    h.add_argument("--p-solve", type=float, default=0.12, dest="p_solve",
+                   help="每轮突破概率(默认 0.12)")
+    h.add_argument("--cycle-min", type=float, default=8.0, dest="cycle_min",
+                   help="单轮实验成本(分钟)")
+    h.add_argument("--hint-penalty", type=float, default=0.2, dest="hint_penalty",
+                   help="买 hint 的扣分比例(0.2=20%%)")
+    h.add_argument("--open-rate", type=float, default=25.0, dest="open_rate",
+                   help="开新题的机会成本(分/分钟)")
+    h.add_argument("--p-after", type=float, default=None, dest="p_after")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
     if a.selftest:
@@ -239,6 +330,8 @@ def main() -> int:
         return cmd_close(s, a.code, a.why)
     if a.cmd == "report":
         return cmd_report(s)
+    if a.cmd == "hint":
+        return cmd_hint(a)
     ap.print_help()
     return 1
 

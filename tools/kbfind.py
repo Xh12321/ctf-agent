@@ -59,7 +59,35 @@ def search(terms, mode_any):
     return hits
 
 
+
+def selftest():
+    import os
+    """在临时目录造 KB：验证命中、AND 语义（多词须同一行）、以及 --any 的 OR 语义。"""
+    global REPO
+    import tempfile
+    d = tempfile.mkdtemp()
+    open(os.path.join(d, 'a.md'), 'w').write('CVE-2021-1234 现成 poc\n无关行\n')
+    open(os.path.join(d, 'b.sh'), 'w').write('echo hello\n')
+    old, REPO = REPO, Path(d)
+    try:
+        h1 = search(['CVE-2021-1234'], False)
+        h2 = search(['CVE-2021-1234', 'absent-term'], False)
+        h3 = search(['CVE-2021-1234', 'absent-term'], True)
+        h4 = search(['echo hello'], False)
+    finally:
+        REPO = old
+    ok = len(h1) == 1 and len(h2) == 0 and len(h3) == 1 and len(h4) == 1
+    print(f'[{"PASS" if len(h1) == 1 else "FAIL"}] 单词命中 1 行')
+    print(f'[{"PASS" if len(h2) == 0 else "FAIL"}] 多词 AND 语义（缺词则不报）')
+    print(f'[{"PASS" if len(h3) == 1 else "FAIL"}] --any OR 语义')
+    print(f'[{"PASS" if len(h4) == 1 else "FAIL"}] 后缀过滤（.sh 纳入检索）')
+    print('kbfind selftest', 'PASS' if ok else 'FAIL')
+    return 0 if ok else 1
+
+
 def main():
+    if '--selftest' in sys.argv[1:]:
+        return selftest()
     ap = argparse.ArgumentParser(description="repo 本地知识库检索(web 搜索前先跑这个)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("terms", nargs="*", help="关键词(默认 AND:全部命中才列)")

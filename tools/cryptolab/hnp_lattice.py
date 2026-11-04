@@ -88,6 +88,11 @@ def solve_hnp(n, m_bits, relations, verify=None, log=print):
 
 
 def selftest():
+    try:                      # 依赖闸门：没装 fpylll 就如实 SKIP，而不是崩栈
+        import fpylll  # noqa: F401
+    except Exception as e:
+        print(f"hnp_lattice selftest SKIP（缺 fpylll: {e}；装 pip install fpylll 后可跑）")
+        return 0
     rng = random.Random(1234)
     n = rng.getrandbits(1024) | (1 << 1023) | 1  # 奇模数即可,格不要求素数
     e = 65537

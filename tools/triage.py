@@ -203,7 +203,44 @@ def report(path):
         print('    • dbg.py sys 先看 syscall 流')
 
 
+
+def selftest():
+    """自造靶：gcc 造一个注册 SIGSEGV 处理器 + 调 read/write 的程序，
+    验证 basics/imports/signal_handlers 三条分诊主线。"""
+    import os
+    import tempfile
+    d = tempfile.mkdtemp()
+    src, binp = os.path.join(d, 't.c'), os.path.join(d, 't')
+    open(src, 'w').write('#include <signal.h>\n#include <unistd.h>\n'
+                         'void h(int s){ (void)s; write(1,"x",1); }\n'
+                         'int main(void){ signal(SIGSEGV,h); char b[4];'
+                         ' if(read(0,b,4)<0) return 1; write(1,b,4); return 0; }\n')
+    r = subprocess.run(['gcc', '-O0', '-no-pie', '-fno-pie', '-o', binp, src],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print('triage selftest SKIP（gcc 不可用）')
+        return 0
+    ok = True
+    info = basics(binp)
+    hit = bool(info.get('entry'))
+    ok &= hit
+    print(f'[{"PASS" if hit else "FAIL"}] basics 拿到 entry={info.get("entry", 0):#x}')
+    imps = imports(binp) or {}
+    flat = ','.join(x for v in imps.values() for x in v)
+    hit = 'write' in flat and 'read' in flat
+    ok &= hit
+    print(f'[{"PASS" if hit else "FAIL"}] imports 认出 read/write（分类 {list(imps)}）')
+    sigs = [s[0] for s in signal_handlers(binp)]
+    hit = 11 in sigs
+    ok &= hit
+    print(f'[{"PASS" if hit else "FAIL"}] signal_handlers 命中 SIGSEGV(11)：{sigs}')
+    print('triage selftest', 'PASS' if ok else 'FAIL')
+    return 0 if ok else 1
+
+
 def _cli():
+    if '--selftest' in sys.argv[1:]:
+        return selftest()
     if len(sys.argv) != 2:
         print(__doc__)
         return 2

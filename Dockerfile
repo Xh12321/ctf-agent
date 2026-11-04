@@ -86,7 +86,7 @@ RUN set -eux; \
     /opt/ctf-agent/venv/bin/pip install --upgrade pip; \
     grep -v -i weasyprint /opt/ctf-agent/backend/requirements.txt > /tmp/req.txt; \
     /opt/ctf-agent/venv/bin/pip install --no-cache-dir -r /tmp/req.txt; \
-    /opt/ctf-agent/venv/bin/pip install --no-cache-dir pwntools pycryptodome gmpy2 z3-solver ropper; \
+    /opt/ctf-agent/venv/bin/pip install --no-cache-dir pwntools pycryptodome gmpy2 z3-solver ropper capstone pyelftools fpylll numpy; \
     npm install -g @earendil-works/pi-coding-agent; \
     npm cache clean --force; \
     rm -rf /root/.npm /tmp/req.txt; \

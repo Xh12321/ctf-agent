@@ -35,6 +35,31 @@ tools/checkdiff.py <源码目录>                     # 校验/实现差异清�
 tools/triage.py <bin>（二进制题）                 # IO 模型/信号/壳/imports
 ```
 
+### 1a. 有源码/有协议：先建模，再谈攻击（v2）
+
+```bash
+tools/fingerprint.py <源码/附件目录>            # 家族雷达（照旧）
+# 密码族：先把规范变成可执行模型 + 约定对齐，再离线挖判别器
+python3 tools/mine.py plan --rounds 5 --word-bits 6 --n-words 16   # rc=3 立刻换题
+# 黑盒变换族：先做逐单元可分离性检验，别先统计周期性
+python3 tools/decomp.py --selftest && python3 -c "..."            # 见 tools/README.md
+# 搜索/游戏族：编码未知也能解
+python3 tools/search.py --selftest
+```
+
+### 1c. 每 30 分钟看一次预算表
+
+```bash
+python3 tools/board.py --selftest        # 首次校验
+# 运行期：board.open(code, score, family) / tick(minutes, stall=True) / plan()
+```
+`plan()` 已按 `分值 / (已投分钟 + 1 + 8×无进展)` 排序，`switch`/`stop` 由 stall 上限与同族熔断自动给出。
+
+**三条 v2 硬规则**：
+1. 每个实验先在账本登记（`thrash.py log`），**定性结论不算证据**，以不可行结案必须附定量数据。
+2. 同族连续 2 次失败 → `thrash.py` 报 BLOCK，立即换族/换题，不许"再试一次"。
+3. 任何 flag 只能经 `gate.py verify` 出口；验证器不过就不许提交（连续 2 次失败熔断）。
+
 **硬规则**：`fingerprint` 输出里权重 ≥ 20 的项，必须在 journal 里逐条写
 "采纳/排除 + 一句理由"。不写不许进第 2 步——这是防止"看到线索却不采信"。
 
@@ -99,6 +124,26 @@ tools/budget.py status                         # 看是否该止损（退出码 
 
 预算表（`STALL_LIMIT`）：300 分→6 次，500→9 次，800→12 次，1000→16 次。
 
+### 2.1 买不买 hint（P5 闸门，别靠感觉）
+
+**硬门槛**：已否掉 3 个假设 **或** 20+ 轮无进展。没到门槛不问（问也是浪费一次机会）。
+到门槛后用同一把尺子算两个期望值（单位都是分，`open_rate` 是开新题的机会成本）：
+
+```bash
+tools/budget.py hint --score 700 --stall-rounds 22 --rejected 3 \
+                     --p-solve 0.25 --cycle-min 8 --hint-penalty 0.2 --open-rate 25
+# rc=4 → 该买；rc=0 → 继续自己解 / 换题
+```
+
+| 量 | 含义 |
+|---|---|
+| `EV_cont = p_solve·score − (1/p_solve)·cycle_min·open_rate` | 继续硬解：期望轮数 × 单轮成本换算成机会成本 |
+| `EV_hint = p_after·score·(1−hint_penalty) − 0.5·cycle_min·open_rate` | 买 hint：把握涨（默认 +0.45，封顶 0.95）但按比例扣分 |
+| 决策 | 过门槛 **且** Δ = EV_hint − EV_cont > 0 才买 |
+
+买完**必须**写一句「提示改变了哪个假设」，否则等于没买（下次还会卡同一处）。
+
+
 触发闸门后**只允许三选一**（工具会打印）：
 1. 证据不足 → 先补 triage 卡片，再过"线性化 / 转格 / 不变量重述"三问；
 2. 换题（保留容器，开新题，别串行空烧）；
@@ -124,6 +169,7 @@ tools/checkdiff.py --checklist          # 无源码时人工过清单
 # 一次性机会（提交/解密）前必须先本地端到端过
 tools/templates/exploit_three_stage.py
 tools/tsecbench.py win <code> --flag '<flag>' --lineage self-derived|searched|...
+tools/budget.py hint --score <N> --stall-rounds <R> --rejected <K>   # P5：该不该买 hint（rc=4=买）
 tools/budget.py close <code> --why solved
 ```
 

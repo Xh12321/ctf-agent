@@ -223,7 +223,40 @@ class ProcLens:
 
 
 # ---------- CLI ----------
+
+def selftest():
+    """Region 解析（含 "(deleted)" 尾巴）+ 活进程透镜：PIE 基址页对齐、vaddr0 读到 ELF 头。"""
+    import subprocess
+    import sys as _sys
+    import time
+    ok = True
+    r = Region('7f00a000-7f00b000 r-xp 00001000 fd:01 1234 /tmp/x (deleted)\n')
+    hit = r.size == 0x1000 and r.perms == 'r-xp' and r.offset == 0x1000 and r.path.endswith('(deleted)')
+    ok &= hit
+    print(f'[{"PASS" if hit else "FAIL"}] Region 解析（含 (deleted) 尾巴）')
+    p = subprocess.Popen([_sys.executable, '-c', 'import time; time.sleep(15)'])
+    try:
+        time.sleep(0.5)
+        L = ProcLens(p.pid)
+        hit = L.bias % 0x1000 == 0
+        ok &= hit
+        print(f'[{"PASS" if hit else "FAIL"}] PIE 基址页对齐 bias={L.bias:#x}')
+        hit = L.read(L.header_vaddr, 4) == b'\x7fELF'
+        ok &= hit
+        print(f'[{"PASS" if hit else "FAIL"}] vaddr 读取命中 ELF 头（header_vaddr={L.header_vaddr:#x}）')
+        hit = L.to_vaddr(L.bias + L.header_vaddr) == L.header_vaddr
+        ok &= hit
+        print(f'[{"PASS" if hit else "FAIL"}] 运行时地址 → 链接视图 vaddr 反算')
+    finally:
+        p.kill()
+        p.wait()
+    print('obs selftest', 'PASS' if ok else 'FAIL')
+    return 0 if ok else 1
+
+
 def _cli():
+    if '--selftest' in sys.argv[1:]:
+        return selftest()
     if len(sys.argv) < 3:
         print(__doc__)
         return 2

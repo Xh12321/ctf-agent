@@ -23,10 +23,10 @@
 - [x] P8 checkdiff.py——校验 vs 实现差异清单 CD-01..CD-10(真实 chal.sage 命中 CD-01)
 - [x] P8 keyblob.py——残缺密钥/DER 结构修复(自洽性扫描 + 顺序无关分量自证)
 - [x] P8 infotheory.py——信息率可行性闸门(crc/nonce/lcg,不可行时退出码 3)
-- [x] P8 playbooks/cards/——29 张实战技术卡片(每张带触发指纹/命令/踩坑/出处)
+- [x] P8 playbooks/cards/——39 张实战技术卡片(每张带触发指纹/命令/踩坑/出处)
 - [x] P8 SOP.md——开题→攻坚→收官全流程,每步绑一条可执行命令
 - [x] P8 tools/preflight.sh——环境自检(+--fix),Sage/r2 缺失给替代路线
-- [ ] P5 hint 权衡公式化:3 假设被否或 20+ 轮无进展 → 显式评估 hint 分 vs 预期剩余成本
+- [x] P5 hint 权衡公式化:3 假设被否或 20+ 轮无进展 → 显式评估 hint 分 vs 预期剩余成本 (`tools/budget.py hint`,rc=4=该买;SOP.md §2.1)
 
 ## P1 动机与验收(自解题的速度瓶颈)
 **证据**:某 pwn 题(+600)耗约 30 次调用;某 crypto 题(+1000)仅 8 次。差距 =
@@ -116,7 +116,7 @@ refactor_check 类脚本,验证记录在台账 infra 条目)。
   真实题复验 若干同型题 **全部由新规则排到第 1 位**。
 - 修掉的缺陷:`.v` 不在 `TEXT_EXT` 导致 Verilog 规则永不触发(扩展名规则整条失效)。
 
-### P8-5 技术卡片库(playbooks/cards/,29 张)
+### P8-5 技术卡片库(playbooks/cards/,39 张)
 - 复盘要求的核心物:每张卡 = 触发指纹 / 30 秒判决 / 破局动作 / 反例坑 / 出处。
 - 覆盖:CD-100..107(前 11 题)+ CD-108..128(其余 22 题,横跨 crypto/pwn/web/rev/取证/pyjail)。
 - ✅ 验证:索引 29 行与文件一一对应;卡片中所有命令均已在仓库内实际执行过。
@@ -204,7 +204,46 @@ refactor_check 类脚本,验证记录在台账 infra 条目)。
 
 ### P9-9 脱敏合规(2026-11-03)
 - 平台不允许 agent 内置记忆/单题解法,因此仓库内**不含题号、题名、赛事名、内部地址、样例文件路径**。
-- 清理范围:`tools/*.py`(8 个新工具 + 13 个旧工具)、`playbooks/cards/*.md`(37 张)、
+- 清理范围:`tools/*.py`(8 个新工具 + 13 个旧工具)、`playbooks/cards/*.md`(39 张)、
   `playbooks/{crypto,rev}.md`、`SOP.md`、`IMPROVE.md`、`tools/README.md`。
 - 保留的是**通用判据**（例如"命中率 ≥2.5× 分离""基址必须页对齐""1024 轮"），
   删掉的是**指向具体比赛的标识**；每个工具的 selftest 自带等价靶，能力可独立复验。
+
+
+## P10 验收补记:自测覆盖率(2026-11-04,VERSION 1.1.0 → 1.1.1)
+
+**结论:40/40 项全部完成**(P10 之前唯一未勾的 P5 已随本轮落地)。
+
+改造"做完了没有"不能只看清单勾选,所以对 `tools/` 做了一次覆盖率审计并补齐:
+
+| 审计项 | 改造前 | 改造后 |
+|---|---|---|
+| `selftest_all.sh` 登记数 | 41 | **70** |
+| 全量结果 | 0 失败(但 23 个带 `--selftest` 的工具没被登记) | **70 个工具,失败 0 个(约 80 s)** |
+| 零自测的核心工具 | `patch.py` `triage.py` `obs.py` `gore.py` `kbfind.py` | 全部补 `selftest()` + `--selftest` 入口 |
+
+### P10-1 登记缺口怎么发现的
+`grep -l "selftest" tools/**/*.py` 得到 64 个带自测入口的文件,而 `selftest_all.sh` 只登记 41 个
+——**自测写了但从不运行 ≈ 没写**。补登记 24 项(`cryptolab/*`、`webprobe/*`、`binsecrets/*`、
+`brute/*`、`protocol/*`、`pcap_extract.py`、`templates/el_inject_gen.py`、`dbg.py`、`rop.py`),
+并在循环里加兼容分支:`--selftest` 失败时回退试 `<tool> selftest` 子命令(两种入口风格并存)。
+
+### P10-2 环境缺件必须 SKIP 而不是 FAIL
+`cryptolab/hnp_lattice.py` 依赖 `fpylll`,缺失时原来直接 `ModuleNotFoundError` rc=1,
+让"环境不全"看起来像"代码坏了"。改法:`selftest()` 开头做依赖闸门,缺件打印
+`SKIP（缺 fpylll）` 且 rc=0 —— 与 SOP §环境缺件同一条纪律。
+
+### P10-3 后补的 5 个自测都自带等价靶(不依赖外部样本)
+| 工具 | 靶怎么造 | 断言什么 |
+|---|---|---|
+| `patch.py` | gcc 编译 4 字节标记的小 ELF,临时目录拷贝 | 精确长度写入 + 回读一致;`hang` 对 n<2 拒绝(防错位);save 长度恒等 |
+| `triage.py` | gcc 造一个带 `signal(SIGSEGV,h)` + `read/write` 的 ELF | entry 可解析、imports 归类、信号处理器命中 SIGSEGV |
+| `obs.py` | 解析本进程 `/proc/self/maps` | `(deleted)` 尾巴剥离、PIE 基址页对齐、运行地址→链接视图反算 |
+| `gore.py` | 对非 Go 二进制 | 明确拒绝(找不到 pclntab magic);正样本走 `GORE_SAMPLE=...`,无 Go 工具链时 SKIP |
+| `kbfind.py` | 临时目录造词库 + 样本 | 单词命中、多词 AND、`--any` OR、后缀过滤 |
+
+### P10-4 两个踩过的坑(写进 README 免得重踩)
+1. 入口拦截必须放在 `_cli()`/`main()` **第一行**:有的工具先 `print usage` 再 `parse_args`,
+   拦截插在 `ArgumentParser(` 之前会被 usage 分支吃掉(表现为"只打帮助"或把 `--selftest` 当路径打开)。
+2. 判断自测成败别用 `bash run.sh | tail` 的 `$?`(那是 `tail` 的),要看脚本自己打印的"失败 N 个";
+   单工具循环用 `rc=$?` 紧跟命令取,或 `${PIPESTATUS[0]}`。

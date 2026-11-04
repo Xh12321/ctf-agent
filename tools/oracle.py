@@ -111,7 +111,8 @@ def selftest() -> int:
           plan_integral(blocks=1)["separation"] < 0.1)
 
     # 交叉校验：预算器与真正求解器的结论必须一致（防止"文档说够、代码解不出"）
-    sys.path.insert(0, "/home/user/ctf-analysis/ctf-agent/tools")
+    import os as _os
+    sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
     try:
         import polygf2
         pb = polygf2.budget(133, 16, 3, 512)

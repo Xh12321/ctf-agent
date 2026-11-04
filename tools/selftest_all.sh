@@ -16,6 +16,40 @@ TOOLS=(
   "budget.py"        "metrics.py"    "infotheory.py"  "keyblob.py"
   "fingerprint.py"   "blobfit.py"    "checkdiff.py"   "equiv.py"
   "journal.py"       "cryptolab/spnkit.py"
+  "mine.py"          "decomp.py"    "entropy.py"     "search.py"
+  "gate.py"          "thrash.py"     "transport.py"
+  "disasm.py"        "binmodel.py"   "scheduler.py"  "regress.py"
+  "spec.py"          "dataaudit.py"  "relations.py"  "board.py"     "jailmodel.py" "flagscan.py" "dlp.py"      "webprobe.py" "dotnetmeta.py" "fpabs.py" "macwin.py" "conncheck.py"
+  # --- 子目录工具与 `selftest` 子命令式工具（覆盖率补齐）---
+  "binsecrets/cipher_sweep.py"
+  "binsecrets/fnv32_mitm.py"
+  "binsecrets/gopclntab.py"
+  "brute/http_brute.py"
+  "brute/login_bypass.py"
+  "cryptolab/cipherlab.py"
+  "cryptolab/csidh.py"
+  "cryptolab/gf2poly.py"
+  "cryptolab/hnp_lattice.py"
+  "cryptolab/netclient.py"
+  "cryptolab/spn_break.py"
+  "cryptolab/spn_probe.py"
+  "pcap_extract.py"
+  "protocol/calib.py"
+  "protocol/query.py"
+  "templates/el_inject_gen.py"
+  "webprobe/cmdprobe.py"
+  "webprobe/diffuzz.py"
+  "webprobe/fastcgi.py"
+  "webprobe/paramtriage.py"
+  "webprobe/phpgadget.py"
+  "webprobe/themename.py"
+  "dbg.py"
+  "rop.py"
+  "patch.py"
+  "triage.py"
+  "obs.py"
+  "gore.py"
+  "kbfind.py"
 )
 
 if [ "$#" -gt 0 ]; then
@@ -29,6 +63,10 @@ for t in "${TOOLS[@]}"; do
   f="$REPO/tools/$t"
   [ -f "$f" ] || { printf "%-26s %-4s %s\n" "$t" "-" "文件不存在"; fail=$((fail+1)); continue; }
   out="$("$PY" "$f" --selftest 2>&1)"; rc=$?
+  if [ $rc -ne 0 ]; then                       # 兼容 `selftest` 子命令式工具
+    out2="$("$PY" "$f" selftest 2>&1)"; rc2=$?
+    if [ $rc2 -eq 0 ]; then out="$out2"; rc=0; fi
+  fi
   n=$((n+1))
   if [ $rc -ne 0 ]; then fail=$((fail+1)); fi
   last="$(printf '%s\n' "$out" | tail -1 | cut -c1-64)"

@@ -11,7 +11,7 @@ extract_token() {
 python3 - <<'PYEOF'
 import re, glob, os
 # 自动取最新的 agent提示词接入*.txt(支持 -2/-3 多环境轮换)
-cands = sorted(glob.glob('/home/user/uploads/agent提示词接入*.txt'), key=os.path.getmtime)
+cands = sorted(glob.glob(os.environ.get('TSEC_UPLOADS','/home/user/uploads')+'/agent提示词接入*.txt'), key=os.path.getmtime)
 t = ''
 for f in reversed(cands):
     try:

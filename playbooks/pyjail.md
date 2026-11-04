@@ -32,6 +32,6 @@
 
 ## 3. 纪律
 - 探测完先写"能力地图"进 facts.py,再设计链;
-- 每条链本地 `tools/picklejail.py`/沙箱先验证 pickle 语法与 opcode;
+- 每条链本地 `tools/jailmodel.py`/沙箱先验证 pickle 语法与 opcode;
 - 卡住 → 过一遍 `playbooks/README.md` 强制三问,再考虑搜原题
   (retro 标 searched=yes,并记录"哪个原语没探测到")。

@@ -7,12 +7,12 @@ set -u
 FIX=0; [ "${1:-}" = "--fix" ] && FIX=1
 miss_bin=(); miss_py=()
 echo "== 二进制工具 =="
-for c in python3 gdb strace tshark r2 upx nc curl git; do
+for c in python3 gcc gdb strace tshark r2 upx nc curl git objdump readelf; do
   if command -v "$c" >/dev/null 2>&1; then echo "  ✓ $c"
   else echo "  ✗ $c"; miss_bin+=("$c"); fi
 done
 echo "== Python 库 =="
-for m in pwn z3 Crypto sympy numpy mmh3 requests capstone unicorn; do
+for m in pwn z3 Crypto sympy numpy mmh3 requests capstone unicorn elftools fpylll; do
   if python3 -c "import $m" 2>/dev/null; then echo "  ✓ $m"
   else echo "  ✗ $m"; miss_py+=("$m"); fi
 done

@@ -123,7 +123,54 @@ class Patcher:
         return r.stdout
 
 
+
+def selftest():
+    """自造靶：gcc 造一个非 PIE ELF，验证 vaddr<->offset 往返、expect 误 patch 拦截、
+    精确长度写入、hang 的 n>=2 保护、save 不覆盖原件且长度恒等。"""
+    import os
+    import tempfile
+    d = tempfile.mkdtemp()
+    src, binp = os.path.join(d, 't.c'), os.path.join(d, 't')
+    open(src, 'w').write('#include <stdio.h>\nint magic = 0x11223344;\n'
+                         'int main(void){ printf("%x\\n", magic); return 0; }\n')
+    r = subprocess.run(['gcc', '-O0', '-no-pie', '-fno-pie', '-o', binp, src],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print('patch selftest SKIP（gcc 不可用）')
+        return 0
+    p = Patcher(binp); ok = True
+    rt = all(p.o2v(p.v2o(v)) == v for v, _o, _n in p.phdrs)
+    ok &= rt
+    print(f'[{"PASS" if rt else "FAIL"}] PT_LOAD vaddr<->offset 往返（{len(p.phdrs)} 段）')
+    v0 = p.phdrs[0][0]
+    try:
+        p.patch(v0, b'\x90', expect=b'\xff')
+        print('[FAIL] expect 未拦住脏旧字节'); ok = False
+    except PatchError:
+        print('[PASS] expect 旧字节断言拦住误 patch')
+    old = p._cur(v0, 4)
+    p.patch(v0, b'\x90' * 4, expect=old)
+    if p._cur(v0, 4) == b'\x90' * 4:
+        print('[PASS] 精确长度写入 + 回读一致')
+    else:
+        print('[FAIL] 回读不一致'); ok = False
+    try:
+        p.hang(v0, 1)
+        print('[FAIL] hang(n<2) 未被拒'); ok = False
+    except PatchError:
+        print('[PASS] hang 对 n<2 拒绝（防错位）')
+    out = os.path.join(d, 't.patched')
+    p.save(out)
+    same = os.path.getsize(out) == os.path.getsize(binp)
+    ok &= same
+    print(f'[{"PASS" if same else "FAIL"}] save 长度恒等（{os.path.getsize(out)}B）')
+    print('patch selftest', 'PASS' if ok else 'FAIL')
+    return 0 if ok else 1
+
+
 def _cli():
+    if '--selftest' in sys.argv[1:]:
+        return selftest()
     args = sys.argv[1:]
     if len(args) < 3:
         print(__doc__)

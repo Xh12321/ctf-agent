@@ -106,8 +106,21 @@ def classify(ints):
                 break
         if "p" in out:
             break
-    d = next((v for v in vals if v not in (n, e, out.get("p"), out.get("q"))
-              and abs(v.bit_length() - n.bit_length()) <= 4), None)
+    rest = [v for v in vals if v not in (n, e, out.get("p"), out.get("q"))]
+    d = None
+    if "p" in out and e:
+        # 用数学关系确认, 不信位长: 对几个 m 验证 (m^e)^v == m (mod n)
+        for v in rest:
+            if v < 3:
+                continue
+            try:
+                if all(pow(pow(m, e, n), v, n) == m % n for m in (2, 3, 5)):
+                    d = v
+                    break
+            except Exception:
+                continue
+    if d is None:   # 退回位长启发式（只有 n,e 时不该产出 d, 由 rest 为空保证）
+        d = next((v for v in rest if abs(v.bit_length() - n.bit_length()) <= 4), None)
     if d:
         out["d"] = d
     out["_all"] = vals
@@ -255,7 +268,11 @@ def selftest():
     fails = []
 
     # 1) 造一个真的 512bit RSA 私钥 DER, 再按该形态的方式抹掉前 5 行
-    from Crypto.PublicKey import RSA
+    try:
+        from Crypto.PublicKey import RSA
+    except Exception:
+        print("[selftest] SKIP: 缺 pycryptodome（镜像内已预置，最小环境可跳过）")
+        return 0
     k = RSA.generate(1024)
     der = k.export_key(format="DER")
     b64 = base64.b64encode(der).decode()

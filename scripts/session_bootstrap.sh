@@ -32,19 +32,12 @@ done
 # pwn 侧小件(capstone 3.8M+ROPgadget 极小,值得离线缓存;pwntools 走 PyPI 勿缓存防膨胀)
 python3 -m pip download -q -d "$WHEELS" pycryptodome gmpy2 python-flint numpy python-sat sympy capstone ROPgadget 2>/dev/null || true
 
-step "3/4 工具自检(新工具链)"
-for t in tools/protocol/calib.py tools/protocol/query.py \
-         tools/cryptolab/cipherlab.py tools/cryptolab/gf2poly.py \
-         tools/cryptolab/netclient.py tools/cryptolab/spn_probe.py \
-         tools/cryptolab/spn_break.py tools/cryptolab/hnp_lattice.py \
-         tools/cryptolab/csidh.py tools/journal.py \
-         tools/dbg.py tools/rop.py; do
-  if python3 "$t" --selftest >/dev/null 2>&1; then
-    echo "[ok] $t"
-  else
-    echo "[FAIL] $t"; FAIL=1
-  fi
-done
+step "3/4 工具自检(单一事实源: tools/selftest_all.sh)"
+# 工具清单只在 tools/selftest_all.sh 维护一份，避免两处漂移(曾经:v2 工具只在其中一处登记)
+bash tools/selftest_all.sh >/tmp/selftest_all.log 2>&1 || { echo "[FAIL] selftest_all 有失败项，详见 /tmp/selftest_all.log"; FAIL=1; }
+tail -2 /tmp/selftest_all.log
+echo "[..] 能力验收 (accept_v2)"
+python3 tools/accept_v2.py >/tmp/accept_v2.log 2>&1 && tail -2 /tmp/accept_v2.log || { echo "[FAIL] accept_v2"; FAIL=1; }
 if [ "${*:-}" = "--full" ] || [[ "${*:-}" == *--full* ]]; then
   python3 -m pytest backend -q 2>/dev/null | tail -1 || true
 fi

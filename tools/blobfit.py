@@ -29,7 +29,10 @@ import sys
 from collections import Counter
 
 # ---------------------------------------------------------------- 打分
-FLAG_RE = re.compile(r"(HTB|SEKAI|gctf|hkcert|flag|FLAG|picoCTF|ictf)\{")
+# 前缀集合不写死赛事名(脱敏要求)；需要额外前缀时用 FLAG_PREFIXES=hkcert,picoCTF 覆盖
+FLAG_PREFIXES = tuple(x for x in __import__("os").environ.get(
+    "FLAG_PREFIXES", "flag,FLAG,CTF,ctf").split(",") if x)
+FLAG_RE = re.compile("(" + "|".join(re.escape(p) for p in FLAG_PREFIXES) + r")\{")
 PRINTABLE = set(range(0x20, 0x7F))
 
 

@@ -123,7 +123,40 @@ class GoBin:
         return r.stdout
 
 
+
+def selftest():
+    """负样本必须给明确拒绝；正样本需 GORE_SAMPLE=<go 二进制>（本机无 go 工具链时 SKIP）。"""
+    import os
+    import tempfile
+    ok = True
+    d = tempfile.mkdtemp()
+    src, binp = os.path.join(d, 't.c'), os.path.join(d, 't')
+    open(src, 'w').write('int main(void){ return 0; }\n')
+    r = subprocess.run(['gcc', '-O0', '-o', binp, src], capture_output=True, text=True)
+    if r.returncode == 0:
+        try:
+            GoBin(binp)
+            print('[FAIL] 非 Go 二进制未被拒'); ok = False
+        except RuntimeError as e:
+            print(f'[PASS] 非 Go 二进制明确拒绝：{str(e)[:36]}')
+    else:
+        print('[SKIP] 负样本需要 gcc')
+    sample = os.environ.get('GORE_SAMPLE')
+    if sample and os.path.exists(sample):
+        g = GoBin(sample)
+        fs = g.funcs()
+        hit = len(fs) > 0 and any(n.startswith('main.') for _a, n in fs)
+        ok &= hit
+        print(f'[{"PASS" if hit else "FAIL"}] 正样本解析 {len(fs)} 个函数，含 main.*')
+    else:
+        print('[SKIP] 正样本需要 GORE_SAMPLE=<go 二进制>（本机无 go 工具链）')
+    print('gore selftest', 'PASS' if ok else 'FAIL')
+    return 0 if ok else 1
+
+
 def _cli():
+    if '--selftest' in sys.argv[1:]:
+        return selftest()
     args = sys.argv[1:]
     if len(args) < 2:
         print(__doc__)

@@ -1,0 +1,307 @@
+{
+ "cases": [
+  {
+   "id": "transport.pipe-pty",
+   "cmd": "python3 <REPO>/tools/transport.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "runtime"
+   ]
+  },
+  {
+   "id": "disasm.summary",
+   "cmd": "python3 <REPO>/tools/disasm.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "rev"
+   ]
+  },
+  {
+   "id": "binmodel.model",
+   "cmd": "python3 <REPO>/tools/binmodel.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "rev"
+   ]
+  },
+  {
+   "id": "mine.spn",
+   "cmd": "python3 <REPO>/tools/mine.py --selftest",
+   "expect_rc": 0,
+   "timeout": 300,
+   "tags": [
+    "crypto"
+   ]
+  },
+  {
+   "id": "decomp.decompose",
+   "cmd": "python3 <REPO>/tools/decomp.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "crypto"
+   ]
+  },
+  {
+   "id": "entropy.audit",
+   "cmd": "python3 <REPO>/tools/entropy.py --selftest",
+   "expect_rc": 0,
+   "timeout": 60,
+   "tags": [
+    "crypto"
+   ]
+  },
+  {
+   "id": "search.encoding",
+   "cmd": "python3 <REPO>/tools/search.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "misc"
+   ]
+  },
+  {
+   "id": "gate.breaker",
+   "cmd": "python3 <REPO>/tools/gate.py --selftest",
+   "expect_rc": 0,
+   "timeout": 60,
+   "tags": [
+    "gate"
+   ]
+  },
+  {
+   "id": "thrash.ledger",
+   "cmd": "python3 <REPO>/tools/thrash.py --selftest",
+   "expect_rc": 0,
+   "timeout": 60,
+   "tags": [
+    "gate"
+   ]
+  },
+  {
+   "id": "scheduler.parallel",
+   "cmd": "python3 <REPO>/tools/scheduler.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "runtime"
+   ]
+  },
+  {
+   "id": "spec.extract-align",
+   "cmd": "python3 <REPO>/tools/spec.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "crypto",
+    "model"
+   ]
+  },
+  {
+   "id": "dataaudit.audit",
+   "cmd": "python3 <REPO>/tools/dataaudit.py --selftest",
+   "expect_rc": 0,
+   "timeout": 60,
+   "tags": [
+    "pwn"
+   ]
+  },
+  {
+   "id": "relations.backend",
+   "cmd": "python3 <REPO>/tools/relations.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "crypto"
+   ]
+  },
+  {
+   "id": "e2e.spn_full.s7",
+   "cmd": "python3 <REPO>/tools/regress_cases/spn_full.py 7",
+   "expect_rc": 0,
+   "timeout": 300,
+   "tags": [
+    "e2e",
+    "crypto"
+   ]
+  },
+  {
+   "id": "e2e.spn_full.s19",
+   "cmd": "python3 <REPO>/tools/regress_cases/spn_full.py 19",
+   "expect_rc": 0,
+   "timeout": 300,
+   "tags": [
+    "e2e",
+    "crypto"
+   ]
+  },
+  {
+   "id": "e2e.checker_binary.s7",
+   "cmd": "python3 <REPO>/tools/regress_cases/checker_binary.py 7",
+   "expect_rc": 0,
+   "timeout": 300,
+   "tags": [
+    "e2e",
+    "rev"
+   ]
+  },
+  {
+   "id": "e2e.checker_binary.s19",
+   "cmd": "python3 <REPO>/tools/regress_cases/checker_binary.py 19",
+   "expect_rc": 0,
+   "timeout": 300,
+   "tags": [
+    "e2e",
+    "rev"
+   ]
+  },
+  {
+   "id": "e2e.separable_cipher.s7",
+   "cmd": "python3 <REPO>/tools/regress_cases/separable_cipher.py 7",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "e2e",
+    "crypto"
+   ]
+  },
+  {
+   "id": "e2e.separable_cipher.s19",
+   "cmd": "python3 <REPO>/tools/regress_cases/separable_cipher.py 19",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "e2e",
+    "crypto"
+   ]
+  },
+  {
+   "id": "e2e.noisy_relations.s7",
+   "cmd": "python3 <REPO>/tools/regress_cases/noisy_relations.py 7",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "e2e",
+    "crypto"
+   ]
+  },
+  {
+   "id": "e2e.noisy_relations.s19",
+   "cmd": "python3 <REPO>/tools/regress_cases/noisy_relations.py 19",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "e2e",
+    "crypto"
+   ]
+  },
+  {
+   "id": "e2e.grid_encoding.s7",
+   "cmd": "python3 <REPO>/tools/regress_cases/grid_encoding.py 7",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "e2e",
+    "misc"
+   ]
+  },
+  {
+   "id": "e2e.grid_encoding.s19",
+   "cmd": "python3 <REPO>/tools/regress_cases/grid_encoding.py 19",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "e2e",
+    "misc"
+   ]
+  },
+  {
+   "id": "e2e.payload_constraints.s7",
+   "cmd": "python3 <REPO>/tools/regress_cases/payload_constraints.py 7",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "e2e",
+    "pwn"
+   ]
+  },
+  {
+   "id": "e2e.payload_constraints.s19",
+   "cmd": "python3 <REPO>/tools/regress_cases/payload_constraints.py 19",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "e2e",
+    "pwn"
+   ]
+  },
+  {
+   "id": "board.decision",
+   "cmd": "python3 <REPO>/tools/board.py --selftest",
+   "expect_rc": 0,
+   "timeout": 60,
+   "tags": [
+    "gate"
+   ]
+  },
+  {
+   "id": "jail.probe-synth",
+   "cmd": "python3 <REPO>/tools/jailmodel.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "jail"
+   ]
+  },
+  {
+   "id": "e2e.blind_jail.s7",
+   "cmd": "python3 <REPO>/tools/regress_cases/blind_jail.py 7",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "e2e",
+    "jail"
+   ]
+  },
+  {
+   "id": "e2e.blind_jail.s19",
+   "cmd": "python3 <REPO>/tools/regress_cases/blind_jail.py 19",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "e2e",
+    "jail"
+   ]
+  },
+  {
+   "id": "flagscan.multilayer",
+   "cmd": "python3 <REPO>/tools/flagscan.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "scan"
+   ]
+  },
+  {
+   "id": "dlp.pohlig-hellman",
+   "cmd": "python3 <REPO>/tools/dlp.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "crypto"
+   ]
+  },
+  {
+   "id": "webprobe.ladder",
+   "cmd": "python3 <REPO>/tools/webprobe.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "web"
+   ]
+  }
+ ]
+}

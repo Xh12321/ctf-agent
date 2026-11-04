@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, '/home/user/ctf-agent/tools')
+sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.dirname(__import__('os').path.abspath(__file__))))
 from obs import ProcLens   # 被动观测(非 ptrace,Go/信号 VM 安全)
 
 CMD = ['./game']           # ← 改:目标与参数

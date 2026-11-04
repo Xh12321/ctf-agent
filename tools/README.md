@@ -66,3 +66,70 @@
 | `tools/fmtstr.py` | `fmtstr.py plan --target 0x... --value 0x...` | 格式化字符串最短 payload |
 | `tools/fstringgen.py` | `fstringgen.py num 65` / `gen --target '1+1' --whitelist '...'` | 白名单 jail payload 编译器 |
 | `tools/binleak.py` | `binleak.py elf ./bin` / `base --leak 0x.. --offset 0x..` / `payload --file p.bin` | PIE 基址换算硬闸门 + payload 字节体检 |
+
+## v2 能力层（本轮改造新增，全部带 `--selftest` 且跑随机合成实例）
+
+| 工具 | 用法 | 一句话 | 对应清单项 |
+|------|------|--------|-----------|
+| `tools/transport.py` | `transport.py --selftest` | 统一传输层：`RemoteSession.recv_until` 轮询式接收（分片/逐字节 banner 安全，超时重试而非判死）＋ `PtyProcess` 先 pipe 后 **自动退 pty**（只认 tty 的目标不再白跑） | A2 A3 |
+| `tools/mine.py` | `mine.py --selftest` / `mine.py plan --rounds 5 --word-bits 6 --n-words 16` | 判别器挖掘+密钥恢复合成：对 (活跃块, 结构大小, 深度) 穷举仿真，**实测**正确/错误猜测命中率与"命中集大小"（判据退化会被识别），按两比例检验反解结构数，末轮逐块恢复，密钥编排逐步反演，重加密自校验；预算内不可行时 rc=3 诚实退出 | C1 C2 C3 C12 |
+| `tools/spec.py` | `spec.py <源码.py>` / `--selftest` | 源码→CryptoSpec 自动抽取（排列型 S 盒/P 盒、轮数、长度常量，名字无关）+ **密钥编排抽取**（sbox/bitperm/wordrot 算子序列，递归展开调用）+ 模型生成 + 约定对齐（有密钥精确比对；无密钥退结构签名并如实告警） | B1 |
+| `tools/webprobe.py` | `webprobe.py --ssti <URL> --field text` / `--selftest` | 交互探测阶梯：**渲染判据**（回显原文≠注入失败）+ 自动重试 + 8 条跨引擎 SSTI 电池（jinja/twig/velocity/freemarker/erb/thymeleaf）+ 字段名枚举 + 路由探测；目标不可达时 2 次即早退 | D4/C8 |
+| `tools/dlp.py` | `dlp.py --selftest` | 抽象群离散对数：注入 `mul/pw` 即可用于整数模 p / 置换群 / 矩阵群；阶光滑走 Pohlig–Hellman（逐素数幂暴力或 BSGS + CRT），阶含未分解合数或大素数幂时**如实报不可行** | C6/C7 |
+| `tools/flagscan.py` | `flagscan.py <路径...>` / `--json` / `--selftest` | 多层解码 flag 扫描：原文/反转/rot13/base64/hex/URL 与其 ≤3 层组合，抽 `PREFIX{...}` 候选并按可读性、解码层数、出现次数排名；占位符与 rot13 孪生体自动折叠 | E2 |
+| `tools/jailmodel.py` | `jailmodel.py --selftest` | 盲 jail：字符/词表电池 + 内置探针 → 反推禁用集与执行模式 → 表达式 IR × 三种书写风格（点号/getattr、引号/chr、下划线/chr 拼接）合成候选 → **必须真跑出目标标记**才出口；候选耗尽如实报 infeasible | C8 |
+| `tools/board.py` | `board.py --selftest` | 预算表合流：`density = 分值/(已投分钟+1+8×无进展)`，`decide()` 给 continue/switch/stop（stop 含已解与同族熔断），与 budget.py 的 stall 上限一致 | D6 |
+| `tools/regress_cases/*.py` | `python3 tools/regress_cases/spn_full.py <seed>` | 端到端脱敏用例（源码→建模→攻击→自校验 / 二进制→建模→求解 / 可分离装配 / 带噪关系 / 编码反推 / 数据审计），每例参数随机、可按种子重放 | F2 |
+| `tools/dataaudit.py` | `dataaudit.py --cstring <hex>` / `--selftest` | 数据假设审计：C 串是否真以 NUL 终止（`/bin/sh` 后面接垃圾字节的经典坑）、载荷约束逐条给理由；`satisfy()` 受约束重采样 | C10 C11 |
+| `tools/relations.py` | `relations.py --selftest` | 关系→后端自动决策：`analyze()` 给 needed_samples 与可用后端，`solve()` 依次试 brute/enum/sat/lll，末尾残差复核 | C6 |
+| `tools/disasm.py` | `disasm.py <bin> [--func X] [--json]` | 反汇编摘要器：函数级四类事件（常量比较 / 内存写 / 系统调用 / 字符串引用）压成 ≤20 行列结论；capstone 优先、自动退 objdump | B3 |
+| `tools/binmodel.py` | `binmodel.py --selftest` / `--binary ./chall --length 11 --score-regex 'score (\d+)'` | 二进制→行为模型：Harness 包成预言机 → 逐位置可分离性检验 → 加法模型 / 贪心双路 → **对拍验证**（模型不一致即作废） | B2 |
+| `tools/scheduler.py` | `scheduler.py --selftest` | 三线并行（io/cpu/think）+ 检查点续跑 + 单任务失败隔离 + 超预算标记 + 按收益密度重排 | A7 D4 D6 |
+| `tools/regress.py` | `regress.py --manifest tools/regress_manifest.json [--baseline b.json] [--save-baseline b.json]` | 回归集：清单重放、通过率门槛、耗时基线与"变慢"检出；清单自带 10 个用例 | F2 |
+| `tools/decomp.py` | `decomp.py --selftest` | 黑盒变换结构分解：逐单元可分离性→加法性对拍→`⊕T_i(x_i)` 查表装配，可在**不查询目标输入**的前提下求值（输入被过滤时唯一可行路线）；不可分结构明判否 | C4 |
+| `tools/entropy.py` | `entropy.py --selftest` | 可控参数熵审计 + 可验证暴破壳：`audit([尺寸...])` 给熵上界并与预算比对（超预算拒绝开打），`brute()` 带去重/早退/记账 | C5 |
+| `tools/search.py` | `search.py --selftest` | 模型→搜索编译 + **编码反推**：符号语义未知时靠观测位移学映射，前沿探索遇墙标死并重规划；每轮必新增新格或新墙，保证终止 | C7 |
+| `tools/gate.py` | `gate.py --selftest` | 宣告闸门：验证器注册（对拍/AEAD/重加密/模型一致）→ 形态校验（前缀/字符集/长度）→ 连续 2 次失败熔断；验证器异常按不通过处理 | E1 E2 |
+| `tools/thrash.py` | `thrash.py --selftest` | 假设账本：实验必须声明假设/检验/成本/预期增益；**定性结案一律驳回**（须附 hit_rate/pvalue/bound 等定量证据）；同族连续 2 次失败 BLOCK | D1 D2 D3 |
+| `tools/accept_v2.py` | `accept_v2.py [--seeds 3]` | v2 验收：引擎自测 + 泛化扫描（随机 P 盒 3 种子必须端到端恢复；高扩散族必须判 infeasible） | F1 |
+
+**纪律接线**：`mine/decomp` 这类"仿真挖掘"型引擎必须先在本地把判别器/结构挖出来、把样本量与阈值定死，再打预言机；`gate` 是唯一允许宣告答案的出口；`thrash` 的 BLOCK 高于任何单题收益。
+
+## 自测纪律(2026-11-04 补:覆盖率审计后)
+
+- **新增工具必须同时进 `selftest_all.sh`**。写了 `--selftest` 但没登记 = 从不运行 = 没写。
+  当前登记 **70** 项,全量 `bash selftest_all.sh` 期望输出"共 70 个工具,失败 0 个"。
+- 入口两种风格都支持:`--selftest` 选项 或 `selftest` 子命令;`selftest_all.sh` 里已做回退兼容。
+- 拦截位置:**`_cli()` / `main()` 的第一行**。有些工具先 `print usage` 再 `parse_args`,
+  拦截放在 `ArgumentParser(` 之前会被 usage 分支吃掉(症状:只打帮助,或把 `--selftest` 当文件路径)。
+- 环境缺件(如 `fpylll`、`gcc`)必须打印 `SKIP(...)` 且 **rc=0**,不许 `ModuleNotFoundError` 装成失败。
+- 判成败看脚本自己那行"失败 N 个";`bash x.sh | tail` 的 `$?` 是 `tail` 的。
+
+| 工具 | 用途 |
+|---|---|
+| `budget.py hint --score N --stall-rounds R --rejected K [--p-solve --cycle-min --hint-penalty --open-rate]` | **P5 hint 权衡闸门**:过门槛(3 假设被否 / 20+ 轮无进展)后比较 `EV_cont` 与 `EV_hint`,rc=4 表示该买、rc=0 表示继续自己解(见 `SOP.md` §2.1) |
+
+### 补充索引:只在 selftest 清单里、上面表格没逐条说明的工具
+
+（审计发现:登记 70 项，有 18 项工具在 README/SOP 里查不到名字 —— 会写不会用等于没写。）
+
+| 工具 | 一句话 |
+|---|---|
+| `tools/cryptolab/spnkit.py` | spnkit —— 自定义 AES/SPN 变体黑盒攻击套件(黑盒变体实战 retrofit) |
+| `tools/dotnetmeta.py` | — .NET(PE/CLI) 元数据与 IL 反汇编（取证/逆向通用件） |
+| `tools/fpabs.py` | — 浮点吸收边界（ULP 失效率）分析器 |
+| `tools/macwin.py` | — 位窗口截断 CBC-MAC：隐藏位判定 + 链值消去伪造构造器 |
+| `tools/conncheck.py` | — 出网/内网可达性判定器（"是我的网，还是靶机挂了？"） |
+| `tools/cryptolab/csidh.py` | csidh —— 纯 python CSIDH 群作用库 + 小密钥空间恢复 |
+| `tools/cryptolab/gf2poly.py` | gf2poly —— GF(2)[x] 多项式工具 + 带噪 oracle 攻击两族沉淀 |
+| `tools/cryptolab/hnp_lattice.py` | hnp_lattice —— 隐藏数问题(HNP)通用格求解器 |
+| `tools/cryptolab/netclient.py` | netclient —— 带缓冲的稳健 TCP 行协议客户端(CTF 服务标配) |
+| `tools/cryptolab/spn_break.py` | spn_break —— SPN 积分攻击通用执行器(spn_probe 判 integral 后的下一条命令) |
+| `tools/cryptolab/spn_probe.py` | spn_probe —— SPN 类密码属性探针(选攻击路线的第一命令) |
+| `tools/webprobe/cmdprobe.py` | cmdprobe —— 命令注入连接符/字符过滤器画像 + 绕过通道自动生成 |
+| `tools/webprobe/paramtriage.py` | paramtriage —— 认证态页面的参数面分诊器(实战教训工具化) |
+| `tools/dbg.py` | dbg —— ptrace 极简调试器:无 gdb/strace 沙箱的平替(库 + CLI) |
+| `tools/rop.py` | rop —— gadget 扫描 + ROP 链构建 DSL(偏移/字面量强制分离)+ 对齐/字符串检查 |
+| `tools/patch.py` | 二进制安全 patch(ELF64)：精确长度写入/回读校验、`hang` 防越界、save 长度恒等 |
+| `tools/obs.py` | 运行态进程观测(ProcLens)：`/proc/pid/maps` 解析、PIE 基址、运行地址→vaddr 反算、内存读 |
+| `tools/gore.py` | stripped Go 二进制符号恢复(pclntab 解析)，可配 `GORE_SAMPLE` 做正样本回归 |
