@@ -92,13 +92,31 @@ export function ProjectsPage() {
     setBusy(true);
     setBatchErr("");
     try {
-      let result: { failed?: { id?: string; error?: string }[] } | undefined;
-      if (pendingAction === "delete") result = await api.batchDeleteProjects(ids);
-      if (pendingAction === "start") result = await api.batchStartProjects(ids);
-      if (pendingAction === "stop") result = await api.batchStopProjects(ids);
-      const failed = result?.failed || [];
-      if (failed.length) {
-        setBatchErr(failed.map((f) => `${f.id || ""} ${f.error || ""}`.trim()).join("；"));
+      // 三个后端接口返回形状不同：
+      //   delete → {ok, deleted, missing, stopped}          （无 failed）
+      //   start  → {ok, started, skipped[{id,reason}], missing}
+      //   stop   → {ok, stopped, missing, failed[{id,error}]}
+      // 统一归一成"失败/跳过明细"再拼提示，避免用 any 掩盖契约差异。
+      let problems: { id?: string; reason?: string; error?: string }[] = [];
+      let missing: string[] = [];
+      if (pendingAction === "delete") {
+        const r = await api.batchDeleteProjects(ids);
+        missing = r.missing || [];
+      } else if (pendingAction === "start") {
+        const r = await api.batchStartProjects(ids);
+        problems = r.skipped || [];
+        missing = r.missing || [];
+      } else if (pendingAction === "stop") {
+        const r = await api.batchStopProjects(ids);
+        problems = r.failed || [];
+        missing = r.missing || [];
+      }
+      const msgs = problems.map(
+        (f) => `${f.id || ""} ${f.error || f.reason || ""}`.trim(),
+      );
+      if (missing.length) msgs.push(...missing.map((id) => `${id} not found`.trim()));
+      if (msgs.length) {
+        setBatchErr(msgs.join("；"));
       }
       setSelected(new Set());
       await load();

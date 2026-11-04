@@ -4,4 +4,4 @@ try:
     from .app_version import local_version
     __version__ = local_version()
 except Exception:
-    __version__ = "0.5.0-beta.1"
+    __version__ = "1.1.1"

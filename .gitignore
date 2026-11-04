@@ -13,6 +13,12 @@ ctfagent-claude.env
 **/*.pem
 admin_bootstrap.secret
 
+# 赛事接入凭据/靶机快照 —— 含真实 token、OpenVPN 私钥、PHPSESSID、flag
+uploads/
+/jar.txt
+/dash.html
+/after.html
+
 # python / node
 __pycache__/
 *.pyc

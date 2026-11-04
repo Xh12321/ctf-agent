@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-_FALLBACK = "0.5.0-beta.1"
+_FALLBACK = "1.1.1"
 _CACHE_TTL = 10 * 60
 _cache: dict[str, Any] = {"at": 0.0, "payload": None}
 

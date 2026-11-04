@@ -32,6 +32,12 @@ ctfagent-claude.env
 **/*.env
 backend/data/ctfagent-claude.env
 backend/tests
+# 赛事接入凭据与靶机快照(含真实 token/VPN 私钥/session/flag)——绝不能进镜像
+uploads
+uploads/**
+jar.txt
+dash.html
+after.html
 .dockerignore
 Dockerfile
 scripts/export-hosted-image.sh

@@ -50,6 +50,7 @@ TOOLS=(
   "obs.py"
   "gore.py"
   "kbfind.py"
+  "slab.py"
 )
 
 if [ "$#" -gt 0 ]; then

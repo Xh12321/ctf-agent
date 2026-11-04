@@ -158,6 +158,10 @@ class Settings(BaseSettings):
 
     benchmark_base_url: str = ""
     benchmark_token: str = ""
+    # slab-match 平台（另一套协议，鉴权头 X-Agent-AccessKey）。
+    # base 填平台根地址（如 https://pro.dasctf.com），API 前缀由客户端自己拼。
+    benchmark_slab_base_url: str = ""
+    benchmark_slab_access_key: str = ""
     # 评测父项目同时开打的子题数。默认 3；上限与红队相同 20，由顶栏 CTF 并发调节。
     benchmark_max_concurrency: int = 3
     benchmark_max_concurrency_cap: int = 20

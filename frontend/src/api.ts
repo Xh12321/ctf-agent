@@ -34,6 +34,22 @@ export type AuthMe = {
   default_username?: string | null;
 };
 
+/** 批量启动结果（后端 /api/projects/batch_start）。 */
+export type BatchStartResult = {
+  ok: boolean;
+  started: string[];
+  skipped: { id?: string; reason?: string }[];
+  missing: string[];
+};
+
+/** 批量暂停结果（后端 /api/projects/batch_stop）。 */
+export type BatchStopResult = {
+  ok: boolean;
+  stopped: string[];
+  missing: string[];
+  failed: { id?: string; error?: string }[];
+};
+
 export type LlmProfile = {
   format: "openai" | "anthropic" | string;
   model: string;
@@ -309,9 +325,9 @@ export const api = {
       { method: "POST", headers: J, body: JSON.stringify({ ids }) },
     ),
   batchStartProjects: (ids: string[], confirmRestart = false) =>
-    req<any>("/api/projects/batch_start", { method: "POST", headers: J, body: JSON.stringify({ ids, confirm_restart: confirmRestart }) }),
+    req<BatchStartResult>("/api/projects/batch_start", { method: "POST", headers: J, body: JSON.stringify({ ids, confirm_restart: confirmRestart }) }),
   batchStopProjects: (ids: string[]) =>
-    req<any>("/api/projects/batch_stop", { method: "POST", headers: J, body: JSON.stringify({ ids }) }),
+    req<BatchStopResult>("/api/projects/batch_stop", { method: "POST", headers: J, body: JSON.stringify({ ids }) }),
 
   start: (id: string, confirmRestart = false) =>
     req<any>(`/api/projects/${id}/start?confirm_restart=${confirmRestart ? "true" : "false"}`, { method: "POST" }),

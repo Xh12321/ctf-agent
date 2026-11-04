@@ -30,6 +30,7 @@
 | jwtkit algprobe（自研） | `tools/cloudprobe/jwtkit.py` | `jwtkit.py algprobe --url <exchange> --field <f> [--header kid=k,jku=/files/x.json]`（假签名遍历 alg,错误梯度聚类定位被接受算法;实战教训） |
 | jwtkit kidfile（自研） | `tools/cloudprobe/jwtkit.py` | `jwtkit.py kidfile <原token> --known README.md=/tmp/README.md --url <验证端点> --match '管理员\|admin' [--role admin] [--pem 公钥.pem] [--no-devnull]`（kid=本地文件时:路径形式 ../×N+绝对目录×子目录 × 密钥变体 raw/strip/±换行/去BOM 全矩阵签发重放;含 /dev/null 空密钥与 RS256→HS256 混淆;`--kidfile-selftest`） |
 | tsecbench CLI（自研） | `tools/tsecbench.py` | `python3 <REPO>/tools/tsecbench.py status\|start <code>\|submit <code> <flag>\|close <code>`（token 自动发现;submit 过才 close） |
+| slab CLI（自研） | `tools/slab.py` | `python3 <REPO>/tools/slab.py status\|info <code>\|start <code>\|submit <code> <flag>\|close <code>\|rules`（slab-match 平台，另一套协议；AccessKey 自动发现；`--selftest` 离线自检） |
 | telnet_brute（自研） | `tools/brute/telnet_brute.py` | `python3 <REPO>/tools/brute/telnet_brute.py -H <host> [--users …] [--passes …] [-t 6]`（telnet 弱口令：IAC 协商状态机 + 命中即停 + 概率排序候选；镜像模式 `--mirror`） |
 
 依赖：本机已有 `python3-requests`、`python3-bs4`、`curl`、`figlet`，不必再 pip。
@@ -97,8 +98,7 @@
 
 ## 自测纪律(2026-11-04 补:覆盖率审计后)
 
-- **新增工具必须同时进 `selftest_all.sh`**。写了 `--selftest` 但没登记 = 从不运行 = 没写。
-  当前登记 **70** 项,全量 `bash selftest_all.sh` 期望输出"共 70 个工具,失败 0 个"。
+
 - 入口两种风格都支持:`--selftest` 选项 或 `selftest` 子命令;`selftest_all.sh` 里已做回退兼容。
 - 拦截位置:**`_cli()` / `main()` 的第一行**。有些工具先 `print usage` 再 `parse_args`,
   拦截放在 `ArgumentParser(` 之前会被 usage 分支吃掉(症状:只打帮助,或把 `--selftest` 当文件路径)。

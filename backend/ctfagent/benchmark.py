@@ -182,12 +182,10 @@ _CLOSED_RE = re.compile(
 )
 
 
-class BenchmarkError(Exception):
-    def __init__(self, code: str, message: str, status: int | None = None) -> None:
-        super().__init__(f"[{code}] {message}")
-        self.code = code
-        self.message = message
-        self.status = status
+# BenchmarkError 定义在零依赖的 benchmark_errors.py —— 各平台适配器
+# (benchmark_slab)可以直接 import 它，不必拖进 config → pydantic_settings。
+# 这里保留同名别名做向后兼容：各处 `from .benchmark import BenchmarkError` 不用改。
+from .benchmark_errors import BenchmarkError  # noqa: E402,F401
 
 
 def is_capacity_error(exc: BaseException) -> bool:
@@ -376,17 +374,54 @@ def _bm_cfg(project: dict) -> dict:
     return (project.get("config") or {}).get("benchmark") or {}
 
 
-async def _client_for_parent(parent: dict) -> BenchmarkClient:
-    bm = _bm_cfg(parent)
-    return BenchmarkClient(bm.get("base_url") or settings.benchmark_base_url,
-                           bm.get("token") or settings.benchmark_token)
+# 平台标识 → 客户端工厂。默认 "tsecbench" 走 BenchmarkClient；
+# "slab" 走 SlabClient（slab-match 协议，鉴权头与路径都不同）。
+BENCHMARK_PLATFORMS = ("tsecbench", "slab")
 
 
-async def _client_for_sub(sub: dict) -> tuple[BenchmarkClient, str | None]:
+def _platform_of(cfg: dict) -> str:
+    """从 benchmark 配置里读平台标识，未知/缺省一律当 tsecbench。"""
+    p = str((cfg or {}).get("platform") or "").strip().lower()
+    return p if p in BENCHMARK_PLATFORMS else "tsecbench"
+
+
+def _make_client(platform: str, base: str, token: str, timeout: int = 30):
+    """按平台构造对应的挑战平台客户端。
+
+    两个客户端的接口形状刻意保持一致（list_challenges/start/hint/submit/close），
+    上层业务代码不需要知道底下是哪家平台。
+    """
+    if platform == "slab":
+        from .benchmark_slab import SlabClient
+        return SlabClient(base, token, timeout=timeout)
+    return BenchmarkClient(base, token, timeout=timeout)
+
+
+def _parent_client_args(cfg: dict) -> tuple:
+    """从父项目 config 里解出 (platform, base, token)。"""
+    bm = (cfg or {}).get("benchmark") or {}
+    platform = _platform_of(bm)
+    if platform == "slab":
+        base = bm.get("base_url") or settings.benchmark_slab_base_url
+        token = bm.get("token") or settings.benchmark_slab_access_key
+    else:
+        base = bm.get("base_url") or settings.benchmark_base_url
+        token = bm.get("token") or settings.benchmark_token
+    return platform, base, token
+
+
+async def _client_for_parent(parent: dict):
+    """父项目（整个评测集群）的平台客户端。"""
+    platform, base, token = _parent_client_args((parent.get("config") or {}))
+    return _make_client(platform, base, token)
+
+
+async def _client_for_sub(sub: dict) -> tuple:
     """子项目：token 从父 benchmark 项目取（不在子项目冗余存 token）。"""
     from .projects import get_project
     bm = _bm_cfg(sub)
     uc = bm.get("unique_code")
+    platform = _platform_of(bm)
     base = bm.get("base_url") or settings.benchmark_base_url
     token = settings.benchmark_token
     if sub.get("parent_id"):
@@ -395,7 +430,11 @@ async def _client_for_sub(sub: dict) -> tuple[BenchmarkClient, str | None]:
             pbm = _bm_cfg(parent)
             base = pbm.get("base_url") or base
             token = pbm.get("token") or token
-    return BenchmarkClient(base, token), uc
+            platform = _platform_of(pbm) or platform
+    if platform == "slab":
+        base = bm.get("base_url") or base
+        token = bm.get("token") or token
+    return _make_client(platform, base, token), uc
 
 
 async def probe_environment(project: dict) -> str:
@@ -943,12 +982,10 @@ async def reconcile_orphan_containers(parent_id: str | None = None, *, timeout: 
     for p in parents or []:
         try:
             cfg = _loads(p["config"]) or {}
-            bm = cfg.get("benchmark") or {}
-            base = bm.get("base_url") or settings.benchmark_base_url
-            token = bm.get("token") or settings.benchmark_token
+            platform, base, token = _parent_client_args(cfg)
             if not base or not token:
                 continue
-            client = BenchmarkClient(base, token, timeout=timeout)
+            client = _make_client(platform, base, token, timeout=timeout)
             challenges = await client.list_challenges()
             for ch in challenges or []:
                 st = ch.get("container_status") or "stopped"
@@ -1019,15 +1056,14 @@ async def reconcile_open_containers(timeout: int = 8, *, keep_unfinished: bool =
         parents = await db.fetchall("SELECT * FROM projects WHERE kind='benchmark'")
     except Exception:
         return {"closed": 0, "kept": sorted(keep)}
+
     for p in parents:
         try:
             cfg = _loads(p["config"]) or {}
-            bm = cfg.get("benchmark") or {}
-            base = bm.get("base_url") or settings.benchmark_base_url
-            token = bm.get("token") or settings.benchmark_token
+            platform, base, token = _parent_client_args(cfg)
             if not base or not token:
                 continue
-            client = BenchmarkClient(base, token, timeout=timeout)
+            client = _make_client(platform, base, token, timeout=timeout)
             challenges = await client.list_challenges()
             for ch in challenges or []:
                 if (ch.get("container_status") or "stopped") == "stopped":

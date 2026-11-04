@@ -38,11 +38,27 @@ def find_token() -> str:
     for env in ("TSEC_TOKEN", "BENCHMARK_TOKEN"):
         if os.environ.get(env):
             return os.environ[env]
+    cands: list[str] = []
     f = os.environ.get("TSEC_TOKEN_FILE")
-    cands = [f] if f and os.path.exists(f) else []
-    cands += sorted(glob.glob(os.path.expanduser(
-        "~/uploads/agent提示词接入*.txt")), key=os.path.getmtime, reverse=True)
-    for p in cands:
+    if f and os.path.exists(f):
+        cands.append(f)
+    # 候选目录: TSEC_UPLOADS 优先,再仓库内 uploads/,最后 home/uploads。
+    # 只找 ~/uploads 是不够的——实际部署里真正放接入文件的往往是仓库根的
+    # uploads/,home 那份常常根本不存在,于是永远拿不到 token。
+    dirs: list[str] = []
+    env_dir = os.environ.get("TSEC_UPLOADS")
+    if env_dir:
+        dirs.append(env_dir)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    dirs.append(os.path.join(repo_root, "uploads"))
+    dirs.append(os.path.expanduser("~/uploads"))
+    dirs.append("/home/user/uploads")
+    for d in dirs:
+        d = os.path.abspath(os.path.expanduser(d))
+        if os.path.isdir(d):
+            cands += glob.glob(os.path.join(d, "agent提示词接入*.txt"))
+    for p in sorted(cands, key=lambda x: os.path.getmtime(x) if os.path.exists(x) else 0,
+                    reverse=True):
         try:
             m = TOKEN_RE.search(open(p, encoding="utf-8", errors="ignore").read())
         except OSError:

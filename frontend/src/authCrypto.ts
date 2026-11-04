@@ -39,7 +39,14 @@ async function encryptWithSubtle(pem: string, data: Uint8Array): Promise<string>
     false,
     ["encrypt"],
   );
-  const cipher = await subtle.encrypt({ name: "RSA-OAEP" }, key, data);
+  // TS 的 BufferSource 在新 lib 声明里收窄到 ArrayBufferView<ArrayBuffer>，
+  // 而 Uint8Array 的底层 buffer 泛型可能是 ArrayBufferLike（如 SharedArrayBuffer），
+  // 直接传会报类型不匹配。这里显式拷一份到确定是 ArrayBuffer 的新缓冲区。
+  const cipher = await subtle.encrypt(
+    { name: "RSA-OAEP" },
+    key,
+    new Uint8Array(data),
+  );
   return bytesToB64(cipher);
 }
 
