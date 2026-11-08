@@ -26,5 +26,5 @@
   ② 只测"平衡性"不测"判别力" → 结构铺满值空间时任何猜测都命中，必须量命中集大小；
   ③ 有源码却直接上网打 → 配额与可复现性双输，先建模再采样；
   ④ 采样完不落盘 → 中断即重来，`scheduler` + `query.py --out` 双保险。
-- **验收命令**：`bash tools/selftest_all.sh`（32 个工具）→ `python3 tools/accept_v2.py`（引擎 + 随机化泛化扫描）
+- **验收命令**：`bash tools/selftest_all.sh`（全部登记工具）→ `python3 tools/accept_v2.py`（引擎 + 随机化泛化扫描）
   → `python3 tools/regress.py --manifest tools/regress_manifest.json --baseline <base>`（通过率 + 变慢检出）。

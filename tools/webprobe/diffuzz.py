@@ -56,6 +56,11 @@ def http_class(base_cfg: dict, payload: str, keywords: list[str]) -> dict:
         data = (base_cfg.get("data") or "").replace("{PAYLOAD}", payload) or None
         headers = {k: v.replace("{PAYLOAD}", payload)
                    for k, v in (base_cfg.get("headers") or {}).items()}
+        # 教训:data 是字符串时 requests 不会补 Content-Type,服务端取不到表单
+        # 字段 → 全部 500/空响应,看起来"这个点没有注入",实际是请求发得不合法。
+        if isinstance(data, str) and not any(
+                k.lower() == "content-type" for k in headers):
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
         r = requests.request(base_cfg["method"], url, timeout=base_cfg["timeout"],
                              data=data, headers=headers,
                              allow_redirects=False, verify=False)
@@ -173,9 +178,23 @@ def run_matrix(args) -> int:
     clusters: dict[str, list[str]] = {}
     for p, cls in results:
         clusters.setdefault(sig_of(cls), []).append(p)
-    bi = args.baseline if 0 <= args.baseline < len(payloads) else 0
-    baseline_sig = sig_of(results[bi][1])
-    print(f"== 基线(payload#{bi}): {baseline_sig}")
+    # 基线用中性 control(而非 payload#0):payload#0 本身是探测,拿去当基线会让
+    # "整簇 500"看起来像"与基线一致",掩盖请求构造错误。
+    control = getattr(args, "control", None) or "CTRL_9x_neutral"
+    try:
+        c_sig = sig_of(http_class(cfg, control, keywords))
+    except Exception as e:  # noqa: BLE001
+        c_sig = f"__ERR__ {type(e).__name__}"
+    bl = getattr(args, "baseline", None)
+    if bl is not None and 0 <= bl < len(results):
+        baseline_sig = sig_of(results[bl][1])
+        print(f"== 基线(payload#{bl}): {baseline_sig}")
+    else:
+        baseline_sig = c_sig
+        print(f"== 基线(control={control!r}): {baseline_sig}")
+    if all(sig_of(c) == c_sig for _, c in results):
+        print("  [!] 所有 payload 与中性 control 完全一致:该点大概率没进 sink。")
+        print("      先确认:参数名是否正确?字符串 body 是否缺 Content-Type(本工具已自动补)?")
     print(f"== 聚类({len(clusters)} 簇 / {len(payloads)} 发):")
     for sig, ps in sorted(clusters.items(), key=lambda kv: -len(kv[1])):
         mark = "  [基线簇]" if sig == baseline_sig else "  [差异!]"
@@ -278,7 +297,9 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--split", type=int, default=0, help="TCP:分段发送字节数")
     ap.add_argument("--delay", type=float, default=0.0, help="TCP:分段间隔秒")
-    ap.add_argument("--baseline", type=int, default=0, help="基线 payload 下标")
+    ap.add_argument("--baseline", type=int, default=None,
+                    help="把某个 payload 当基线(默认用中性 control)")
+    ap.add_argument("--control", default=None, help="中性基线值(默认 CTRL_9x_neutral)")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
     if a.selftest:

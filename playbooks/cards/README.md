@@ -44,6 +44,19 @@
 | CD-134 | RSA 奇偶预言机 1024 轮 | crypto/RSA | selftest 复现 | 5/5 恰好 1024 轮 |
 | CD-135 | SPN 积分攻击 + 逆编排 | crypto/SPN | selftest 复现 | 本地 SPN 恢复真密钥 |
 | CD-136 | 开打前先问三个预算问题 | 流程/闸门 | selftest 复现 | oracle.py 交叉校验 |
+| CD-137 | v2 能力层：模型-判据-预算三层闸门 | 流程/闸门 | selftest 复现 | 本仓工具链 |
+| CD-138 | 线性尾部 + 逐字节非线性：逆线性建表 | crypto/分组 | selftest 复现 | septable.py 留出验证 |
+| CD-139 | 值域粗粒度预言机：无回绕标定二分 | crypto/oracle | selftest 复现 | coarsebisect.py 自证 |
+| CD-140 | 反射型判据状态机 + 按上下文合成 | web/XSS | selftest 复现 | reflect_sink.py 三上下文 |
+| CD-141 | 对象 ID / 身份来源：三语义 + 副作用在别处 | web/IDOR | selftest 复现 | objid_fuzz.py 4/4 + header_identity 2/2 |
+| CD-142 | include 型 sink 四通道：远程包含优先 | web/LFI | selftest 复现 | include_probe.py 双通道命中 |
+| CD-143 | 数值型盲 oracle：布尔化 + ord 二分 | web/oracle | selftest 复现 | oracle_num.py 4/4 |
+| CD-144 | 枚举面：方法矩阵/参数命名/多步表单/二阶渲染 | web/枚举 | selftest 复现 | 四个枚举器全绿 |
+| CD-145 | 先判 sink 可达性，再决定是否继续 | web/判据 | selftest 复现 | sinkpreflight 3/3 + race 1/1 |
+| CD-146 | 载荷的"落地字节"才被执行（通道转义→语法校验） | web/传输层 | selftest 复现 | escapechain 7/7 + 真机复现 |
+| CD-147 | 删除型黑名单的"再生"绕过 | web/过滤绕过 | selftest 复现 | bytepass 10/10 + 真机复现 |
+| CD-148 | 上下文为空 ≠ 拿不到密钥（框架对象图里的配置副本） | web/模板注入 | selftest 复现 | objgraph 16/16 + 真机复现 |
+| CD-149 | 响应取证：四种结局与"0 字节"的真义 | web/响应语义 | selftest 复现 | respforensics 9/9 + 真机复现 |
 
 > 加卡规则（P9 更新：129–136 全部对应"未解题转成的通用工具"）：**只在真解出/真证伪之后加**；"看起来可能"的东西写进 playbook 正文，
 > 不进卡片库——卡片库的信噪比就是它的全部价值。

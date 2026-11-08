@@ -88,11 +88,45 @@ tools/oracle.py plan --kind integral   --blocks 32 --box-bits 6
 | `printf(buf)` 且可控制 buf | `tools/fmtstr.py plan --target .. --value ..` |
 | f-string / eval 白名单 jail | `tools/fstringgen.py gen --target .. --whitelist ..` |
 | 启动打印 `leaked: 0x...` 的 PIE | `tools/binleak.py base --leak .. --offset ..` |
+| 块间差分恒定 / 换一字节输出差分张成 ≤8 维 | `tools/cryptolab/septable.py probe --pairs ..`（线性尾部→逆线性建表） |
+| 解密接口只回比特长度/坐标奇偶等值域粗信号 | `tools/coarsebisect.py plan --nbits .. --pt-bits ..`（无回绕标定二分） |
+| 回显被改/被剥但不知道改了什么（XSS/反思型） | `tools/webprobe/reflect_sink.py probe --url .. --param ..`（净化器量化+按上下文合成，状态机分辨"执行了但参数不对"） |
+| URL/表单里出现像 ID 的数字 | `tools/webprobe/objid_fuzz.py probe --url '..{id}..' --known <自己的ID> --span 900`（先学 401/404 语义再扫；`--action --observe` 管"后果在别处"） |
+| 认证可能来自请求头 | `tools/webprobe/header_identity.py probe --url ..` → `sweep --header X-UserId --end 120000`（含无连字符拼写变体） |
+| 用户输入进了 include/require/模板加载 | `tools/webprobe/include_probe.py probe --url .. --param .. --path /flag`（读→远程包含→data→input 四通道排名） |
+| 提交表达式但只回一个数字（行数/长度） | `tools/oracle_num.py calibrate/filter/findglobals/extract`（`1 if cond else 0` 布尔化 + ord 二分） |
+| 401/403 但页面显然有内容 | `tools/webprobe/method_matrix.py probe --url ..`（9 方法×覆盖头，仅 2xx 算绕过） |
+| 参数改了没反应（疑名字不对） | `tools/webprobe/param_names.py probe --url .. --base-name user_id --values 14,9999`（双值差分判活） |
+| 注册/向导多步流程走不通或跳回 | `tools/webprobe/wizard.py walk --start .. --probe '{{7*7}}' --expect 49`（逐字段注入） |
+| 写接口正常但找不到渲染点 | `tools/webprobe/secondorder.py scan --seed .. [--read ..]`（二阶渲染） |
+| 延时/反序列化/竞态疑似"全无反应" | `tools/webprobe/sinkpreflight.py timing\|deser`、`tools/webprobe/race.py run`（先判可达性再决定投入） |
+| 载荷要穿过日志/请求头/JSON 才被执行 | `tools/escapechain.py run --payload .. --channel access-log-apache --check php`（**先算落地字节再判能否编译**；被通道转义改坏时它会给出单引号/无引号替代并 rc=3） |
+| 过滤是"删掉某些串"（str_replace 一类） | `tools/bytepass.py solve --remove '../,./' --target '../'`（再生绕过自动反解；无解时给绝对路径/编码变体） |
+| 模板注入但上下文为空 | `tools/objgraph.py scan --engine django --url '..{P}..'`（按引擎列高价值对象路径；密钥副本常在签名器/会话/消息存储上） |
+| 同一请求有多种"长得一样"的结局 | `tools/respforensics.py calibrate --url '..{P}..'` → `classify`（**先标定 不存在/空/致命 三态**；0 字节通常是"读了且执行失败"而不是"不存在"） |
+
+**判据闸门（新）：先问"这个响应差分意味着什么"**
+- 反射型：**载荷被原样回显 ≠ 没漏洞**，要看文案——`can't use '<tok>'`＝该 token 被点名拦；
+  `alert with X instead of "XSS"`＝**载荷已执行**只是参数不对（常见：服务端把字面量 XSS 删了，用拼接/fromCharCode）；
+  载荷整体消失＝净化器删掉（换上下文：属性注入不需要 `<`）；`Good Luck/Start`＝根本没进 sink。
+- 对象型：`401/403` 一般＝**存在但不属于我**（不是"不存在"）；`200 空壳`才是"不存在"。
+  动作类接口若"不返回内容"，必须把**副作用页面**拉出来做基线 diff（而且基线要在动作**之前**取）。
+- 头认证：同一身份头的拼写差异（`X-UserId` vs `X-User-Id` vs `X_Uid`）本身就是一道坎，
+  别试 3 个变体就判"不认头"。
+- 数值 oracle：错误回显里带 id 时，必须先做**数字归一化**再聚类，否则每条都是"新身份"。
+
+**建模闸门（打之前先过，避免整段空转）**
+1. **黑盒变换题**：先做**可分离性检验**（单字节扰动→差分子空间秩；块间差分是否恒定），再谈仿射/统计。
+   把整体当"单 S 盒"拟合必然 inconsistent —— 这是模型错，不是题难。
+2. **粗粒度预言机**：先求**无回绕的可比性**（乘子让 `m·f < n`）再二分；K 要同时满足
+   `K <= nbits-3`（无回绕）与 `K >= 2·pt_bits`（分割点分辨率 ≤1）。只满足前者会卡在固定位宽收不拢。
+3. **任何模型必须过留出验证**：≥10 组新鲜样本逐位一致，或 `pow(m,e,n)==ct` 自证；无验证按未验证处理。
+4. **格式前置**：提交口(flag/checker/协议)的接受格式在第 10 分钟内枚举一次，别在最后 20 分钟才发现"答案对、格式错"。
 
 ### 1d. 新环境第一件事
 
 ```bash
-bash <REPO>/tools/selftest_all.sh      # 18 个工具自检，一张表看清环境是否合格
+bash <REPO>/tools/selftest_all.sh      # 全部登记工具自检，一张表看清环境是否合格
 ```
 环境缺件（binutils/gcc/pycryptodome）时工具应"自检通过 + 明确 SKIP 或安装提示"，
 不应崩栈；若崩栈按报错修，别带着残缺环境开题。

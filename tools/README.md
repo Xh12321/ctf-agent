@@ -133,3 +133,25 @@
 | `tools/patch.py` | 二进制安全 patch(ELF64)：精确长度写入/回读校验、`hang` 防越界、save 长度恒等 |
 | `tools/obs.py` | 运行态进程观测(ProcLens)：`/proc/pid/maps` 解析、PIE 基址、运行地址→vaddr 反算、内存读 |
 | `tools/gore.py` | stripped Go 二进制符号恢复(pclntab 解析)，可配 `GORE_SAMPLE` 做正样本回归 |
+| `tools/cryptolab/septable.py` | septable —— 「线性尾部 + 逐字节非线性」黑盒分组密码：可分离性判定 + 逆线性后逐字节建表复原(不恢复密钥，带留出验证) |
+| `tools/coarsebisect.py` | coarsebisect —— 值域粗粒度预言机(只回比特长度/坐标奇偶)：无回绕标定二分 + pow 自证；K 双约束=无回绕 & 分割点分辨率 |
+| `tools/webprobe/reflect_sink.py` | reflect_sink —— 反射点上下文/净化器画像(剥标签名/剥空格/剥引号/剥字面量XSS/点名黑名单) + 按上下文合成候选；判定状态机区分 PASS / ARG_MISMATCH(载荷执行了但参数不是字面量) / BLACKLIST / DROPPED / REFLECTED |
+| `tools/webprobe/objid_fuzz.py` | objid_fuzz —— 对象 ID 越权分诊：先学「我的/不存在」基线语义(401=存在非我)，再 ±span 扫 + 粗网格；`--action --observe` 处理"后果在别处"(动作改状态、在另一页观测) |
+| `tools/webprobe/header_identity.py` | header_identity —— 自定义身份头发现：连字符/无连字符/下划线全变体 × 值重放 diff；`sweep` 按**数字归一化签名**聚类找特权身份(避免"回显 id"把每条都当成新身份) |
+| `tools/webprobe/include_probe.py` | include_probe —— include/require sink 四通道排名：直接读(编码×深度) → 远程包含(内置任意路径载荷服务器) → data:// → php://input；自动探测本机出口 IP 并报告容器是否回连 |
+| `tools/oracle_num.py` | oracle_num —— 数值型盲 oracle 作业台：calibrate(0/1/2/10 判 metric) / filter(禁用字符画像) / findglobals(按 `__init__.__globals__` 含 popen 定位类，不猜下标) / extract(ord 二分 ≈7 次/字符) |
+| `tools/webprobe/method_matrix.py` | method_matrix —— 鉴权方法矩阵：9 方法 × 大小写 × 方法覆盖头 × `?_method=`，只有拿到 2xx 内容才判 BYPASS(405/501 不算)；带 flag 抓取 |
+| `tools/webprobe/param_names.py` | param_names —— 参数命名变体(驼峰/下划线/别名) **双值差分判活**：同一名字发两个不同值，响应有差异=被服务端读取；专治"名字猜错被静默忽略" |
+| `tools/webprobe/wizard.py` | wizard —— 多步表单自动走流程(含 csrf/redirect/Host 伪造) + 逐字段注入探针，判 `EVALUATED/REFLECTED/DROPPED`；专治"注入点在第 1 步而我一直在试最后一步" |
+| `tools/webprobe/secondorder.py` | secondorder —— 二阶渲染点发现：把标记写进每个字段，再扫全站链接+指定读页面，区分 `EVALUATED/RAW/ESCAPED`；专治"写入响应里看不到渲染" |
+| `tools/webprobe/race.py` | race —— 竞态窗口压测：每轮 Barrier 对齐 + target 与基线逐轮差分 + 命中即停(支持 `--expect`)；专治"手写线程其实被串行化" |
+| `tools/webprobe/sinkpreflight.py` | sinkpreflight —— sink 前置可行性：`timing` 用中位数判"到底有没有执行 SQL"(DB 未部署时提前判死)、`deser` 用正常/畸形/非 base64 三态判"cookie 是否真被反序列化" |
+
+## 载荷落地 / 绕过 / 对象图 / 响应取证（把"手搓"固化成命令）
+
+| 工具 | 路径 | 用法 |
+|------|------|------|
+| escapechain（自研） | `tools/escapechain.py` | `escapechain.py run --payload '<?php ... ?>' --channel access-log-apache --check php` —— **载荷落地字节预演**。载荷穿过日志/请求头/JSON/表单时会被改写（如 `"` → `\"`），落地后可能直接语法错误；本工具先算出落地字节，再用 `php -l` / `node --check` 真编译校验，被改坏时给出单引号/无引号替代并 `rc=3`。`--channel` 见 `escapechain.py channels` |
+| bytepass（自研） | `tools/bytepass.py` | `bytepass.py solve --remove '../,./' --target '../'` —— 删除型黑名单的**再生绕过反解**（多次删删出新相邻关系，如 `.....///` → `../`）。BFS 最短解 + 多段构造任意深度；无解时给绝对路径/编码变体，`rc=3` |
+| objgraph（自研） | `tools/objgraph.py` | `objgraph.py scan --engine django --url 'http://h/p?n={P}'` —— 模板注入的**对象图探测**。按引擎（django/flask/jinja2/twig/spring）列高价值路径并直接扫：配置表被打码时，密钥副本仍在签名器/会话/消息存储上；内置抽取器认 flag/长 hex/base64/`django.http.cookies` 前缀 |
+| respforensics（自研） | `tools/respforensics.py` | `respforensics.py calibrate --url 'http://h/p?f={P}'` → `classify --value /etc/passwd` —— **响应取证**。同一参数会有"不存在/存在但空/存在但致命错误/可读"四种结局，先标定基线（status+size+sha）再判；**0 字节是"读了且执行失败"，不是"不存在"** |

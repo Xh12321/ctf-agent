@@ -37,6 +37,24 @@
    ]
   },
   {
+   "id": "septable.linear-tail",
+   "cmd": "python3 <REPO>/tools/cryptolab/septable.py --selftest",
+   "expect_rc": 0,
+   "timeout": 300,
+   "tags": [
+    "crypto"
+   ]
+  },
+  {
+   "id": "coarsebisect.value-range",
+   "cmd": "python3 <REPO>/tools/coarsebisect.py --selftest",
+   "expect_rc": 0,
+   "timeout": 300,
+   "tags": [
+    "crypto"
+   ]
+  },
+  {
    "id": "decomp.decompose",
    "cmd": "python3 <REPO>/tools/decomp.py --selftest",
    "expect_rc": 0,
@@ -299,6 +317,142 @@
    "cmd": "python3 <REPO>/tools/webprobe.py --selftest",
    "expect_rc": 0,
    "timeout": 180,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "webprobe.reflect-sink",
+   "cmd": "python3 <REPO>/tools/webprobe/reflect_sink.py --selftest",
+   "expect_rc": 0,
+   "timeout": 240,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "webprobe.objid-fuzz",
+   "cmd": "python3 <REPO>/tools/webprobe/objid_fuzz.py --selftest",
+   "expect_rc": 0,
+   "timeout": 240,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "webprobe.header-identity",
+   "cmd": "python3 <REPO>/tools/webprobe/header_identity.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "webprobe.include-probe",
+   "cmd": "python3 <REPO>/tools/webprobe/include_probe.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "oracle-num.blind-eval",
+   "cmd": "python3 <REPO>/tools/oracle_num.py --selftest",
+   "expect_rc": 0,
+   "timeout": 300,
+   "tags": [
+    "web",
+    "crypto"
+   ]
+  },
+  {
+   "id": "webprobe.method-matrix",
+   "cmd": "python3 <REPO>/tools/webprobe/method_matrix.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "webprobe.param-names",
+   "cmd": "python3 <REPO>/tools/webprobe/param_names.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "webprobe.wizard",
+   "cmd": "python3 <REPO>/tools/webprobe/wizard.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "webprobe.secondorder",
+   "cmd": "python3 <REPO>/tools/webprobe/secondorder.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "webprobe.race",
+   "cmd": "python3 <REPO>/tools/webprobe/race.py --selftest",
+   "expect_rc": 0,
+   "timeout": 240,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "webprobe.sink-preflight",
+   "cmd": "python3 <REPO>/tools/webprobe/sinkpreflight.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "escapechain.landing",
+   "cmd": "python3 <REPO>/tools/escapechain.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "bytepass.regen",
+   "cmd": "python3 <REPO>/tools/bytepass.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "objgraph.frameworks",
+   "cmd": "python3 <REPO>/tools/objgraph.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
+   "tags": [
+    "web"
+   ]
+  },
+  {
+   "id": "respforensics.forensics",
+   "cmd": "python3 <REPO>/tools/respforensics.py --selftest",
+   "expect_rc": 0,
+   "timeout": 120,
    "tags": [
     "web"
    ]
