@@ -29,10 +29,29 @@ tools/metrics.py <events.csv>
 ## 1. 开题（第 0 分钟，不写一行 exploit）
 
 ```bash
+tools/route.py record --task <code> --observe '<你看到的形状, 一句话>'   # G0 路由闸门（强制）
 tools/budget.py open <code> --score <N>          # 建档，按分数定预算
 tools/fingerprint.py <题目源码/附件目录>          # 指纹 → 攻击家族雷达
 tools/checkdiff.py <源码目录>                     # 校验/实现差异清单
 tools/triage.py <bin>（二进制题）                 # IO 模型/信号/壳/imports
+```
+
+### G0 路由闸门（硬性，不写第一个请求之前必须过）
+
+**为什么要它**：有一轮 15 题里至少 6 题所需能力**早就在仓库里**（IDOR 枚举、反射净化器画像、
+include 四通道、sink 可达性判死），卡片与路由表全都在 —— 但仍然手搓 curl。
+根因是"文档化 ≠ 可发现"：没有任何机制强迫我过一遍路由表。
+
+**闸门规则**：
+1. 用**一句话**描述你看到的形状（"URL 里像 ID 的数字"、"过滤是 str_replace 删 ../"…），
+   跑 `route.py record`。它会把 SOP 路由表 + 全部卡片按中文二元组/英文整词匹配，
+   并落一条 `work/<code>/route.json`。
+2. `route.py check --task <code>` 必须在写第一个手搓请求前通过（rc=0）。
+3. **命中就必须先跑现成工具**；确实不适用才手搓，并在 `--reason` 里写清为什么。
+4. 无命中 → rc=3，允许手搓，但理由要落到记录里（事后复盘时这就是"新能力缺口"的来源）。
+
+```bash
+tools/route.py check --task <code>     # rc=3 = 还没过闸门，回去 record
 ```
 
 ### 1a. 有源码/有协议：先建模，再谈攻击（v2）
@@ -106,6 +125,32 @@ tools/oracle.py plan --kind integral   --blocks 32 --box-bits 6
 | 同一请求有多种"长得一样"的结局 | `tools/respforensics.py calibrate --url '..{P}..'` → `classify`（**先标定 不存在/空/致命 三态**；0 字节通常是"读了且执行失败"而不是"不存在"） |
 
 **判据闸门（新）：先问"这个响应差分意味着什么"**
+
+### 判据闸门 2：先问"这个状态是不是我自己搞坏的"（自污染）
+
+有一轮我把载荷放进访问日志，载荷被通道转义改坏 → 生成的文件含语法错误 →
+该文件此后**永远返回 0 字节**。我把它读成"没写进去"，于是继续换 payload，
+三种补救写法全无效，最后靠**重开容器**才恢复。坏状态是我自己造的，而且有明确特征。
+
+两条可自动识别的形态，**开题后每换一个攻击点就跑一次**：
+
+```bash
+tools/selfpoison.py drift --url 'http://h/p?f={P}' --value /etc/hostname --n 5
+tools/selfpoison.py stuck --url 'http://h/p?f={P}' --values '/etc/hostname,/etc/passwd,/nope'
+```
+
+| 形态 | 判据 | 含义 | 处置 |
+|---|---|---|---|
+| **drift** | 同一请求连发 N 次，指纹在变（尤其尺寸单调增大） | 我的探测在**改服务端状态**（日志追加/计数器/缓存） | 此时的"差异"不能当漏洞证据；先换只读观察点 |
+| **stuck** | N 个语义不同的值给出**同一指纹** | 输入对响应无影响 | 若该点**曾经**对不同值给过不同响应 → **环境已被我污染**，先重置 |
+
+**自污染优先原则**：`stuck` + 曾经不同 → **先重置环境（重开容器最快）**，
+不要继续调 payload。只有当"重开/换会话/换等价的未污染观察点"三条都排除后，
+才把这个点判成"没到 sink"并换攻击面。
+
+**同时记住反向纪律**：写坏环境最常见的成因是载荷被通道改写。
+落载荷进日志/请求头/序列化结构之前，先 `tools/escapechain.py run --channel <通道> --check <语言>`
+预演落地字节。
 - 反射型：**载荷被原样回显 ≠ 没漏洞**，要看文案——`can't use '<tok>'`＝该 token 被点名拦；
   `alert with X instead of "XSS"`＝**载荷已执行**只是参数不对（常见：服务端把字面量 XSS 删了，用拼接/fromCharCode）；
   载荷整体消失＝净化器删掉（换上下文：属性注入不需要 `<`）；`Good Luck/Start`＝根本没进 sink。

@@ -456,6 +456,24 @@
    "tags": [
     "web"
    ]
+  },
+  {
+   "id": "route.gate",
+   "cmd": "python3 <REPO>/tools/route.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "process"
+   ]
+  },
+  {
+   "id": "selfpoison.detect",
+   "cmd": "python3 <REPO>/tools/selfpoison.py --selftest",
+   "expect_rc": 0,
+   "timeout": 180,
+   "tags": [
+    "process"
+   ]
   }
  ]
 }

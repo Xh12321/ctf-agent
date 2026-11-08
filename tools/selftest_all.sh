@@ -22,6 +22,7 @@ TOOLS=(
   "spec.py"          "dataaudit.py"  "relations.py"  "board.py"     "jailmodel.py" "flagscan.py" "dlp.py"      "webprobe.py" "dotnetmeta.py" "fpabs.py" "macwin.py" "conncheck.py"
   # --- 载荷落地/绕过/对象图/响应取证（把"手搓"固化成命令）---
   "escapechain.py"   "bytepass.py"   "objgraph.py"   "respforensics.py"
+  "route.py"         "selfpoison.py"
   # --- 子目录工具与 `selftest` 子命令式工具（覆盖率补齐）---
   "binsecrets/cipher_sweep.py"
   "binsecrets/fnv32_mitm.py"

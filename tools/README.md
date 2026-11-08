@@ -155,3 +155,10 @@
 | bytepass（自研） | `tools/bytepass.py` | `bytepass.py solve --remove '../,./' --target '../'` —— 删除型黑名单的**再生绕过反解**（多次删删出新相邻关系，如 `.....///` → `../`）。BFS 最短解 + 多段构造任意深度；无解时给绝对路径/编码变体，`rc=3` |
 | objgraph（自研） | `tools/objgraph.py` | `objgraph.py scan --engine django --url 'http://h/p?n={P}'` —— 模板注入的**对象图探测**。按引擎（django/flask/jinja2/twig/spring）列高价值路径并直接扫：配置表被打码时，密钥副本仍在签名器/会话/消息存储上；内置抽取器认 flag/长 hex/base64/`django.http.cookies` 前缀 |
 | respforensics（自研） | `tools/respforensics.py` | `respforensics.py calibrate --url 'http://h/p?f={P}'` → `classify --value /etc/passwd` —— **响应取证**。同一参数会有"不存在/存在但空/存在但致命错误/可读"四种结局，先标定基线（status+size+sha）再判；**0 字节是"读了且执行失败"，不是"不存在"** |
+
+## 流程闸门（两条硬性纪律的工具化）
+
+| 工具 | 路径 | 用法 |
+|------|------|------|
+| route（自研） | `tools/route.py` | `route.py record --task <code> --observe '<形状>'` → `route.py check --task <code>` —— **开题路由闸门 G0**。用手写第一个请求前，必须先用一句话形状去匹配 SOP 路由表 + 全部卡片；命中就打印现成命令，无命中才允许手搓（须写 `--reason`）。中文按二元组、英文按整词匹配；记录落 `work/<code>/route.json` 可校验 |
+| selfpoison（自研） | `tools/selfpoison.py` | `drift --url '..{P}..' --value .. --n 5` / `stuck --url .. --values 'a,b,c' [--was-distinct]` —— **自污染检测**。drift=重复请求指纹在变（尺寸单调增大 ⇒ 我在改服务端状态）；stuck=不同取值同一指纹（且曾经不同 ⇒ 环境被我污染）。命中 rc=3 并给出"先重置环境"的处置顺序 |
