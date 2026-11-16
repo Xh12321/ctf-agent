@@ -59,3 +59,12 @@ tools/wordlists/harvest.txt
 
 # 跑分工作区：含题目编号/题名/平台 token/解题痕迹 —— 平台禁止内置记忆与具体解法
 work/
+
+# 跨会话工作租约（运行时状态，永不提交）
+.leases.json
+.leases.json.lock
+.leases.json.tmp
+
+# 本地安装产物与校验和（OCR 依赖、快照校验）
+*.deb
+agent.tar.gz.sha256

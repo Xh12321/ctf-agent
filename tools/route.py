@@ -146,7 +146,7 @@ def cmd_match(a) -> int:
     idx = build_index()
     res = match(a.observe, idx, a.topn)
     if not res:
-        print("[3] 没有匹配到任何路由 —— 可以手搓，但请先写下为什么现有能力都不适用")
+        print("[3] 没有匹配到任何路由 —— 先跑 `python3 tools/semroute.py match --observe '<观察>'` 宽召回（截断词也能捞回），仍无命中才允许手搓，并写下为什么现有能力都不适用")
         return 3
     for r in res:
         print(f"[{r['score']:.3f}] {r['src']}")

@@ -1,17 +1,97 @@
 """系统提示、每轮指令、角色工人：攻击图工作记忆 + Pi 自循环。"""
 from __future__ import annotations
 
+from pathlib import Path
+
 from ..engine.intranet_reach import SSRF_NEIGHBOR_RULE
 from ..graph.cvss31 import CVSS31_REVIEW
 from ..objective import normalize_objective, objective_allows_flag, objective_is_src
 from ..scope import Scope, authorized_registrable_domains
 from .kali_kit import KIT_SKILL_HINT
+from .capability_index import capability_index
 from .tools import tool_names
 
 # 工具箱 skill 名（TSecBench 实测版叫 pentest-kit；靠拢改造统一改名）
 KIT_SKILL_NAME = "pentest-kit"
 from ..config import REPO_ROOT as _REPO_ROOT  # noqa: E402
 _REPO_TOOLS_DIR = _REPO_ROOT / "tools"
+
+# 能力索引进提示词的预算：48 行 ≈ 4.5KB，相对于 8.6KB 的 CTF 系统提示可接受。
+_CAPABILITY_LIMIT = 48
+
+# CTF 题型 → deskb 知识域（按域注入可把 prompt 增量从 +3610 压到 +290~1038 字符）
+_CTF_CAT_TO_DOMAIN = {
+    "web": "web",
+    "pwn": "pwn",
+    "reverse": "reverse",
+    "crypto": "crypto",
+    "misc": "misc",
+}
+
+
+def _capability_block(limit: int = _CAPABILITY_LIMIT, des_domain: str = "") -> str:
+    """按形状检索的工具路由表；工具文件缺失时自动缩表，绝不抛异常。
+
+    2026-11-09 复盘：此前系统提示只说「调 skill pentest-kit」，而该 skill 只列
+    7 个工具，其余 145 个自研工具对模型完全不可见 —— 连描述吻合的 evmrpc /
+    actuator / llm_agent_hijack 都没被调用过。本块补上可发现性。
+
+    des_domain：非空时只注入该域的 deskb 技法卡（CTF 已知题型时用，压 prompt 体积）。
+    """
+    try:
+        return (capability_index(str(_REPO_ROOT), limit=limit, des_domain=des_domain)
+                .strip() or "（本机无扩展工具清单）")
+    except TypeError:
+        # 旧签名兜底：des_domain 尚未支持时不带该参数
+        try:
+            return capability_index(str(_REPO_ROOT), limit=limit).strip() or "（本机无扩展工具清单）"
+        except Exception:
+            return "（本机无扩展工具清单）"
+    except Exception:  # 提示词拼装绝不能因为清单失败而中断整局
+        return "（本机无扩展工具清单）"
+
+
+def _des_domain_for(cfg: dict | None) -> str:
+    """从项目配置取 CTF 题型对应的知识域；取不到返回空（=注入全量）。"""
+    try:
+        cat = str((cfg or {}).get("ctf_category") or "").strip().lower()
+        return _CTF_CAT_TO_DOMAIN.get(cat, "")
+    except Exception:
+        return ""
+
+
+
+_FINDINGS_MAX_LINES = 40
+
+
+def findings_digest(workspace: str | None, *, limit: int = _FINDINGS_MAX_LINES) -> str:
+    """读 `<workspace>/FINDINGS.md` 的已确认/已否证段，压成每轮注入的摘要。
+
+    2026-11-09 复盘：同一题并发 3-12 个编排器会话，动作重复率 25%-70%；
+    同一题的两个工人会互相推翻已确认事实（"登录忽略密码"这条已验事实被 4 个
+    会话各自重新否证一遍）。光写台账不够 —— 必须**每轮把台账摘要塞进回合指令**，
+    否则模型只信自己的 timeline。
+    """
+    if not workspace:
+        return ""
+    try:
+        raw = (Path(workspace) / "FINDINGS.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    keep: list[str] = []
+    for line in raw.splitlines():
+        t = line.strip()
+        if t.startswith("- [CONFIRMED]") or t.startswith("- [REJECTED]") or t.startswith("- [ENV]"):
+            keep.append(t)
+    if not keep:
+        return ""
+    shown = keep[-limit:]
+    head = (
+        "\n## 共享事实台账（同一题所有会话/工人共用，禁止重新验证）\n"
+        f"来源 `{workspace}/FINDINGS.md`，共 {len(keep)} 条，显示最近 {len(shown)} 条。\n"
+        "本轮不得再验证下列结论；要推翻请在台账里追加一条带新证据的反例。\n"
+    )
+    return head + "\n".join(shown) + "\n"
 
 
 def _spiral_recon_block(*, ctf: bool) -> str:
@@ -359,10 +439,17 @@ SYSTEM_PROMPT_BINARY_TMPL = """你是 ctf-agent 的主智能体（从者），�
 - 连续错误 flag 否证的是该次提交的值，不是整条逆向链已死。
 - 口令/密钥先从二进制本体找：strings → 全 256 键单字节 XOR 扫描 → 算法常量指纹（工具命令见 skill `{kit_skill}` 二进制段）。解出的口令/密钥登记战利品台账（同 skill），同评测后续题优先复用。
 - 静态语义有歧义时用 gdb 喂已知输入实测校准（断点断在写入/变换之后再 dump）；优先直跑/仿真取末态，手写模拟器是最后手段且必须与一次真实运行对拍。
+- **先过能力索引再手搓**：响应/文件形态命中上方「能力索引」任何一条，就先跑那条命令；只有全不命中才自己写代码，并把「这是能力缺口」写进 journal。
+- **win predicate 先代数化**（拿到判定逻辑的第一动作）：把「通关条件」抄成一条可求值的布尔表达式（校验比哪两个量、`==` 还是 `>=`、哪一段内存/常量参与），再问「什么取值能满足它」。不要先逐行读汇编 —— 判定条件里常有一个比主逻辑短得多的入口（硬编码常量、单点校验、可改的初始化）。逐行逆主逻辑是最后手段，不是第一手段。
+- **两个假设规则**：同一个「为什么不对」的解释最多验证两轮；第二轮仍不成立就换**正交路线**（换调用点/换输入通道/换仿真 vs 静态），不要在同一处换第 3 个猜测。同一函数同一常量的多种解释都算**同一个假设**。
+- **故障不是否证**：缺工具、缺依赖（`ModuleNotFoundError`/`No such file`）、`ELF` 加载失败、ptrace 被拒，都是**环境状态**，不是这条逆向链的结论。连发 2 次同类错误就换等价路线（换库/换静态路径/换 obs.py 被动观测），禁止用同一个失败命令反复烧步数。
+- **并发先抢工位**：可能有其它会话在同题工作。对同一二进制/服务/利用点开打前先 `lease.py claim --key '<工具|目标>' --owner <你的session>`；rc=3 就读 FINDINGS.md 等结论或换正交路线，禁止对拍。干完必须 `release`。
 
 # 本机工具
 需要 file/objdump/r2/z3 等绝对路径时，调用 skill `{kit_skill}` 的二进制段。不要用该 skill 开 nmap、dirsearch、目录爆破或 WAF 绕过。禁止 which / command -v / type / ls /usr/share/wordlists / ls seclists / 猜包名。未列出的工具当不存在。
 
+# 能力索引（手搓之前必须先过一眼）
+{capability_index}
 # 攻击图
 - 下载到的文件、指令效果、本题数据/短密钥、占位出口必须 add_node。不写点等于本轮没发生。
 - `report_flag` 的 node_key 必须是已经 `add_node` 的真实节点。
@@ -377,6 +464,8 @@ SYSTEM_PROMPT_BINARY_TMPL = """你是 ctf-agent 的主智能体（从者），�
 # 输出
 可用工具：{tool_list}。
 工作目录：{workspace}。
+共��事实台账：{workspace}/FINDINGS.md —— **开局先读**；������或否证一条事实后立刻追加一行。
+禁止重新验证台账里已 CONFIRMED/REJECTED 的事实；同一题并发的其它会话与工人共用这一份。
 """
 
 
@@ -418,7 +507,7 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 - Python 仅 `z3` / `Crypto` / `sympy` / `PIL` / `capstone` / `pwntools`（库名单见 skill `{kit_skill}`）。非 HTTP 交互服务先拉脚本用这些库在本地建模，不要先当网站打。
 - SSRF/内网：单标签内网名、内网 TLD 与回环视为作业对象内可达时，可在 payload 里使用。
 - 已验证 SSRF/GETSHELL 后，从跳板看见的容器网主机用 `report_pivot_capability` 扩进 Scope；经 SSRF 扩容的禁止 `http_request` 直连，把 URL 放进已验证 SSRF 参数或从 webshell 访问。
-- 经跳板打内层登录：先读表单 action，把方法与请求体转发到认证处理接口，不要停在外壳或站点根路径。仍回登录页 HTML 不是口令否证；未确认内层收到 body 之前不要换用户或回头打入口注入。
+- 经跳板打内层登录：先读表单 action，把方法与请求体转发到认证处理接口，不要停在外壳或站点�������路径。仍回登录页 HTML 不是口令否证；未确认内层收到 body 之前不要换用户或回头打入口注入。
 - 邻题入口是同评测其它 unique_code 的入口 IP/端口；跳板看见的 RFC1918 不是邻题。
 - 攻击机 打不到的容器网：先从立足点 curl/wget 打邻机 HTTP、读本机可读文件；不要默认先拉隧道喷密。需要转发时再调 skill `{kit_skill}`「立足后隧道」（反向 SOCKS 或壳上已有 socat fork）。禁止自写 PHP/Perl/Python 中继，禁止 paramiko 打自写端口。壳内 `getent hosts` / `cat /etc/hosts`；隧道 Banner 应在 2 秒内出现 `SSH-2.0-`。经 SOCKS 取 banner/错口令多次超过 5s：改在立足点本地打完小表，不要再转发喷密。
 
@@ -444,6 +533,17 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 - 没有 Set-Cookie 差分，不能当作「会话可伪造」的证据；没有签发密钥证据时不要盲签。
 
 # 执行纪律
+- **先过能力索引再手搓**：响应形态命中上方「能力索引」任何一条，就先跑那条命令；只有全不命中才自己写代码，并把「这是能力缺口」写进 journal。手搓前不问一遍索引，等于放弃仓库里已有的能力。
+- **win predicate 先代数化**（拿到判定逻辑的第一动作）：把「通关条件」抄成一条可求值的布尔表达式（`isSolved()` 读哪个 storage / 登录判定比哪两个值 / 比较用 `==` 还是 `>=`），再问「什么取值能满足它」。不要先逆业务流程 —— 判定条件里常有一个比业务逻辑短得多的入口（外部可写的状态、可被换掉的服务、暴露的调试接口）。逆业务逻辑是最后手段，不是第一手段。
+- **两个假设规则**：同一个「为什么不通」的解释最多验证两轮；第二轮仍不成立就换**正交攻击面**（换协议/换身份/换判定入口/换栈），不要在同一参数上换第 3 个变体。同一 URL 同一参数的编码变体、关键字变体、注释变体都算**同一个假设**，不算新证据。
+- **故障不是否证**：`502` / `upstream` / `All connection attempts failed` / `Connection refused` 是**环境状态**，不是你这条利用链的结论。连发 2 次仍是这类错误就：① 记一条 `note`（故障形态 + 时刻）；② 交平台重开容器 / 重绑实例（rebind），或转做本地源码与附件分析（有源码时优先离线建模）；③ **禁止**用故障码继续烧步数 —— 用 `nmap -p-`、`ffuf`、换 Host/UA/HTTP 版本去"穿透"一个上游挂掉的 502 是纯浪费。实测代价：某题 40 分钟里 373 次 502 响应，全部重复在同一层。
+- **并发先抢工位**：同一题可能有多个会话在打。对同一 sink/目标开打前先用 `lease.py claim --key '<方法|主机|路径|参数>' --owner <你的session>` 抢工位；rc=3 就是别人正在打 —— 读 FINDINGS.md 等结论或换正交面，**禁止对拍**（两人同时打同一注入点，观测互相污染，`selfpoison` 的"环境被污染"一半来自这里）。干完/换题必须 `release`；长攻坚每 20 分钟 `refresh` 心跳。
+- **WAF 拒了先问「是解析差异还是真拦」，别急着换 payload**：同一条 payload 换编码/换关键字属于**同一个假设**。真正该试的是三类**解析层**差异：① 非法 UTF-8 fail-open（塞 `%bf` 之类让解码器报错，整条值级规则被跳过）；② 检查长度上限（超长前缀把 payload 挤出检查窗口）；③ 检查只覆盖第一个同名参数。但每一条都要先用**计时/布尔对偶**确认「payload 真的到了后端」——先摸清后端解码几次（`%41` 与 `%2541` 哪个还命中原文），双层解码在只解一次的后端上是无效的，别在上面耗时间。
+- **SSRF 主机白名单不是黑名单**：先判断它拦的是「私网 IP」还是「非白名单域名」。私网被判拦时试 IPv6 映射写法 `[::ffff:10.0.0.5]`；只允许某域名时试 `http://allow-host@内网IP:端口/`（userinfo 混淆：检查看第一个 `@` 之前，客户端连之后）。另外**先确认端点是否转发 body 里的 headers**——能自定义头就能带 Authorization 打内网鉴权接口，这常是最后一块拼图。
+- **「什么方法都不能调」多半是引擎语法不同，不是真的受限**：模板插值（美元花括号 / 双花括号 / 井号花括号三种写法）能算算术、却一调 `.method()` 就报错时，先做**引擎指纹**再下结论。例如带问号的内建函数（`'x'?upper_case`）是 FreeMarker 特征，它的方法调用本来就是 `?func()` 形式，`.length` 不合法属于正常现象。指纹定了再找该引擎的 RCE 形态（如 `?new()` 实例化工具类），别急着归类成「自制求值器」——实测代价：把 FreeMarker 误判成自制解析器，导致整题卡死。
+- **找不到 flag 时，文件系统不是终点**：`grep -rI` 的 `-I` 会**静默跳过二进制文件**（数据库、转储、编译产物），据此得出「文件里没有」是错的；先 `grep -ral` 确认真没有。然后按层往下走：环境变量 → 数据库表（含**诱饵行**，多行时逐行取并对照校验）→ **进程内存**（常驻服务启动时把配置读进来了，`/proc/<pid>/mem` 以 root 可读）。flag 在内存里是很常见的终态。
+- **内网扫描的端口表要写全**：漏一个端口=整题走错方向。至少覆盖 `7000/7001/8008/8082/8888/9200/2375/6443/10250/15672/27017`。用 `netrecon.py scan --ports default`；并且**`filtered` 不等于 `closed`**（超时可能只是防火墙丢包），别把超时当成服务不存在。
+- **hint 只在「已否证 ≥3 个假设」后买，买完必须立刻用尽**：买过 hint 却没把提示里的每一句变成一条可执行验证，就是既扣分又没拿到分（实测：9 题买了 hint，0 题解出）。拿到 hint 后第一步是把它拆成 N 条「这句话意味着去看什么」，逐条验证并 `add_node`。
 - 内置 bash / 读文件已禁用。命令用 `run_cmd`，HTTP 用 `http_request`。
 - CTF / 红队 / SRC 均可联网。已识别产品或版本时用 WebSearch 查 CVE/N-day/官方公告，再用 http_request 拉公告页（公网文档域名不越界）。没有版本不要对着目标喷 N-day 词表。
 - 工作区跨命令持久。遇蜜罐用 `mark_honeypot`。
@@ -462,6 +562,9 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 
 # 本机工具
 需要本机工具绝对路径、词表或可复制命令时，调用 skill `{kit_skill}`。禁止 which / command -v / type / ls /usr/share/wordlists / ls seclists / 猜包名。未在该 skill 列出的工具当不存在。立足后 攻击机 打不进的容器网：先从壳上做未授权 HTTP/文件读，不要默认先拉隧道喷密；需要转发时再调 {kit_skill}「立足后隧道」。隧道转发 banner/认证多次超过 5s：改在立足点本地打完小表，不要再 proxychains 喷。禁止自写 PHP/Perl/Python TCP 中继，禁止 paramiko 打自写监听口。利用 payload 被 WAF 或 403/406 拦截页拦住时，调用 skill `waf-bypass-methodology`；路径级 401/403 先走 {kit_skill} 的 bypass-403。
+
+# 能力索引（手搓之前必须先过一眼）
+{capability_index}
 # 攻击图
 - 工具结果必须过落图判断，不能只留在对话/时间线里。图是御主的唯一局面：不写点等于本轮没发生，会空转停猎。
 - 从者（含收齐工人回传后）自己判断：这条结果能不能变成点、变成哪类点，立刻 `add_node` / `add_edge`。
@@ -490,6 +593,8 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 # 输出
 可用工具：{tool_list}。
 工作目录：{workspace}。
+共享事实台账：{workspace}/FINDINGS.md —— **开局先读**；确认或否证一条事实后立刻追加一行。
+禁止重新验证台账里已 CONFIRMED/REJECTED 的事实；同一题并发的其它会话与工人共用这一份。
 """
 
 
@@ -732,6 +837,7 @@ def build_system_prompt(
             scope_desc=scope_desc, tool_list=tool_list, workspace=workspace,
             brief=brief_txt,
             os_name=os_name, kit_skill=KIT_SKILL_NAME,
+            capability_index=_capability_block(),
             hint_gate_line=gate_line or
             "评测 `request_hint` 会扣分：先打活体；实在卡住再用，开局禁止。已看过走缓存。",
             hint_tool_note=("本题没有 `request_hint` 工具。禁止找提示。\n" if removed else ""),
@@ -748,6 +854,7 @@ def build_system_prompt(
             brief=brief_txt, subagent_list=subagent_list or "（无）",
             os_name=os_name, kit_skill=KIT_SKILL_NAME,
             tools_dir=str(_REPO_TOOLS_DIR.parent),
+            capability_index=_capability_block(des_domain=_des_domain_for(cfg)),
             hint_gate_line=gate_line or
             "评测 `request_hint` 会扣分：先打活体；实在卡住再用，开局禁止。已看过走缓存。",
             hint_tool_note=("本题没有 `request_hint` 工具。禁止找提示。\n" if removed else ""),
@@ -880,7 +987,7 @@ _FINDING_REVIEW_SECONDARY = (
     "没有独立证明就记二次验证失败：verification_status=excluded，secondary_verified=false，"
     "理由至少 40 字。工具若只回「本条意图已经写回，这次会话不再改打别的类型」，"
     "这一步没有执行，不是没打出危害，不要写 excluded，保持未验证。"
-    "失败只针对这一条，不要写成这类漏洞不存在。用户可见文字写「二次验证失败」，不要写「排除」。"
+    "失���只针对这一条，不要写成这类漏洞不存在。用户可见文字写「二次验证失败」，不要写「排除」。"
 )
 
 _FINDING_REVIEW_RATING = (
@@ -1029,7 +1136,7 @@ TURN_TMPL = """[ctf-agent 编排器 · 第 {turn} 轮]
 
 ## 当前攻击图快照
 {graph_summary}
-
+{findings}
 ## 开放意图
 {intents}
 {evolution}{steering}
@@ -1051,6 +1158,7 @@ def build_turn_instruction(
     entry_surface: list[str] | None = None,
     lock_intents: bool = False,
     has_human: bool = False,
+    workspace: str | None = None,
 ) -> str:
     steer_block = ""
     blob = (steering or "").strip()
@@ -1235,6 +1343,7 @@ def build_turn_instruction(
         intents=intents or empty_intents,
         steering=steer_block, task_hint=task_hint,
         brief_line=brief_line, evolution=evo_block, open_line=open_line,
+        findings=findings_digest(workspace),
     )
 
 
@@ -1252,9 +1361,14 @@ def build_subagents(objective: str = "getshell") -> dict[str, dict]:
         if allows_flag else
         "禁止超过 10 万行的词表（目录/子域/host/口令/哈希）；禁止 rockyou 与 dirbuster medium。"
     )
+    # 工人也要看得见能力索引。2026-11-09 实测：74/108 个会话（69%）是工人角色，
+    # 它们的 system_note 里没有能力索引 —— 因为索引此前只注入了编排器模板。
+    # 结果是工人手里有 rsc.py / actuator.py 也不会用，全靠手搓。
     common_tail = (
         "你是执行层工人：只实施被委派的那一面，完成后用简短结论回报。"
         "不要再开子进程。命令用 `run_cmd`，Web 用 `http_request`；"
+        "**手搓之前先过下面这份能力索引**：形态命中就先跑那条命令，全不命中才自己写。"
+        "\n\n" + _capability_block(limit=24) + "\n"
         "已识别产品/版本时用 WebSearch 查 CVE/N-day，公告页用 http_request 拉取（公网文档不越界）。"
         "每条有信息量的响应当场 add_node（service/info/danger/vuln），不要攒到结束、不要只写在回报里。"
         "严格遵守作业对象注册域；不要改打同品牌其它 TLD。遇蜜罐用 mark_honeypot。"
@@ -1264,12 +1378,12 @@ def build_subagents(objective: str = "getshell") -> dict[str, dict]:
     )
     if allows_flag:
         recon_nmap = (
-            "已知 HTTP 入口：先确认从者/web-exploit 已经看过首页和题面路径。"
+            "已知 HTTP 入口：先确认��者/web-exploit 已经看过首页和题面路径。"
             "没有旗才做 nmap --top-ports 1000 找其它服务，目录用中型字典（词表路径见 skill `pentest-kit`）；"
             "不要开局 -p- 或超 10 万行的表。不要螺旋升圈。不要把扫描排在看题前面。"
         )
         recon_fallback = (
-            "若委派未点名某一面：先入口 http_request（源码/注释/robots/题面路径），像 flag 立刻回报；"
+            "若委派未点名某一面：先入口 http_request（���码/注释/robots/题面路径），像 flag 立刻回报；"
             "没有旗再并行 nmap（run_cmd timeout=90）+ whatweb + wafw00f；"
             "首页和题面路径都没有攻击面时才中档 ffuf（timeout=120）；有域名立刻 gobuster dns（dnsmap.txt）。"
             "端口：nmap --top-ports 1000，确认活体后再考虑全端口。"
@@ -1334,7 +1448,7 @@ def build_subagents(objective: str = "getshell") -> dict[str, dict]:
             "prompt": ("你是 Web 漏洞利用专家。先读入口 HTML，打开其中的同站内容页（详情、条目、文章、图片、下载），"
                     "把页面里的图片、文件、下载地址建成节点。第一个返回 500 的接口、登录页、脚本里的接口名单，都不能代替这一步。"
                     "同站已确认存在的入口要对齐调用形式：一种形式在别的入口上改变了响应，这个入口还没用过，就不能标成测完。"
-                    "方法名和参数名只用本站已经出现过的，不要新造。重写路径返回 404，不否定原来那个返回了不同状态的入口。堆栈里的方法名只是其中一种形式。"
+                    "方法名和参数名只用本站已经出现过的，不要新造。重写路径返回 404，不否定原来那个��回了不同状态的入口。堆栈里的方法名只是其中一种形式。"
                     "带文件名、路径、本地文件或上传的参数就是攻击面，不要只跟着 JS 接口名单走。"
                     "登录页不是唯一的面。同站其它接口只要有接收服务端路径、文件名或上传内容的参数，就单独当攻击面，不要停在已经报过的登录参数上。"
                     "静态目录穿不过、WEB-INF 读不到，不能写成文件面已关闭。页面和 JS 没有、但状态或长度和首页不同的路径，要单独当攻击面。"
