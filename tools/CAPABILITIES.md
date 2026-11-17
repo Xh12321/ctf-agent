@@ -131,7 +131,7 @@
 | 一个假设已被否证过一次，要防死磕 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/thrash.py log --task <code> --hypothesis <shape>` | 同族连续 2 次失败报 BLOCK 立即换族；定性结论不算证据 |
 | 有长采样/爆破要后台跑，前台不能占死 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/scheduler.py --help` | 三线并行 + 后台作业 + 断点续跑 |
 | 开了多题并行，要决定下一小时投在哪 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/board.py --selftest` | 分值 × 时间 × 熔断合流成一条「接下来做哪题」的决策 |
-| 想复盘本局量化画像（分数区间耗时/未通关损失/浪费率） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/metrics.py <values>` | 事件 CSV → 战役量化画像 + 自动诊断；复盘先看这个 |
+| 想复盘本局量化画像（分数区间耗时/���通关损失/浪费率） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/metrics.py <values>` | 事件 CSV → 战役量化画像 + 自动诊断；复盘先看这个 |
 | 新环境第一件事（缺件、词表、依赖） | `bash /home/kali/Desktop/ctfer/bak/ctf-agent/tools/preflight.sh` | 环境缺件清单（PEP 668 感知；无 root 时给精确安装命令） |
 | 全量工具自检（修完工具/收工前） | `bash /home/kali/Desktop/ctfer/bak/ctf-agent/tools/selftest_all.sh --fast` | 开局快检跳过 7 个慢工具（~2min/100 工具） |
 | v2 能力层要验收（合成实例 + 随机化泛化扫描） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/accept_v2.py` | 逐个引擎跑自测（子进程计时），防止「只写了没做」 |
@@ -244,7 +244,7 @@
 | 数据是带大量小数的浮点数组（如日志、模型激活值、坐标） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/deskb.py card t054-float-precision-stego` | 检查小数位数是否恒定异常（如全部 7 位） → 取末位数字序列，映射到字符（常见 0-9 → 数字/字母） |
 | 有任意写 + 能重启进程（或 CGI），或 disable_functions 需要绕过 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/deskb.py card t112-ld-preload-hijack` | 编译一个 .so，覆盖目标函数（如 getuid / system） → 用构造函数 __attribute__((constructor)) 在加载时执行代码 |
 
-## 未收录路由的工具（311 个，需补触发形状）
+## 未收录路由的工具（313 个，需补触发形状）
 
 - `tools/capindex.py`
 - `tools/deskb.py`
@@ -477,6 +477,8 @@
 - `tools/dirsearch/tests/parse/__init__.py`
 - `tools/dirsearch/tests/report/__init__.py`
 - `tools/dirsearch/tests/utils/__init__.py`
+- `tools/gen_idx.py`
+- `tools/migrate_skill_refs.py`
 - `tools/nuclei_kit/build_kb.py`
 - `tools/nuclei_kit/build_poc.py`
 - `tools/nuclei_kit/nscan.py`

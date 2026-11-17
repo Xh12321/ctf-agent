@@ -209,13 +209,30 @@ class KitWiringTests(unittest.TestCase):
         self.assertIn("jwtkit.py", txt)
         self.assertIn("query-smuggle", txt)
 
-    def test_skills_registered_cloud_sections(self):
-        for skill, marker in (("pentest-kit", "# 云与身份平面"),
-                              ("desc-intake", "## 7. 云题面→攻击面映射"),
-                              ("lib-gadgets", "## 7. 云平面")):
-            text = (REPO_ROOT / "skills" / skill / "SKILL.md").read_text(
-                encoding="utf-8")
-            self.assertIn(marker, text)
+    def test_cloud_knowledge_reachable(self):
+        """2026-11-17: 静态 skill 层下线后，云平面知识必须仍可达。
+
+        pentest-kit 仍由生成器动态产出（含「云与身份平面」段）；
+        desc-intake / lib-gadgets 的云章节迁入 deskb 专题笔记。
+        """
+        from ctfagent.agents.kali_kit import skill_markdown
+        self.assertIn("# 云与身份平面", skill_markdown())
+        docs = REPO_ROOT / "tools" / "deskb_data" / "docs"
+        names = {p.name for p in docs.glob("*.md")}
+        # 迁移后的专题笔记必须存在且带索引
+        for topic in ("WAF编码绕过payload", "SSTI指纹与payload矩阵",
+                      "无回显RCE外带", "认证网关与运行时"):
+            self.assertIn(f"{topic}.md", names)
+            self.assertIn(f"{topic}.idx.md", names)
+        # 云平面细节可由 deskb 检索到（不逐字断言，避免语料变动即碎）
+        import subprocess
+        import sys
+        r = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "deskb.py"), "doc", "认证网关与运行时"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("认证网关与运行时", r.stdout)
 
 
 if __name__ == "__main__":

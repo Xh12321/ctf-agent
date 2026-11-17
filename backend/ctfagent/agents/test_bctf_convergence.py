@@ -112,12 +112,14 @@ class LanesTests(unittest.TestCase):
 
 
 class PentestKitTests(unittest.TestCase):
-    def test_static_skill_is_bctf_version(self):
-        from pathlib import Path
-        from ctfagent.config import REPO_ROOT
-        p = Path(REPO_ROOT) / "skills" / "pentest-kit" / "SKILL.md"
-        self.assertTrue(p.is_file(), "skills/pentest-kit/SKILL.md 缺失")
-        text = p.read_text(encoding="utf-8")
+    def test_generated_kit_is_the_only_source(self):
+        """2026-11-17: 静态 pentest-kit/SKILL.md 下线，唯一来源是生成器。
+
+        静态版按 bctf 实测手写，与运行时生成器长期不同步（原测试注释已承认
+        「输出不同步」）。现在直接用生成器断言，消除漂移源。
+        """
+        from ctfagent.agents.kali_kit import skill_markdown
+        text = skill_markdown()
         self.assertTrue(text.startswith("---\nname: pentest-kit"))
         self.assertIn("立足后隧道", text)
         self.assertIn("lookup_device_defaults", text)
@@ -144,14 +146,13 @@ class PentestKitTests(unittest.TestCase):
         # 2026-10 扩充;运行时战利品词汇在 gitignore 的 harvest.txt,不计入。
         self.assertGreaterEqual(len(small.read_text(encoding="utf-8").splitlines()), 585)
 
-    def test_recon_fanout_uses_dirsearch_not_ffuf(self):
-        from pathlib import Path
-        from ctfagent.config import REPO_ROOT
-        text = (Path(REPO_ROOT) / "skills" / "recon-fanout" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("看完没有旗，再后台 recon", text)
-        self.assertIn("禁止三面都扫目录", text)
-        self.assertIn("dirsearch", text)
-        self.assertIn("没有该工具则全程禁止看评测提示", text)
+    def test_recon_fanout_discipline_is_inlined(self):
+        """2026-11-17: recon-fanout 静态 SKILL.md 下线，纪律内联进提示词。"""
+        from ctfagent.agents.prompts import SYSTEM_PROMPT_CTF_TMPL, SYSTEM_PROMPT_TMPL
+        blob = SYSTEM_PROMPT_CTF_TMPL + SYSTEM_PROMPT_TMPL
+        self.assertIn("先看本题入口活体", blob)
+        self.assertIn("dirsearch", blob)
+        self.assertIn("recon 不能挡交旗", blob)
 
 
 class P4BenchmarkConvergenceTests(unittest.TestCase):

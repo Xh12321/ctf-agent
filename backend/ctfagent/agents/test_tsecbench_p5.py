@@ -30,7 +30,7 @@ def _scope():
 class CtfTemplateIntakeTests(unittest.TestCase):
     """CTF 模板必须注入题面情报纪律（红队/getshell 模板不受影响）。"""
 
-    def test_ctf_template_has_desc_intake_lines(self):
+    def test_ctf_template_has_intake_discipline(self):
         from ctfagent.agents.prompts import build_system_prompt
         text = build_system_prompt(
             _scope(), "/tmp/ws", "flag", "题面：入口 http://192.0.2.10",
@@ -38,8 +38,9 @@ class CtfTemplateIntakeTests(unittest.TestCase):
         )
         # 1) 题面凭据近白送
         self.assertIn("题面直接给出账号/密码/密钥/访问码的题近白送", text)
-        # 2) 开局先读 desc-intake
-        self.assertIn("先读 skill `desc-intake`", text)
+        # 2) 开局纪律内联（原 desc-intake 内容，2026-11-17 从 SKILL.md 搬进提示词）
+        self.assertIn("题面凭据先提取先试", text)
+        self.assertIn("题面关键词→漏洞类映射", text)
         # 3) 错误信号 + 认证绕过首选 + 负面规则
         self.assertIn("SQL 报错 oracle", text)
         self.assertIn("' OR 1=1 LIMIT 1-- -", text)
@@ -48,6 +49,8 @@ class CtfTemplateIntakeTests(unittest.TestCase):
         self.assertIn("认证态重扫", text)
         # 5) 账本对账
         self.assertIn("每次 submit 后回拉对账", text)
+        # 6) 不得再引用已下线的静态 skill
+        self.assertNotIn("skill `desc-intake`", text)
 
     def test_redteam_template_not_polluted(self):
         from ctfagent.agents.prompts import build_system_prompt
@@ -69,20 +72,22 @@ class CtfTemplateIntakeTests(unittest.TestCase):
 
 
 class SkillWiringTests(unittest.TestCase):
-    def test_desc_intake_skill_exists_and_registered(self):
-        md = (REPO_ROOT / "skills" / "desc-intake" / "SKILL.md").read_text(
-            encoding="utf-8")
-        for needle in ("name: desc-intake", "凭据/密钥提取",
-                       "描述→漏洞类映射表", "错误信号解读矩阵",
-                       "认证绕过载荷矩阵", "立足后强制重扫"):
-            self.assertIn(needle, md)
+    def test_desc_intake_discipline_is_inlined(self):
+        """2026-11-17: desc-intake 静态 SKILL.md 下线，纪律内联进系统提示。
+
+        原测试断言 SKILL.md 里五个小节标题存在；现在改为断言同样的纪律
+        在**提示词本体**里存在——这才是模型真正看得到的地方。
+        """
+        from ctfagent.agents.prompts import SYSTEM_PROMPT_CTF_TMPL, SYSTEM_PROMPT_TMPL
+        blob = SYSTEM_PROMPT_CTF_TMPL + SYSTEM_PROMPT_TMPL
+        for needle in ("题面凭据先提取先试",
+                       "题面关键词→漏洞类映射",
+                       "500 是 SQL 报错 oracle",
+                       "302/Set-Cookie 差分是绕过成功信号"):
+            self.assertIn(needle, blob, f"内联纪律缺: {needle}")
         from ctfagent.agents.project_skills import skill_names
-        names = skill_names(objective="flag")
-        self.assertIn("desc-intake", names)
-        self.assertIn("recon-fanout", names)
-        # 红队不含 desc-intake
-        red = skill_names(objective="getshell")
-        self.assertNotIn("desc-intake", red)
+        self.assertEqual(skill_names(objective="flag"), ["pentest-kit"])
+        self.assertEqual(skill_names(objective="getshell"), ["pentest-kit"])
 
     def test_kit_lists_binsecrets_and_loot(self):
         from ctfagent.agents.kali_kit import commander_kit, reverse_kit
@@ -95,13 +100,17 @@ class SkillWiringTests(unittest.TestCase):
         self.assertIn("binsecrets.py xor", reverse_kit())
 
     def test_static_skill_md_contains_secrets_section(self):
-        # 注意:静态 SKILL.md 是 bctf 实测版全文(P3 设计,与运行时生成器
-        # 输出不同步);这里只断言 P5 新段落已手工合入静态版。
-        static = (REPO_ROOT / "skills" / "pentest-kit" / "SKILL.md").read_text(
-            encoding="utf-8")
-        self.assertIn("# 二进制藏密与战利品台账", static)
-        self.assertIn("binsecrets.py xor", static)
-        self.assertIn("loot.py add", static)
+        """2026-11-17: 静态 pentest-kit/SKILL.md 下线，改用现场生成器校验。
+
+        pentest-kit 本来就是 `kali_kit.skill_markdown()` 动态生成的
+        （仓库根随部署位置变，静态版会漂移）。原测试读静态文件比对，
+        现在直接断言生成器输出，契约更强且无漂移。
+        """
+        from ctfagent.agents.kali_kit import skill_markdown
+        generated = skill_markdown()
+        self.assertIn("# 二进制藏密与战利品台账", generated)
+        self.assertIn("binsecrets.py xor", generated)
+        self.assertIn("loot.py add", generated)
 
 
 class BinsecretsToolTests(unittest.TestCase):

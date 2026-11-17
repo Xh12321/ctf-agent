@@ -668,7 +668,7 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/board.py --selftest",
      "分值 × 时间 × 熔断合流成一条「接下来做哪题」的决策"),
 
-    ("想复盘本局量化画像（分数区间耗时/未通关损失/浪费率）",
+    ("想复盘本局量化画像（分数区间耗时/���通关损失/浪费率）",
      "tools/metrics.py",
      "python3 {T}/tools/metrics.py {V}",
      "事件 CSV → 战役量化画像 + 自动诊断；复盘先看这个"),
@@ -948,7 +948,13 @@ _DESKB_HINT_ROW: tuple[str, str, str, str] = (
     "tools/deskb.py",
     "python3 {T}/tools/deskb.py card <你看到的信号>",
     "67 张技法卡（pwn/堆/web/crypto/rev/misc/AI）+ 2431 条长尾原子 + 11 组失败陷阱；"
-    "查不到就 `deskb.py atom <查询>`，卡住就 `deskb.py doubt <信号>`",
+    "查不到就 `deskb.py atom <查询>`，卡住就 `deskb.py doubt <信号>`。"
+    "**专题笔记**（深挖手册）走 `deskb.py doc <主题>` 先看章节再 `doc <主题> <节>` 精读："
+    "WAF编码绕过payload / WAF协议层绕过 / WAF参数层绕过 / Payload变形 / SSTI指纹与payload矩阵 / "
+    "密码原语攻击路线 / 密码黑盒分诊 / 客户端逆向 / 数值滥用checklist / 认证网关与运行时 / "
+    "无回显RCE外带 / 无shell执行语义 / 路由编码绕过 / 版本指纹到CVE / CTF实战配方；"
+    "另有 JWT / SQL / SSRF / SSTI / 文件上传 / 文件包含 / 命令执行 / PHP反序列化 / php代码审计 / "
+    "压缩包 / 图片隐写 / 音频隐写 / PAYLOAD-CHEATSHEET 等 28 篇",
 )
 
 # nuclei 模板知识层：识别到产品/CVE 时查「该发什么请求」，再用 http_request 自己复现。

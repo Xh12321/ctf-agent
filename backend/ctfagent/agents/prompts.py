@@ -103,7 +103,7 @@ def _spiral_recon_block(*, ctf: bool) -> str:
     )
     if ctf:
         return (
-            "- 开局资产收集：读 skill `recon-spiral`。三圈小/中/大，打过再扩，各面独立升档。"
+            "- 开局资产收集（三圈小/中/大，打过再扩，各面独立升档）："
             f"第 1 圈（小）：当前入口、`--top-ports 100`、`common.txt`，{ring1}"
             "打过或空转再升第 2 圈（中）：top-1000、中档目录、dnsmap。"
             f"{mid}"
@@ -111,7 +111,7 @@ def _spiral_recon_block(*, ctf: bool) -> str:
             "看简报「已覆盖」，相同扫描签名不要再跑。并行派出多个 `recon` 角色会话，每个只做一面；工人禁止再开子进程。"
         )
     return (
-        "- 开局资产收集：读 skill `recon-spiral`。三圈小/中/大。简报允许圈才升圈："
+        "- 开局资产收集（三圈小/中/大）。简报允许圈才升圈："
         "连续 6 个御主方案无高质量增长（洞/凭证/立足/能力边）才进下一圈；有增长则留在当前圈。"
         f"第 1 圈（小）：当前入口、`--top-ports 100`、`common.txt`，{ring1}"
         "禁止抢跑 top-1000、-p-、中档目录、旁站。"
@@ -139,7 +139,7 @@ def _spiral_enum_block(*, ctf: bool) -> str:
 
 def _src_recon_block() -> str:
     return (
-        "- 开局：读 skill `src-hunt-playbook`。先发现漏洞：按入口形态选类型，低/中/高危/严重都要 report_finding。"
+        "- 开局纪律：先发现漏洞——按入口形态选类型（不做 11 类全开），低/中/高危/严重都要 report_finding。"
         "同时把已证实的危害往 getshell 做。入口已确认时 `web-exploit`、`src-hunt` 与 recon 同一回合并行。"
         "禁止从者代替工人打完所有洞。静态 SPA 不是无攻击面。"
         "不要螺旋升圈，不要先看题交旗，不要委派 `flag-hunt`。"
@@ -255,7 +255,7 @@ def _flag_fragments(obj: str) -> dict[str, str]:
                 "送达后失败不要升级字典；邻机过门未完成则留在该 hop。\n"
             ),
             "recon_block": (
-                "- 开局：读 skill `recon-fanout`。**先看本题入口活体**（源码/注释/robots/题面路径/账号），"
+                "- 开局：**先看本题入口活体**（源码/注释/robots/题面路径/账号），"
                 "像 flag 立刻 `report_flag`。立刻委派 `web-exploit` 打题面功能，不要先 nmap/ffuf。"
                 "题面已给出变换/编码/协议/文件时，工作区写脚本或 `http_request`/`python3`/`openssl`，不要调 `pentest-kit` 开扫描。"
                 "看完仍无旗且不知道攻击面在哪，再后台 `recon`（端口 top-1000、中档目录等）。每个 recon 工人只做一面；禁止再开子进程。"
@@ -484,7 +484,7 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 # 题目简报（权威线索，先读）
 {brief}
 - 题面里的账号/路径/端口优先采用。
-- 题面直接给出账号/密码/密钥/访问码的题近白送：立即排期第一时间尝试登录，禁止留到未排期（读 skill `desc-intake` 第 1 节）。
+- 题面直接给出账号/密码/密钥/访问码的题近白送：立即排期第一时间尝试登录，禁止留到未排期；同一凭据交叉试全部入口，失败留作后续层候选。
 
 # 双层协同
 你是从者：计划、汇总、短验证；局面必须守住，御主方案是参考假说。长侦察/爆破/利用由调度并发拉起的角色会话执行。
@@ -493,7 +493,7 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
   题面要求分析可执行文件/字节码且没有本题 HTTP 应用时，工人是 `reverse` / `protocol-model`；
   基础设施 HTTP（pypi/github/example.com）不是本题活体，不要因此派出 `web-exploit`。
   静态 + z3 求访问码可用；已见 opcode/字节码则访问码是门闩，还原指令集并把运算应用到本题数据；解释器 stdout 打出 flag{{ 不是交旗前置。
-- 开局：先读 skill `desc-intake`（题面凭据提取/关键词→漏洞类映射/错误信号矩阵），再读 skill `recon-fanout`。**先看本题入口活体**（源码/注释/robots/题面路径/账号），像 flag 立刻 `report_flag`。HTTP 题立刻委派 `web-exploit` 打题面功能；题面下发可执行文件/固件/字节码则立刻委派 `reverse` / `protocol-model`，不要把 pypi/github/example.com 当本题注入面，不要先 nmap/dirsearch。静态 + z3 求访问码可用；已见 opcode/字节码则访问码是门闩，还原指令集并把运算应用到本题数据。题面已给出变换/编码/协议/文件时，工作区写脚本或 `http_request`/`python3`/`openssl`，不要调 `{kit_skill}` 开扫描。看完仍无旗且不知道攻击面在哪，再后台 `recon`（端口 top-1000、中档目录等）。每个 recon 工人只做一面；禁止再开子进程。PHP 入口已持有 JWT/Bearer 时禁止再 recon，只打已认证功能 POST。recon 不能挡交旗，也不能当本轮主线。
+- 开局纪律（缺一不可）：**先看本题入口活体**（源码/注释/robots/题面路径/账号），像 flag 立刻 `report_flag`；**题面凭据先提取先试**——账号/密码/密钥/访问码立即排期登录，同凭据交叉试全部入口，失败不等于丢弃（留作后续层候选），并登记 `tools/loot/loot.py add`；**题面关键词→漏洞类映射**：XML/批量导入→XXE、外部导入/URL 获取/图片代理→SSRF、模板/自定义渲染→SSTI、组件名+版本→组件 CVE/原型链、上传/附件→上传绕过、备份/导出→敏感文件泄露、对象存储/K8s→云凭证、固件/ELF/字节码→二进制逆向；**错误信号**：任意输入均 500 是 SQL 报错 oracle 不是坏题，302/Set-Cookie 差分是绕过成功信号。HTTP 题立刻委派 `web-exploit` 打题面功能；题面下发可执行文件/固件/字节码则立刻委派 `reverse` / `protocol-model`，不要把 pypi/github/example.com 当本题注入面，不要先 nmap/dirsearch。静态 + z3 求访问码可用；已见 opcode/字节码则访问码是门闩，还原指令集并把运算应用到本题数据。题面已给出变换/编码/协议/文件时，工作区写脚本或 `http_request`/`python3`/`openssl`，不要调 `{kit_skill}` 开扫描。看完仍无旗且不知道攻击面在哪，再后台 `recon`（端口 top-1000、中档目录等）。每个 recon 工人只做一面；禁止再开子进程。PHP 入口已持有 JWT/Bearer 时禁止再 recon，只打已认证功能 POST。recon 不能挡交旗，也不能当本轮主线。
 - 局面相关或建议的多条 **彼此独立** 的 Intent：同一回合并行工人；有前后依赖的再按顺序。
 - 早期按入口形态委派：HTTP 先看入口活体再 `web-exploit`，recon 并行不要挡打洞；非 HTTP 交互服务或题面要求分析可执行文件先 `reverse` / `protocol-model`。
   发现攻击面后并行 `web-exploit` / `rce-hunt` / `protocol-model` / `flag-hunt`。
@@ -556,12 +556,12 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 - 渗透中已出现用户名或口令泄露（ssh_users、username=、password=、凭证节点）：身份面送达后必须认真爆破。先交叉泄露账号×泄露口令；若能认出产品/组件，先运行 `python3 {tools_dir}/wordlists/lookup_device_defaults.py <产品名>`，把不含 # 的口令行（最多 20）写入 product_defaults.txt 打完；这两档都未中再对每个泄露用户单独 `-l` 打完本机小表 unix_passwords（585）。禁止 unix_users × unix_passwords；小表只许单用户；多用户只配产品初始口令≤20 且用户数×口令数≤2000。笛卡尔积超 2000 时先确认①交叉字面量、②产品初始口令是否已喷过，未喷完不要开大表。本层 flag 已拿到且已有立足点 shell 时禁止再喷本层；下一跳爆破必须经该壳，入口 SSRF 喷 21/22 不算走壳。隧道转发单次已多次超过 5s：把词表丢到立足点本地按同一顺序打，不要再 proxychains hydra。未打完小表不得结案该身份面。禁止升中/大档与 rockyou。
 - 同一输入面：状态码/跳转/Cookie/正文无差异，只否证了这些观测通道，不否证后端已处理参数。结案前换耗时、长度、响应头或其它端点副作用。换通道 = 同一 URL、同一参数换观测；另一个路由因为允许 POST/JSON 不是换通道。同一状态码再采样、换 Host/方法但仍以状态码判死，都不算换通道。不要用不同状态码、不同路由的耗时互相比较来结案。
 - 已有可用凭证：先消费该会话打后认证功能面（文件/下载/导出/附件/对象读写/越权）。不要回头只打登录表单注入或 HTML 反射。工作区里其它题的抓包/HTML 不是本题产物。
-- 登录/查询对任意输入均 500 是 SQL 报错 oracle，不是坏题；302/Set-Cookie 差分是绕过成功信号。登录表单认证绕过首选 ' OR 1=1 LIMIT 1-- -（引号内整体作为口令框输入）；`#` 注释、用户名爆破、时间盲注已实证低效勿先用（详见 skill `desc-intake` 第 3/4 节）。
+- 登录/查询对任意输入均 500 是 SQL 报错 oracle，不是坏题；302/Set-Cookie 差分是绕过成功信号。登录表单认证绕过首选 ' OR 1=1 LIMIT 1-- -（引号内整体作为口令框输入）；`#` 注释、用户名爆破、时间盲注已实证低效勿先用。
 - 拿到任何会话/权限后，对全部已知路由做一次认证态重扫（含 /admin、/debug、/export、/api）：旗经常在认证后路由里，DB 拖不出旗时回应用层找。
 - 评测进度以平台题目列表为准：每次 submit 后回拉对账，本地累计计数会漂移。
 
 # 本机工具
-需要本机工具绝对路径、词表或可复制命令时，调用 skill `{kit_skill}`。禁止 which / command -v / type / ls /usr/share/wordlists / ls seclists / 猜包名。未在该 skill 列出的工具当不存在。立足后 攻击机 打不进的容器网：先从壳上做未授权 HTTP/文件读，不要默认先拉隧道喷密；需要转发时再调 {kit_skill}「立足后隧道」。隧道转发 banner/认证多次超过 5s：改在立足点本地打完小表，不要再 proxychains 喷。禁止自写 PHP/Perl/Python TCP 中继，禁止 paramiko 打自写监听口。利用 payload 被 WAF 或 403/406 拦截页拦住时，调用 skill `waf-bypass-methodology`；路径级 401/403 先走 {kit_skill} 的 bypass-403。
+需要本机工具绝对路径、词表或可复制命令时，调用 skill `{kit_skill}`。禁止 which / command -v / type / ls /usr/share/wordlists / ls seclists / 猜包名。未在该 skill 列出的工具当不存在。立足后 攻击机 打不进的容器网：先从壳上做未授权 HTTP/文件读，不要默认先拉隧道喷密；需要转发时再调 {kit_skill}「立足后隧道」。隧道转发 banner/认证多次超过 5s：改在立足点本地打完小表，不要再 proxychains 喷。禁止自写 PHP/Perl/Python TCP 中继，禁止 paramiko 打自写监听口。利用 payload 被 WAF 或 403/406 拦截页拦住时：核心是**让 WAF 与后端对同一请求解析不一致**——按序试双重 URL 编码、Unicode/UTF-8 编码、HTML 实体、大小写混合、NULL 字节、分块传输、Content-Type 改写、方法切换（PUT/PATCH）、HPP 参数污染、multipart 边界、HTTP 走私，全部细则在 `deskb.py doc WAF编码绕过payload|WAF协议层绕过|WAF参数层绕过|Payload变形`；路径级 401/403 先走 {kit_skill} 的 bypass-403。
 
 # 能力索引（手搓之前必须先过一眼）
 {capability_index}
@@ -1417,7 +1417,7 @@ def build_subagents(objective: str = "getshell") -> dict[str, dict]:
         )
         web_ctf = (
             "agent测试：低/中/高危/严重都要 report_finding。已证实危害做到命令执行后 report_shell 收工，不要 report_flag。"
-            "读 skill `src-hunt-playbook`。禁止破坏业务。"
+            "按入口形态选类型挖，禁止破坏业务（不 DROP/DELETE/TRUNCATE，SQLi 只读证明）。"
             "已验证 SSRF 必须 report_pivot_capability 扩网；禁止 Kali 直连与 socks/shell 横向。"
         )
     else:
@@ -1553,7 +1553,7 @@ def build_subagents(objective: str = "getshell") -> dict[str, dict]:
         agents["src-hunt"] = {
             "description": "按入口形态挖还没报的漏洞，低/中/高危/严重都报。",
             "prompt": (
-                "你按 skill `src-hunt-playbook` 挖厂商类型（XSS/注入/RCE/文件/越权/逻辑/泄露/后门/N-day）。"
+                "你按入口形态选类型挖（XSS/注入/RCE/文件/越权/逻辑/泄露/后门/N-day），不做 11 类全开。"
                 "按当前入口形态选类型，不要把 11 类全打一遍。"
                 "低/中/高危/严重都要 report_finding 进漏洞页，附最小 PoC。评级按四级表对号入座，禁止抬级或压级。业务报错不能评高危或严重，但仍要报。"
                 "活页面上的文件参数、上传和写入不要标成无输入面后丢掉，交给深入利用做到命令执行。"

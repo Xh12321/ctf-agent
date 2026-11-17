@@ -1,6 +1,7 @@
 """按项目暴露图工具：Streamable HTTP MCP + 本地 REST（给 DSH 运行时插件桥接）。"""
 from __future__ import annotations
 
+import os
 import uuid
 from typing import Any
 
@@ -13,6 +14,92 @@ from .tools import mcp_tool_defs, mcp_tool_map
 
 async def _merged_defs(pid: str) -> list[dict]:
     return list(_DEFS.get(pid) or [])
+
+
+async def _open_context(pid: str) -> AgentContext | None:
+    """按项目从库里重建一份最小上下文，供「猎面已停但复核还在跑」时补工具表。
+
+    2026-11-17 借鉴上游 2.0 `agent_tools.ensure_project_tools`：工具表原本
+    只由猎面会话 `register_project_mcp` 登记；`session.close()` 注销后
+    `schedule_drain` 仍会让专职复核把队列打完，此时复核调工具会拿到 404
+    —— 队列里那些二次验证就白排了。这里按项目现场重建，不依赖原会话活着。
+    """
+    from ..config import settings
+    from ..db import db
+    from ..exec.guard import Guard
+    from ..objective import normalize_objective
+    from ..scope import Scope
+
+    try:
+        row = await db.fetchone("SELECT * FROM projects WHERE id=?", (pid,))
+    except Exception:
+        # 库未连接/查询失败时不能让端点 500：调用方据此回 404 更安全。
+        return None
+    if not row:
+        return None
+    project = dict(row)
+
+    def _json_dict(value) -> dict:
+        if isinstance(value, dict):
+            return dict(value)
+        if isinstance(value, str):
+            try:
+                import json
+                got = json.loads(value)
+                return dict(got) if isinstance(got, dict) else {}
+            except Exception:
+                return {}
+        return {}
+
+    cfg = _json_dict(project.get("config"))
+    scope_raw = _json_dict(project.get("scope"))
+    host = str(project.get("target") or "").strip()
+    targets = [str(x) for x in (scope_raw.get("targets") or []) if str(x).strip()]
+    if host and host not in targets:
+        targets.append(host)
+    scope_raw["targets"] = targets
+    scope = Scope.from_dict(scope_raw)
+    objective = normalize_objective(str(cfg.get("objective") or cfg.get("track") or ""))
+    workspace = os.path.join(settings.workspaces_dir, pid)
+    loot = os.path.join(workspace, "loot")
+    os.makedirs(loot, exist_ok=True)
+    guard = Guard(scope, objective=objective)
+    guard.workspace_dir = workspace
+    ports = project.get("ports")
+    primary = None
+    if isinstance(ports, list) and ports:
+        try:
+            primary = int(ports[0])
+        except (TypeError, ValueError):
+            primary = None
+    guard.primary_port = primary
+    try:
+        flags_needed = int(cfg.get("flag_count") or 1)
+    except (TypeError, ValueError):
+        flags_needed = 1
+    return AgentContext(
+        project_id=pid,
+        workspace_dir=workspace,
+        loot_dir=loot,
+        scope=scope,
+        guard=guard,
+        objective=objective,
+        project=project,
+        flags_needed=max(1, flags_needed),
+        primary_port=primary,
+    )
+
+
+async def ensure_project_tools(pid: str) -> bool:
+    """工具表没登记就按项目现场补（复核在猎面停后仍要能调工具）。"""
+    if pid in _CTX:
+        return True
+    ctx = await _open_context(pid)
+    if ctx is None:
+        return False
+    register_project_mcp(ctx)
+    return True
+
 
 router = APIRouter()
 
@@ -99,7 +186,7 @@ def _json_headers(session_id: str | None = None) -> dict[str, str]:
 @router.api_route("/projects/{pid}/mcp", methods=["GET", "POST", "DELETE"])
 @router.api_route("/projects/{pid}/mcp/{path:path}", methods=["GET", "POST", "DELETE"])
 async def mcp_endpoint(pid: str, request: Request, path: str = ""):
-    if pid not in _CTX:
+    if not await ensure_project_tools(pid):
         return JSONResponse({"detail": "project MCP not registered"}, status_code=404)
     if request.method == "DELETE":
         sid = request.headers.get("mcp-session-id") or ""
@@ -132,14 +219,14 @@ async def mcp_endpoint(pid: str, request: Request, path: str = ""):
 
 @router.get("/projects/{pid}/agent-tools")
 async def list_agent_tools(pid: str):
-    if pid not in _CTX:
+    if not await ensure_project_tools(pid):
         return JSONResponse({"detail": "project tools not registered"}, status_code=404)
     return {"tools": await _merged_defs(pid)}
 
 
 @router.post("/projects/{pid}/agent-tools/{name}")
 async def call_agent_tool(pid: str, name: str, request: Request):
-    if pid not in _CTX:
+    if not await ensure_project_tools(pid):
         return JSONResponse({"detail": "project tools not registered"}, status_code=404)
     try:
         from ..engine.scheduler import manager as _mgr
