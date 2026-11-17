@@ -26,6 +26,41 @@ tools/metrics.py <events.csv>
 **结论**：想再涨 2,000 分，边际收益最高的是「把 46% 的浪费拿回来」，
 不是「把 21 min 的攻坚压到 15 min」。
 
+## 0.1 能力索引（2026-11-09 新增，先看这个再看路由表）
+
+```bash
+python3 tools/capindex.py --check     # 校验 tools/CAPABILITIES.md 是否最新
+python3 tools/capindex.py --missing   # 还没收录触发形状的工具清单
+python3 tools/capindex.py --smoke     # 逐条跑子命令 --help，抓写错的路由（rc=1=必修）
+```
+
+`tools/CAPABILITIES.md` 是「**看到的形状 → 第一条命令**」的全量路由表，已接进
+CTF/二进制两个系统提示模板。它是 §1c 路由表的机器可读版本，二者同源
+（`backend/ctfagent/agents/capability_index.py` 的 `ROUTES`）。
+
+**为什么单独开一节**：上一轮 12 小时战役里 152 个自研工具只被调用过 7 个
+（4.6%）。文档写了但不进模型视野 = 没有这个能力。新增工具或改触发条件后必须
+重跑 `capindex.py` 并提交 `CAPABILITIES.md`，否则提示词与文档会漂移。
+
+**当前覆盖**：236 条路由，`tools/**` 下的第一方工具 100% 收录（vendored 的
+dirsearch / regress_cases / protocol 除外）。提示词采用两级渲染——前 18 条给
+完整命令与判据，其余给「形状 → 工具路径」，全量表格在 `CAPABILITIES.md`。
+
+**三层检索（2026-11-17 补）**：① 能力索引/`route.py`（关键词精确层）→
+② `semroute.py`（FTS5 宽召回，观察词被截断/记不全时兜底）→
+③ `cve.py`（漏洞情报层：指纹→CVE→现成 PoC，KEV 在野利用加权）。
+route 判 3（无命中）后先过 ②③ 再手搓；多会话同题先 `lease.py` 抢工位。
+
+**新增工具时的四步**（缺一步就会被判 STALE）：
+1. 在 `backend/ctfagent/agents/capability_index.py` 的 `ROUTES` 里加一条
+   （触发形状写**响应特征**，不写题名/题号）；
+2. `python3 tools/capindex.py` 重新生成 `CAPABILITIES.md`；
+3. `python3 tools/capindex.py --smoke` —— **必须 rc=0**。它会逐条跑
+   `<工具> <子命令> --help`，只有 argparse 回 `invalid choice` 或脚本加载期
+   错误才判 FAIL；缺实参是 SKIP（命令形态对、只是没给真实目标）。
+   本轮靠它抓到 4 条写错的子命令（sqlchain/macwin/gore/dbg）。
+4. `python3 -m pytest backend/ctfagent/agents/test_capability_discovery.py -q`。
+
 ## 1. 开题（第 0 分钟，不写一行 exploit）
 
 ```bash
@@ -122,6 +157,22 @@ tools/oracle.py plan --kind integral   --blocks 32 --box-bits 6
 | 载荷要穿过日志/请求头/JSON 才被执行 | `tools/escapechain.py run --payload .. --channel access-log-apache --check php`（**先算落地字节再判能否编译**；被通道转义改坏时它会给出单引号/无引号替代并 rc=3） |
 | 过滤是"删掉某些串"（str_replace 一类） | `tools/bytepass.py solve --remove '../,./' --target '../'`（再生绕过自动反解；无解时给绝对路径/编码变体） |
 | 模板注入但上下文为空 | `tools/objgraph.py scan --engine django --url '..{P}..'`（按引擎列高价值对象路径；密钥副本常在签名器/会话/消息存储上） |
+| 客户端包里有高熵密文 + Base64/证书/常量 | `tools/keyforge.py apk <file.apk> --prefix 'flag{'`（素材组合搜索；证书只取单张 DER） |
+| APK/asar 里密钥是运行时拼的 | `tools/jseval.py sweep <main.js>` → `func --name derive*`，结果喂 keyforge |
+| .so 有 "expand 32-byte k" + 二进制帧 | `tools/nativeproto.py scan <so>` → `replay --auto-role`（响应 HMAC 自证） |
+| 网关 403 但后端可能把 %5c/%2f 当归一化 | `tools/webprobe/routebypass.py path --url .. --public /login` |
+| 只有默认站点 / 旁路指标页有 vhost 名 | `routebypass.py host --metrics http://h:9100/metrics` |
+| WAF 只拦字面参数名 | `routebypass.py param --field q --value hello` |
+| 回调签名/授权串可疑 | `tools/sigaudit.py mac --params .. --sign .. --material cert=..`；`scope` 测作用域 |
+| 应用允许填模型 base_url（Agent 审计） | `tools/templates/llm_agent_hijack.py serve --port 8001`（system 里常直接有 flag） |
+| 根路径空但 /actuator 有响应 | `tools/webprobe/actuator.py scan` → `jolokia` → `exploit`（三步链） |
+| Next.js + POST / + Next-Action | `tools/webprobe/rsc.py discover` → `exec` |
+| 前端 dev server/sourcemap 可读 | `tools/webprobe/srcmap.py vite --url .. --out src` / `routes --try` |
+| JSON 里有 parent_ref/expand* | `tools/webprobe/refwalk.py walk/expand/lookup` |
+| 登录前有 PoW 难度 | `tools/pow.py solve --challenge-url .. --post 'nonce={N}'` |
+| 数量/金额异常、2^31 边界 | `tools/wrapcalc.py plan --unit-price .. --threshold ..` |
+| 8545/8301 + isSolved 判据 | `tools/evmrpc.py probe/auto`（读判据→写状态→复读） |
+| 读文件参数 path=/file= | `tools/webprobe/fileparam.py probe --url '..path={P}'` |
 | 同一请求有多种"长得一样"的结局 | `tools/respforensics.py calibrate --url '..{P}..'` → `classify`（**先标定 不存在/空/致命 三态**；0 字节通常是"读了且执行失败"而不是"不存在"） |
 
 **判据闸门（新）：先问"这个响应差分意味着什么"**
@@ -171,7 +222,9 @@ tools/selfpoison.py stuck --url 'http://h/p?f={P}' --values '/etc/hostname,/etc/
 ### 1d. 新环境第一件事
 
 ```bash
-bash <REPO>/tools/selftest_all.sh      # 全部登记工具自检，一张表看清环境是否合格
+bash <REPO>/tools/preflight.sh         # 环境缺件清单（PEP 668 感知；无 root 时打印精确安装命令）
+bash <REPO>/tools/selftest_all.sh --fast   # 开局快检：跳过 7 个慢工具（~2min / 100 工具）
+# 需要全量时（如修完工具/收工前）：bash <REPO>/tools/selftest_all.sh   （~4.5min / 107 工具）
 ```
 环境缺件（binutils/gcc/pycryptodome）时工具应"自检通过 + 明确 SKIP 或安装提示"，
 不应崩栈；若崩栈按报错修，别带着残缺环境开题。
@@ -202,6 +255,24 @@ tools/budget.py status                         # 看是否该止损（退出码 
 而 某题那种 72 min 全在同一个假设上空转，才该被拦。
 
 预算表（`STALL_LIMIT`）：300 分→6 次，500→9 次，800→12 次，1000→16 次。
+
+### 2.0 卡题升级决策表（单点真理，借鉴 sapper-v2 4.6）
+
+> "看情况决定"= 不决定。这张表就是梯子，不许跳级，也不许在该升级时吝啬。
+
+| 该题已耗时 | 动作 | 成本 |
+|---|---|---|
+| 0-10 min 无进展 | 换**正交攻击面**（换协议/身份/判定入口，见 §1b 两个假设规则） | 免费 |
+| 10-20 min | 给在打的工人发**战术纠偏**（先 peek 看它卡在哪，不要盲发） | 免费 |
+| 20-30 min | 派**旗舰模型**（model_chain 的强档）从不同角度重开一路 | 只允许在这张表的这一行花旗舰 |
+| 30-45 min 旗舰仍卡 | **止损**：kill + 记录 WHY（`thrash.py log`），投 easy 队列；旗舰跑到链中途可延到 45 | 换题 |
+| easy 队列非空 | **绝不**把旗舰花在当前题 | — |
+
+三条硬纪律：
+1. **先易后难的底线**：easy 队列非空时禁止攻坚 hard 题——分数先锁住再谈深度；
+2. **换角度 ≠ 换表述**：同族 payload 变体是同一假设（§1b），w2 必须走正交路线；
+3. **parked 不reopen**：除非拿到新证据（新漏洞/新凭据），parked 题禁止重开。
+
 
 ### 2.1 买不买 hint（P5 闸门，别靠感觉）
 

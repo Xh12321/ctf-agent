@@ -138,6 +138,46 @@ def match(obs: str, idx: list[dict], topn: int = 6) -> list[dict]:
     return scored[:topn]
 
 
+def fuzzy_match(obs: str, idx: list[dict], topn: int = 5, threshold: float = 0.45) -> list[dict]:
+    """token 交集为零时的模糊兜底（借鉴 sapper-v2 recall）。
+
+    观察词与触发词完全不相交时（错字、英文变体、部分词），difflib 的
+    序列相似度仍能捞回相近路由。
+
+    与 sapper 的差异：我们的触发句以中文为主、普遍较短，长英文观察句
+    与之整串比较时相似度被长度稀释（实测 ~0.22），固定 0.45 会全空。
+    所以这里对**触发句相对较短**的行做长度归一：用观察句与触发句的
+    局部对齐比例（取触发句长度窗口内的最大 ratio），阈值只对这个
+    归一值生效。
+    """
+    import difflib
+
+    obs_l = (obs or "").lower().strip()
+    if len(obs_l) < 8:          # 太短的查询模糊匹配噪声太大
+        return []
+    sm = difflib.SequenceMatcher(None, obs_l, "")
+    scored = []
+    for r in idx:
+        hay = f"{r.get('trigger', '')} {r.get('title', '')}".lower().strip()
+        if not hay:
+            continue
+        sm.set_seq2(hay)
+        # 找 obs 中与 hay 最匹配的窗口（触发句短时不被稀释）
+        best = 0.0
+        obs_len = len(obs_l)
+        hay_len = len(hay)
+        win = max(hay_len, min(obs_len, hay_len * 3))
+        for start in range(0, max(1, obs_len - win + 1), max(1, win // 2)):
+            piece = obs_l[start:start + win]
+            r_ = difflib.SequenceMatcher(None, piece, hay).ratio()
+            if r_ > best:
+                best = r_
+        if best >= threshold:
+            scored.append({"score": round(best, 3), "hits": ["fuzzy"], **r})
+    scored.sort(key=lambda x: -x["score"])
+    return scored[:topn]
+
+
 def _rec_path(task: str) -> str:
     return os.path.join(WORK, task, "route.json")
 
@@ -145,6 +185,11 @@ def _rec_path(task: str) -> str:
 def cmd_match(a) -> int:
     idx = build_index()
     res = match(a.observe, idx, a.topn)
+    if not res:
+        # token 交集为零：difflib 模糊兜底（借鉴 sapper-v2 recall）
+        res = fuzzy_match(a.observe, idx, a.topn)
+        if res:
+            print("[i] 精确 token 匹配无命中，以下是模糊相似路由（可能不准，自行判断）：")
     if not res:
         print("[3] 没有匹配到任何路由 —— 先跑 `python3 tools/semroute.py match --observe '<观察>'` 宽召回（截断词也能捞回），仍无命中才允许手搓，并写下为什么现有能力都不适用")
         return 3
