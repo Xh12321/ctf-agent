@@ -21,6 +21,24 @@ REPO_ROOT = BASE_DIR.parent
 apply_platform_env_aliases()
 
 
+def _install_dns_override() -> None:
+    """DNS 应急覆盖（默认关闭，见 dnsfix 模块文档）。
+
+    必须在任何网络调用之前安装：进程内补一层解析，不改 /etc/resolv.conf、
+    不需要 root。只有显式设置 `CTF_AGENT_DNS_OVERRIDE` 才生效。
+    """
+    try:
+        from . import dnsfix
+        got = dnsfix.install()
+        if got:
+            print("[config] DNS 覆盖已启用: " + ", ".join(got))
+    except Exception as exc:      # 覆盖层失败绝不能挡住启动
+        print(f"[config] DNS 覆盖安装失败（忽略）: {exc}")
+
+
+_install_dns_override()
+
+
 def _load_dotenv_into_environ() -> list[str]:
     """把仓库根 `.env` 里的**无前缀**变量注入 os.environ（2026-11-17 修复）。
 
