@@ -21,24 +21,6 @@ REPO_ROOT = BASE_DIR.parent
 apply_platform_env_aliases()
 
 
-def _install_dns_override() -> None:
-    """DNS 应急覆盖（默认关闭，见 dnsfix 模块文档）。
-
-    必须在任何网络调用之前安装：进程内补一层解析，不改 /etc/resolv.conf、
-    不需要 root。只有显式设置 `CTF_AGENT_DNS_OVERRIDE` 才生效。
-    """
-    try:
-        from . import dnsfix
-        got = dnsfix.install()
-        if got:
-            print("[config] DNS 覆盖已启用: " + ", ".join(got))
-    except Exception as exc:      # 覆盖层失败绝不能挡住启动
-        print(f"[config] DNS 覆盖安装失败（忽略）: {exc}")
-
-
-_install_dns_override()
-
-
 def _load_dotenv_into_environ() -> list[str]:
     """把仓库根 `.env` 里的**无前缀**变量注入 os.environ（2026-11-17 修复）。
 
@@ -66,8 +48,11 @@ def _load_dotenv_into_environ() -> list[str]:
             value = value.strip().strip('"').strip("'")
             if not name or not value or name.startswith("CTF_AGENT_"):
                 continue          # 带前缀的交给 pydantic 自己读
-            if name in os.environ:
-                continue          # 环境变量优先
+            cur = os.environ.get(name)
+            if cur is not None and cur.strip():
+                continue          # 非空的环境变量优先（systemd/命令行注入）
+            # 环境变量存在但为空 → 视为占位（systemd EnvironmentFile 的空值
+            # 挡住 .env 真值的真实踩坑：DEEPSEEK_API_KEY="" 让密钥永远"未配置"）
             os.environ[name] = value
             injected.append(name)
     except OSError:
