@@ -924,6 +924,33 @@ def _clip(s: str, budget: int) -> str:
             f"如需完整内容，请用 grep/head/tail/sed 精确过滤后重跑，勿直接 dump 大文件]...\n{tail}")
 
 
+def _out_summary(stdout: str, stderr: str, command: str, task_dir: str) -> tuple[str, str]:
+    """把命令输出压成结构化摘要（tools/outsum.py）。
+
+    2026-11-17 性能审计：原实现允许 22000 字符 stdout 原样进上下文，
+    一次 nmap 全端口/dirsearch 就能吃掉几万 token。摘要按工具语义抓关键行
+    （nmap 的 open、dirsearch 的 2xx/302、flag、报错），原始输出落盘备查。
+    拿不到摘要模块时退回旧行为，不影响主流程。
+    返回 (stdout_view, stderr_view)。
+    """
+    try:
+        import os as _os
+        import sys as _sys
+        repo = _os.path.dirname(_os.path.dirname(_os.path.dirname(
+            _os.path.abspath(__file__))))
+        tools_dir = _os.path.join(repo, "tools")
+        if tools_dir not in _sys.path:
+            _sys.path.insert(0, tools_dir)
+        from outsum import summarize  # type: ignore
+
+        view, meta = summarize(stdout or "", "", command=command,
+                               task_dir=task_dir or "")
+        err = _clip(stderr or "", 1200)
+        return view, err
+    except Exception:
+        return _clip(stdout or "", 22000), _clip(stderr or "", 4000)
+
+
 def build_ctfagent_tools(ctx: AgentContext) -> list:
     @tool(
         "run_cmd",
@@ -948,6 +975,21 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         if gated:
             return _text(gated, is_error=True)
         command = args.get("command", "")
+        # 2026-11-17：G0 开题闸门接线。SOP 要求「手搓前先过能力索引」，
+        # 但审计发现引擎里对 route.py 的引用为 0 —— 纪律只停在文本。
+        # 这里把首次侦察/利用命令拦一次，返回可复制的补救指令。
+        # 只拦一次、异常一律放行、可用 CTF_AGENT_ROUTE_GATE=off 关闭。
+        try:
+            from ..engine.route_gate import check as _route_gate_check
+            gate_msg = _route_gate_check(ctx, str(command or ""))
+            if gate_msg:
+                await emit(ctx.project_id, "tool", {
+                    "tool": "run_cmd", "command": command,
+                    "rationale": "被开题闸门 G0 拦截",
+                }, run_id=ctx.run_id)
+                return _text(gate_msg, is_error=True)
+        except Exception:
+            pass
         denied = await maybe_confirm_command(ctx, command, bool(args.get("needs_confirm")))
         if denied:
             return _text(denied, is_error=True)
@@ -975,6 +1017,12 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             pass
         if res.blocked:
             return _text(f"[已拦截 · {res.category}] {res.reason}", is_error=True)
+        # 命令真的执行了 → 本项目视为已过闸，后续不再重复拦截
+        try:
+            from ..engine.route_gate import mark_gated as _route_mark
+            _route_mark(ctx)
+        except Exception:
+            pass
         try:
             from ..engine.hop_auth_gate import command_timeout_note, remember_ssh_banner
             from ..exec.guard import extract_host_ports
@@ -989,10 +1037,14 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             record_command(ctx.workspace_dir, command, stdout=res.stdout or "")
         except Exception:
             pass
+        out_view, err_view = _out_summary(
+            res.stdout or "", res.stderr or "", command,
+            os.path.join(ctx.workspace_dir, "raw"),
+        )
         body = (
             f"exit_code={res.exit_code}  {res.duration}s\n"
-            f"----- STDOUT -----\n{_clip(res.stdout, 22000)}\n"
-            f"----- STDERR -----\n{_clip(res.stderr, 4000)}"
+            f"----- STDOUT -----\n{out_view}\n"
+            f"----- STDERR -----\n{err_view}"
         )
         if note:
             body = body + "\n" + note
@@ -1094,10 +1146,28 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             touch.setdefault("data", data)
         _schedule_touch_http(ctx, url, touch)
         hdr_str = "\n".join(f"{k}: {v}" for k, v in list(res.get("headers", {}).items())[:30])
+        # 2026-11-17：响应体同样可能几十 KB（HTML/JS/大 JSON），走摘要路径。
+        # HTTP 判据与命令行不同，见 tools/outsum.py 的 http 规则。
+        try:
+            import os as _os
+            import sys as _sys
+            _repo = _os.path.dirname(_os.path.dirname(_os.path.dirname(
+                _os.path.abspath(__file__))))
+            _td = _os.path.join(_repo, "tools")
+            if _td not in _sys.path:
+                _sys.path.insert(0, _td)
+            from outsum import summarize as _summ  # type: ignore
+            body_view, _meta = _summ(
+                str(res.get("body") or ""), "",
+                command=f"http {method} {url}",
+                task_dir=_os.path.join(ctx.workspace_dir, "raw"),
+            )
+        except Exception:
+            body_view = _clip(str(res.get("body") or ""), 22000)
         body = (
             f"HTTP {res.get('status')} ({res.get('engine')})\n"
             f"----- HEADERS -----\n{hdr_str}\n"
-            f"----- BODY -----\n{res.get('body','')}"
+            f"----- BODY -----\n{body_view}"
         )
         landed = await maybe_autoland_shell(ctx, body)
         if landed:
@@ -1479,7 +1549,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                         "message": f"越界拦截：report_finding 触碰非授权主机 {oos}。"},
                        run_id=ctx.run_id)
             return _text(
-                f"⛔ 越界主机 {oos}：不要把非作业对象注册域上的洞当成本题成果。"
+                f"⛔ 越界主机 {oos}：不要把非作业对象注册域上的洞���成本题成果。"
                 + _oos_hint(oos),
                 is_error=True,
             )

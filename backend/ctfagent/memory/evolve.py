@@ -733,3 +733,45 @@ async def evolve_after_run(
         "reinforced": len(applied_ids or []) if ok else 0,
         "ai_revised": 1 if distilled else 0,
     }
+
+
+async def distill_failures(project: dict | None, graph: dict | None = None, *,
+                           min_fails: int = 2, limit: int = 200) -> list[dict]:
+    """把本项目**失败**的 intent 汇总成可复用教训（2026-11-17 新增）。
+
+    动机：本模块原本只在 getflag / high_critical_finding 时蒸馏（见
+    EVOLVE_MILESTONES），但 SOP 的战役数据说未解题吞掉 46% 的时长。
+    「这个形状上 A/B/C 都不 work」这类结论下次遇到同形状能直接省半小时，
+    价值不比成功经验低。
+
+    数据源是 `intents` 表已有的 failure_fingerprint（graph/store.py 逐条落库），
+    不做任何新采集。基础设施噪声（502/timeout/连接拒绝）由 faildistill 过滤，
+    不会污染成「手法无效」。
+
+    返回写入的 lesson 列表（空列表=样本不足，不是错误）。
+    """
+    from ..db import db as _db
+    from .faildistill import aggregate_failures
+
+    pid = str((project or {}).get("id") or "").strip()
+    if not pid:
+        return []
+    try:
+        rows = await _db.fetchall(
+            "SELECT id, status, strategy_key, result_summary, failure_fingerprint,"
+            " tags FROM intents WHERE project_id=? "
+            "ORDER BY created_at DESC LIMIT ?",
+            (pid, int(limit)),
+        )
+    except Exception:
+        return []
+    drafts = aggregate_failures([dict(r) for r in (rows or [])], min_fails=min_fails)
+    written: list[dict] = []
+    for draft in drafts:
+        try:
+            got = await upsert_lesson(draft)
+            if got:
+                written.append(got)
+        except Exception:
+            continue
+    return written

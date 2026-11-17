@@ -3,7 +3,7 @@
 > 由 `backend/ctfagent/agents/capability_index.py` 生成，请勿手改。
 > 触发词是**响应特征**，不是题名/题号：同一形状跨题复用。
 
-共 236 条路由（工具文件均已校验存在）。
+共 237 条路由（工具文件均已校验存在）。
 
 | 看到的形状 | 命令 | 为什么/判据 |
 |---|---|---|
@@ -131,7 +131,7 @@
 | 一个假设已被否证过一次，要防死磕 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/thrash.py log --task <code> --hypothesis <shape>` | 同族连续 2 次失败报 BLOCK 立即换族；定性结论不算证据 |
 | 有长采样/爆破要后台跑，前台不能占死 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/scheduler.py --help` | 三线并行 + 后台作业 + 断点续跑 |
 | 开了多题并行，要决定下一小时投在哪 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/board.py --selftest` | 分值 × 时间 × 熔断合流成一条「接下来做哪题」的决策 |
-| 想复盘本局量化画像（分数区间耗时/���通关损失/浪费率） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/metrics.py <values>` | 事件 CSV → 战役量化画像 + 自动诊断；复盘先看这个 |
+| 想复盘本局量化画像（分数区间耗时/���������通关损失/浪费率） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/metrics.py <values>` | 事件 CSV → 战役量化画像 + 自动诊断；复盘先看这个 |
 | 新环境第一件事（缺件、词表、依赖） | `bash /home/kali/Desktop/ctfer/bak/ctf-agent/tools/preflight.sh` | 环境缺件清单（PEP 668 感知；无 root 时给精确安装命令） |
 | 全量工具自检（修完工具/收工前） | `bash /home/kali/Desktop/ctfer/bak/ctf-agent/tools/selftest_all.sh --fast` | 开局快检跳过 7 个慢工具（~2min/100 工具） |
 | v2 能力层要验收（合成实例 + 随机化泛化扫描） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/accept_v2.py` | 逐个引擎跑自测（子进程计时），防止「只写了没做」 |
@@ -176,6 +176,7 @@
 | 可能有其它会话在同一题/同一目标工作，要开打一个 sink 或复现一个实验 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/lease.py claim --key '<方法|主机|路径|参数>' --owner <session>` | 工位租约（flock+TTL）：rc=3=被持有（读 FINDINGS.md/换正交面/勿对拍）；干完 release，长攻坚每 20 分钟 refresh；`list` 看全部工位 |
 | 识别出中间件/框架/产品或拿到 CVE 编号，想查已知漏洞与现成 PoC（KEV 在野利用加权） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/cve.py lookup --fingerprint '<产品/版本/形状摘要>'` | 9593 条本地情报（nuclei 模板+POC 文档）一次打分排序；KEV 命中标注在野利用；`plan --fingerprint` 直接给下一步动作；`sync` 可选在线更新 KEV/新鲜模板 |
 | route.py 关键词匹配无命中（观察词被截断/记不全，如只看到 actua、jolok） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/semroute.py match --observe '<观察文本>' --topn 10` | FTS5 前缀召回 + RRF 融合的宽召回第二道网；route 判 3 后先跑它再手搓 |
+| 命令输出太长（nmap 全端口/dirsearch 几千行/大 HTML），怕淹没关键信息或撑爆上下文 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/outsum.py summarize --command '<命令>' --file <输出文件>` | 按工具判据抓关键行（open 端口/2xx 命中/flag/报错）+ 原始落盘；run_cmd 与 http_request 已自动走这条路，手工处理的场景才需要直接调 |
 | 只能通过 API 查询模型，预算远超维度，要求还原参数 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/deskb.py card t068-blackbox-budget-oracle` | 先请求 info 拿到维度/输出数/预算/精度 → 比较 f(x)、f(-x)、f(0) 并测试可加性；对称性只能提供线索，不能证明线性 |
 | 存在 unserialize() 且参数可控；或存在 phar:// 可触发的文件操作 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/deskb.py card t001-php-pop-chain` | 枚举目标类中所有魔术方法，记录每个方法里能触发的危险操作（文件写/命令执行/属性可控） → 从危险 sink 反推：谁会在哪个魔术方法里调用它（__destruct 最常见，其次 __toString） |
 | 用户输入被拼进模板渲染；输入 {{7*7}} 返回 49 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/deskb.py card t004-ssti-engine-detect` | 先探测语法：${7*7}、{{7*7}}、{7*7}、<%7*7%>、#{7*7}、{{7*'7'}} → 按回显判断引擎：{{7*'7'}} 返回 7777777 是 Jinja2/Twig，返回 49 是 Twig 或 Nunjucks |

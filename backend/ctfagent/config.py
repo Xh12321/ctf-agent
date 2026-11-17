@@ -123,6 +123,9 @@ class Settings(BaseSettings):
     graph_idle_pause_sec: int = 0                    # CTF：不再按墙钟判图空转（改看方案数）
     graph_idle_empty_plans: int = 6                  # CTF：连续这么多御主方案无新节点/交旗/本地长计算 → 失败
     graph_idle_cmd_progress_sec: int = 60            # 成功 run_cmd 达此时长视为图仍在推进
+    # 开题闸门 G0：首次对该入口发侦察/利用命令前，要求先过一遍能力索引
+    # （tools/route.py record）。on=启用，off=关闭（离线调试/平滑过渡用）。
+    route_gate: str = "on"
     runtime_review_after_sec: int = 0                # CTF：不再做御主运行时审查
     runtime_review_interval_sec: int = 0
     runtime_hard_stop_sec: int = 40 * 60             # CTF 第 1 遍：40 分钟强制停止

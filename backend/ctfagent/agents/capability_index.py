@@ -668,7 +668,7 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/board.py --selftest",
      "分值 × 时间 × 熔断合流成一条「接下来做哪题」的决策"),
 
-    ("想复盘本局量化画像（分数区间耗时/���通关损失/浪费率）",
+    ("想复盘本局量化画像（分数区间耗时/���������通关损失/浪费率）",
      "tools/metrics.py",
      "python3 {T}/tools/metrics.py {V}",
      "事件 CSV → 战役量化画像 + 自动诊断；复盘先看这个"),
@@ -911,6 +911,12 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/semroute.py match --observe '<观察文本>' --topn 10",
      "FTS5 前缀召回 + RRF 融合的宽召回第二道网；route 判 3 后先跑它再手搓"),
 
+    ("命令输出太长（nmap 全端口/dirsearch 几千行/大 HTML），怕淹没关键信息或撑爆上下文",
+     "tools/outsum.py",
+     "python3 {T}/tools/outsum.py summarize --command '<命令>' --file <输出文件>",
+     "按工具判据抓关键行（open 端口/2xx 命中/flag/报错）+ 原始落盘；"
+     "run_cmd 与 http_request 已自动走这条路，手工处理的场景才需要直接调"),
+
 )
 
 _USAGE = """能力索引（**按你看到的形状匹配**，不要按题名/题号匹配）：
@@ -1039,11 +1045,12 @@ def capability_index(
     limit: int = 48,
     full_forms: int = 18,
     des_domain: str = "",
+    focus: str = "",
 ) -> str:
     """渲染进系统提示的两级能力索引。
 
     - **前 `full_forms` 条**给完整可复制命令（含判据），覆盖最高频/最易错的形状；
-    - **其余全部**给紧凑形式「形状 → 工具路径」，保证 144 条路由**一条都不丢**，
+    - **其余全部**给紧凑形式「形状 → 工具路径」，保证 236 条路由**一条都不丢**，
       模型看到形状就知道该调哪个工具，再按提示拼参数。
 
     2026-11-09 复盘：路由从 51 条扩到 144 条后，若仍按 limit 截断，后来补的 96 条
@@ -1053,6 +1060,13 @@ def capability_index(
     注意：默认（des_domain 为空）**不注入 deskb 卡片**——233 条会撑破 16KB 预算
     （实测 18301 字符）。CTF 题按题型注入单域（+1038~1427 字符）即可；
     未给题型时，模型仍可通过 `tools/deskb.py` 自行检索（索引末尾有指引）。
+
+    `focus`（2026-11-17 性能改造）：当前局面的观察文本（应答特征/端口/指纹/
+    报错原文）。非空时用 FTS5 宽召回（`tools/semroute.py`）把**与当前局面
+    最相关的 N 条**排到前面给完整命令，其余仍按紧凑形式保留。
+    动机：索引曾独占系统提示 50.7%（12514 字符 ≈ 6200 tokens）且每轮重发，
+    但单轮真正用得上的只有 3~5 条。按局面召回既保住可发现性，又把常驻
+    体积压下来。召回失败时退回原行为（不能因为检索挂了就丢掉能力）。
     """
     root = _repo_root(repo_root)
     if des_domain:
@@ -1072,14 +1086,27 @@ def capability_index(
             rows.extend(_NUCLEI_HINT_ROWS)
     if not rows:
         return ""
-    head_n = max(0, min(full_forms, len(rows)))
+    ranked = _focus_rank(rows, focus)
+    head_n = max(0, min(full_forms, len(ranked)))
     lines = [_USAGE.rstrip()]
+    focused = bool(str(focus or "").strip())
+    if focused:
+        lines.append(
+            "\n（索引已按当前局面排序：最相关的在前。"
+            "未列出的路由用 `tools/semroute.py match --observe '<形状>'` 或 "
+            "`tools/deskb.py card <信号>` 按需检索，全量见文末路径。）"
+        )
     if head_n:
         lines.append("\n## 完整命令（命中即可直接跑）")
-        for shape, rel, cmd, why in rows[:head_n]:
+        for shape, rel, cmd, why in ranked[:head_n]:
             lines.append(f"- 看到【{shape}】→ `{render_cmd(cmd, root)}`。{why}")
     # 其余：小写形状 + 相对路径，保持一条不落
-    rest = rows[head_n:]
+    # 2026-11-17：有 focus 时只保留紧随其后的 N 条（相关性次高），
+    # 剩余交给 semroute/deskb 按需检索 —— 155 条紧凑条目占 8.7KB，
+    # 而模型在 155 条里挑对一条的概率远低于一次检索。
+    rest = ranked[head_n:]
+    if focused:
+        rest = rest[:24]
     if rest:
         lines.append("\n## 其余形状（按形状选中工具，参数照工具 --help 拼）")
         for shape, rel, cmd, _why in rest:
@@ -1091,11 +1118,52 @@ def capability_index(
             else:
                 lines.append(f"- {shape} → {rel}")
     total = len(rows)
+    shown = head_n + len(rest)
+    more = "" if shown >= total else (
+        f"；本局面只列 {shown}/{total} 条，其余按形状检索 "
+        f"`python3 {{T}}/tools/semroute.py match --observe ...`"
+    )
     lines.append(
-        f"\n（共 {total} 条路由，全部工具文件均已校验存在；"
+        f"\n（共 {total} 条路由，全部工具文件均已校验存在{more}；"
         f"带命令与判据的全量表格见 `{root}/tools/CAPABILITIES.md`）"
     )
     return "\n".join(lines) + "\n"
+
+
+def _focus_rank(rows: list[tuple[str, str, str, str]], focus: str) -> list:
+    """按当前局面把最相关的路由排到前面；检索不可用时原样返回。"""
+    if not focus or not str(focus).strip():
+        return rows
+    try:
+        import sys as _sys
+        from pathlib import Path as _P
+
+        tools_dir = str(_P(_repo_root(None)) / "tools")
+        if tools_dir not in _sys.path:
+            _sys.path.insert(0, tools_dir)
+        from route import tokens as _tok  # 与 G0 闸门同一套分词
+
+        want = _tok(str(focus)[:2000])
+        if not want:
+            return rows
+        scored = []
+        for idx, row in enumerate(rows):
+            have = _tok(" ".join(str(x) for x in row))
+            hit = want & have
+            if not hit:
+                continue
+            # 覆盖率为王，命中数微调；保持稳定排序（同分按原始顺序）
+            score = len(hit) / max(1, len(have)) * 0.7 + len(hit) / max(1, len(want)) * 0.3
+            scored.append((score, idx, row))
+        if not scored:
+            return rows
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        head = [r for _s, _i, r in scored]
+        picked = {id(r) for r in head}
+        tail = [r for r in rows if id(r) not in picked]
+        return head + tail
+    except Exception:
+        return rows
 
 
 def markdown_catalog(repo_root: str | None = None) -> str:

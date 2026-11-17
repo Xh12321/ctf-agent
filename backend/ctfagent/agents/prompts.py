@@ -29,7 +29,8 @@ _CTF_CAT_TO_DOMAIN = {
 }
 
 
-def _capability_block(limit: int = _CAPABILITY_LIMIT, des_domain: str = "") -> str:
+def _capability_block(limit: int = _CAPABILITY_LIMIT, des_domain: str = "",
+                      focus: str = "") -> str:
     """按形状检索的工具路由表；工具文件缺失时自动缩表，绝不抛异常。
 
     2026-11-09 复盘：此前系统提示只说「调 skill pentest-kit」，而该 skill 只列
@@ -37,14 +38,24 @@ def _capability_block(limit: int = _CAPABILITY_LIMIT, des_domain: str = "") -> s
     actuator / llm_agent_hijack 都没被调用过。本块补上可发现性。
 
     des_domain：非空时只注入该域的 deskb 技法卡（CTF 已知题型时用，压 prompt 体积）。
+    focus：当前局面观察文本，非空时按相关性重排（最相关的给完整命令）。
     """
     try:
-        return (capability_index(str(_REPO_ROOT), limit=limit, des_domain=des_domain)
+        return (capability_index(str(_REPO_ROOT), limit=limit,
+                                 des_domain=des_domain, focus=focus)
                 .strip() or "（本机无扩展工具清单）")
     except TypeError:
-        # 旧签名兜底：des_domain 尚未支持时不带该参数
+        # 旧签名兜底：新参数尚未支持时不带它
         try:
-            return capability_index(str(_REPO_ROOT), limit=limit).strip() or "（本机无扩展工具清单）"
+            return (capability_index(str(_REPO_ROOT), limit=limit,
+                                     des_domain=des_domain)
+                    .strip() or "（本机无扩展工具清单）")
+        except TypeError:
+            try:
+                return (capability_index(str(_REPO_ROOT), limit=limit)
+                        .strip() or "（本机无扩展工具清单）")
+            except Exception:
+                return "（本机无扩展工具清单）"
         except Exception:
             return "（本机无扩展工具清单）"
     except Exception:  # 提示词拼装绝不能因为清单失败而中断整局
@@ -786,7 +797,14 @@ def build_system_prompt(
     scope: Scope, workspace: str, objective: str = "getshell", brief: str = "",
     output_lang: str | None = None, *,
     binary: bool = False, project_cfg: dict | None = None,
+    focus: str = "",
 ) -> str:
+    """组装系统提示。
+
+    `focus`（2026-11-17）：当前局面观察文本（端口/指纹/报错/响应特征）。
+    非空时能力索引按相关性重排，把最相关的 N 条提到「完整命令」区 ——
+    索引曾独占提示 50.7% 且每轮重发，按局面召回可显著压常驻体积。
+    """
     if scope.targets:
         tdesc = "、".join(scope.targets)
         ip_hint = f"，解析 IP {sorted(scope.ips)}" if scope.ips else ""
@@ -837,7 +855,7 @@ def build_system_prompt(
             scope_desc=scope_desc, tool_list=tool_list, workspace=workspace,
             brief=brief_txt,
             os_name=os_name, kit_skill=KIT_SKILL_NAME,
-            capability_index=_capability_block(),
+            capability_index=_capability_block(focus=focus),
             hint_gate_line=gate_line or
             "评测 `request_hint` 会扣分：先打活体；实在卡住再用，开局禁止。已看过走缓存。",
             hint_tool_note=("本题没有 `request_hint` 工具。禁止找提示。\n" if removed else ""),
@@ -854,7 +872,7 @@ def build_system_prompt(
             brief=brief_txt, subagent_list=subagent_list or "（无）",
             os_name=os_name, kit_skill=KIT_SKILL_NAME,
             tools_dir=str(_REPO_TOOLS_DIR.parent),
-            capability_index=_capability_block(des_domain=_des_domain_for(cfg)),
+            capability_index=_capability_block(des_domain=_des_domain_for(cfg), focus=focus),
             hint_gate_line=gate_line or
             "评测 `request_hint` 会扣分：先打活体；实在卡住再用，开局禁止。已看过走缓存。",
             hint_tool_note=("本题没有 `request_hint` 工具。禁止找提示。\n" if removed else ""),

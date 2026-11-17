@@ -116,6 +116,34 @@ class ProjectAgent:
                 f.write("# 题目简报\n\n" + self.brief + "\n")
         except OSError:
             pass
+        self._write_findings_template()
+
+    def _write_findings_template(self) -> None:
+        """FINDINGS.md —— 跨会话/跨工人的**已确认事实台账**（只增不改）。
+
+        2026-11-09 复盘：同一题并发 3-12 个编排器会话时，实测 25%-70% 的动作是
+        重复的；同一题的两个工人会互相推翻已确认事实（"登录忽略密码"这条已验事实
+        在 4 个会话里被各自重新否证一遍）。根因是没有任何**共享的、只增的事实台账**：
+        每个会话只信自己的 timeline，图节点又不足以承载"已否证"这种结论。
+
+        这里只创建模板（不覆盖已有文件），让从者/工人在第一轮就看到这个位置。
+        """
+        path = os.path.join(self.workspace_dir, "FINDINGS.md")
+        if os.path.exists(path):
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(
+                    "# FINDINGS —— 已确认事实台账（只增不改，跨会话共享）\n\n"
+                    "规则：**确认或否证一条事实后的第一个动作就是写这里**，每次一行。\n"
+                    "新会话/新工人开局先读本文件，禁止重新验证已在此登记的事实。\n\n"
+                    "格式：`- [CONFIRMED|REJECTED] <事实一句话> | 证据: <命令/响应特征> | 时刻: <HH:MM>`\n\n"
+                    "## 已确认\n\n"
+                    "## 已否证（不要再试这个方向）\n\n"
+                    "## 环境故障（502/上游挂/端口不通，需 rebind）\n\n"
+                )
+        except OSError:
+            pass
 
     def refresh_brief(self, project: dict | None = None) -> str:
         """入口重绑后按新 project 重写 BRIEF.md，避免从者继续打旧 vhost。"""
@@ -143,6 +171,36 @@ class ProjectAgent:
         proj = getattr(self.ctx, "project", None) or self.project or {}
         return config_output_lang(proj.get("config") if isinstance(proj, dict) else {})
 
+    def _lead_focus(self) -> str:
+        """给能力索引用的「当前局面」文本（同步、轻量、失败返回空）。
+
+        2026-11-17：索引曾占系统提示 50.7% 且每轮重发，但单轮只用得上 3~5 条。
+        这里用题面 + 已确认事实台账做相关性排序的输入；拿不到就返回空，
+        索引退回原顺序（绝不因为检索挂了就丢能力）。
+        """
+        parts: list[str] = []
+        try:
+            parts.append(str(self.brief or ""))
+        except Exception:
+            pass
+        try:
+            p = os.path.join(self.workspace_dir, "FINDINGS.md")
+            if os.path.isfile(p):
+                with open(p, encoding="utf-8", errors="ignore") as f:
+                    # 只取尾部：最新确认事实最贴近当前局面
+                    tail = f.read()[-4000:]
+                parts.append(tail)
+        except OSError:
+            pass
+        try:
+            ports = getattr(self.ctx, "primary_port", None)
+            if ports:
+                parts.append(f"端口 {ports}")
+        except Exception:
+            pass
+        blob = "\n".join(x for x in parts if x).strip()
+        return blob[:6000]
+
     def _lead_system(self) -> str:
         return build_system_prompt(
             self.scope, self.workspace_dir, self.objective, self.brief,
@@ -150,6 +208,7 @@ class ProjectAgent:
             binary=getattr(self, "binary_mode", False),
             project_cfg=(self.project or {}).get("config")
             if isinstance(self.project, dict) else None,
+            focus=self._lead_focus(),
         )
 
     def _role_system(self, role: str) -> str:
@@ -214,6 +273,15 @@ class ProjectAgent:
             if not getattr(_mgr, "shutting_down", False) and isinstance(project, dict):
                 from ..review.jobs import schedule_drain
                 schedule_drain(project)
+        except Exception:
+            pass
+        # 2026-11-17：失败蒸馏。原本只在 getflag 时蒸馏，导致 46% 的浪费
+        # （未解题时长）完全没沉淀。这里在会话收尾时把失败的 intent 汇总成
+        # 可复用教训；样本不足就什么也不写，不影响收尾。
+        try:
+            if isinstance(project, dict):
+                from ..memory.evolve import distill_failures
+                await distill_failures(project)
         except Exception:
             pass
         try:
