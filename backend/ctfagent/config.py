@@ -19,6 +19,48 @@ REPO_ROOT = BASE_DIR.parent
 
 # 平台托管注入 BENCHMARK_*（无前缀）；必须在 Settings() 之前别名。
 apply_platform_env_aliases()
+
+
+def _load_dotenv_into_environ() -> list[str]:
+    """把仓库根 `.env` 里的**无前缀**变量注入 os.environ（2026-11-17 修复）。
+
+    为什么必须单独做：`SettingsConfigDict(env_file=".env")` 只会把 `.env`
+    喂给 pydantic 字段，且受 `env_prefix="CTF_AGENT_"` 约束 ——
+    `DEEPSEEK_API_KEY` 这类**无前缀**变量**不会**进 `os.environ`。
+    而 `pi_runtime.py` 恰恰是从 `os.environ.get("DEEPSEEK_API_KEY")` 取密钥，
+    `pi-models.json` 里的 `$DEEPSEEK_API_KEY` 也是靠环境展开。
+    结果：用户在 `.env` 填了 key 却依然报"未配置大模型密钥"（真实踩坑）。
+
+    这里只补**无前缀且尚未在环境中设置**的键，已存在的环境变量优先级更高
+    （命令行/systemd 注入仍可覆盖 `.env`）。
+    """
+    injected: list[str] = []
+    path = REPO_ROOT / ".env"
+    if not path.is_file():
+        return injected
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, _, value = line.partition("=")
+            name = name.strip()
+            value = value.strip().strip('"').strip("'")
+            if not name or not value or name.startswith("CTF_AGENT_"):
+                continue          # 带前缀的交给 pydantic 自己读
+            if name in os.environ:
+                continue          # 环境变量优先
+            os.environ[name] = value
+            injected.append(name)
+    except OSError:
+        pass
+    return injected
+
+
+_DOTENV_INJECTED = _load_dotenv_into_environ()
+if _DOTENV_INJECTED:
+    print("[config] 从 .env 注入环境变量: " + ", ".join(_DOTENV_INJECTED))
+
 if gateway_enabled():
     _gw = apply_llm_gateway()
     if _gw:
