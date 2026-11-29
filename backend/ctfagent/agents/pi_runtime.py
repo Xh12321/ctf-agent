@@ -1207,6 +1207,40 @@ class PiSession:
             if self._prompt_ok and not self._prompt_ok.done():
                 self._prompt_ok.set_result(False)
 
+    async def _note_usage(self, msg: dict, typ: str) -> None:
+        """P49-5：把 pi 返回的 usage 落库（此前全仓 0 采集，token 成本无从验收）。
+
+        pi 的 assistant message 带 `usage: {input,output,cacheRead,cacheWrite,totalTokens,cost}`。
+        只认 `message_end` 的 assistant 消息 —— `turn_end`/`agent_end` 会重复同一条消息。
+        """
+        if typ != "message_end" or not isinstance(msg, dict):
+            return
+        if str(msg.get("role") or "") != "assistant":
+            return
+        u = msg.get("usage")
+        if not isinstance(u, dict):
+            return
+
+        def _f(v) -> float:
+            try:
+                return float(v or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        inp, out = _f(u.get("input")), _f(u.get("output"))
+        cr, cw = _f(u.get("cacheRead")), _f(u.get("cacheWrite"))
+        total = _f(u.get("totalTokens")) or (inp + out)
+        if not (inp or out or cr or cw or total):
+            return
+        cost = u.get("cost") if isinstance(u.get("cost"), dict) else {}
+        await self._emit_safe("usage", {
+            "role": self.role,
+            "input": int(inp), "output": int(out),
+            "cache_read": int(cr), "cache_write": int(cw),
+            "total": int(total),
+            "cost_usd": round(sum(_f(cost.get(k)) for k in ("input", "output", "cacheRead", "cacheWrite")), 6),
+        })
+
     def _review_beat_for(self, typ: str, event: dict) -> None:
         """复核进程把当前动作写进任务，页面才能看出是不是还活着。不含参数。"""
         jid = str(getattr(self, "review_job_id", "") or "")
@@ -1254,6 +1288,7 @@ class PiSession:
         if typ in ("message_end", "turn_end"):
             await self._flush_streams()
             msg = event.get("message") if isinstance(event.get("message"), dict) else {}
+            await self._note_usage(msg, typ)
             # 用户回显的 message_end 不能当收工，否则会 abort 掉还没生成的助手回复。
             if not self.tools and str(msg.get("role") or "") == "assistant":
                 text = _assistant_text_from_message(msg)

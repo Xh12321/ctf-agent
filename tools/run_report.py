@@ -123,6 +123,21 @@ def main(argv: list[str]) -> int:
             d["n404"] += 1
         d["sig"][(r["method"], re.sub(r"https?://[^/]+", "", str(r["url"] or "")))] += 1
 
+    # P49-5：token / 成本（老轮次没有 usage 事件，显示 0 属预期）
+    usage = defaultdict(lambda: {"in": 0, "out": 0, "cr": 0, "cost": 0.0, "calls": 0})
+    for r in c.execute(
+            f"select project_id, payload from events where project_id in ({ph}) and type='usage'", ids):
+        try:
+            d = json.loads(r["payload"] or "{}")
+        except Exception:
+            continue
+        u = usage[r["project_id"]]
+        u["calls"] += 1
+        u["in"] += int(d.get("input") or 0)
+        u["out"] += int(d.get("output") or 0)
+        u["cr"] += int(d.get("cache_read") or 0)
+        u["cost"] += float(d.get("cost_usd") or 0)
+
     rows = []
     for pid, nm in kids.items():
         total = sum(x["dur"] for x in runs.get(pid, []))
@@ -137,6 +152,9 @@ def main(argv: list[str]) -> int:
             "waste": dict(waste.get(pid, {})),
             "nodes": c.execute("select count(*) from nodes where project_id=?", (pid,)).fetchone()[0],
             "http": h["n"], "h404": h["n404"], "hdup": dup, "cached": cached.get(pid, 0),
+            "tok_in": usage[pid]["in"], "tok_out": usage[pid]["out"],
+            "tok_cr": usage[pid]["cr"], "cost": usage[pid]["cost"],
+            "llm_calls": usage[pid]["calls"],
         })
 
     ds = [r["min"] for r in rows]
@@ -150,11 +168,23 @@ def main(argv: list[str]) -> int:
     print(f"HTTP {tot_http} 次｜404 {tot_404}（{tot_404/max(tot_http,1)*100:.0f}%）"
           f"｜同URL重复 {tot_dup}（{tot_dup/max(tot_http,1)*100:.0f}%）"
           f"｜curl 缓存命中 {tot_cached} 次")
+    tot_in = sum(r["tok_in"] for r in rows)
+    tot_out = sum(r["tok_out"] for r in rows)
+    tot_cr = sum(r["tok_cr"] for r in rows)
+    tot_cost = sum(r["cost"] for r in rows)
+    tot_calls = sum(r["llm_calls"] for r in rows)
+    if tot_in or tot_out:
+        print(f"LLM {tot_calls} 次调用｜输入 {tot_in/1e6:.2f}M（缓存读 {tot_cr/1e6:.2f}M）"
+              f"｜输出 {tot_out/1e6:.2f}M｜成本 ${tot_cost:.2f}"
+              f"｜每题均 {tot_calls/max(len(rows),1):.0f} 次")
+    else:
+        print("LLM token：本轮无 usage 事件（P49-5 之前跑的轮次没有这层计量）")
     print("\n== 最慢 %d 题 ==" % min(topn, len(rows)))
     for r in sorted(rows, key=lambda x: -x["min"])[:topn]:
         print(f"  {r['name'][:26]:28s} {r['min']:6.1f}分 启动{r['starts']} "
               f"轮{r['turns']:3d} 往返{r['rt']:5d} 节点{r['nodes']:4d} "
               f"HTTP{r['http']:4d}/404 {r['h404']:3d}/重 {r['hdup']:3d}/缓存 {r['cached']:3d} "
+              f"LLM{r['llm_calls']:4d}/{r['tok_in']/1000:.0f}k+{r['tok_out']/1000:.0f}k "
               f"flag{r['flags']} {r['pts']:5d}分")
         if r["waste"]:
             print(f"      浪费: {r['waste']}")

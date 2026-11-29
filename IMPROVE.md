@@ -3343,6 +3343,19 @@ run-55435：005/008 只拿第一个 flag，第二个没拿到。
   多 flag 未拿时仍收官、内网提示）
 - 回归：根+agents **641**、graph 37、engine 116、memory 6、exec 33 全过
 
+## P49-5：token/usage 计量（2026-11-29）
+
+体检结论：全仓 **0 处**采集 usage，`run_report` 的「往返」= thought+tool 事件数，
+不是 LLM 调用数 —— P45-7 的「往返 +8%」无法判断是话变多还是调用变多。
+
+改动：`PiSession._note_usage()` 在 `message_end` 的 assistant 消息上取
+`usage:{input,output,cacheRead,cacheWrite,totalTokens,cost}`，落一条 `usage` 事件
+（每会话每条消息一条；`turn_end`/`agent_end` 会重复同一条，已排除）。
+`tools/run_report.py` 汇总成「LLM 次数 / 输入 token（含缓存读）/ 输出 token / 成本」。
+
+验收：`test_p49_usage.py` 3 项（正常记录、非 message_end/空 usage 忽略、total 兜底）。
+注意：本轮在跑的 P49-缓存验证轮用的是旧代码，不会有 usage 事件；重启后生效。
+
 ## P49：结构体检 —— 先找浪费，再加能力（2026-11-29）
 
 ### 依据
