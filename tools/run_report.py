@@ -175,10 +175,13 @@ def main(argv: list[str]) -> int:
     tot_cr = sum(r["tok_cr"] for r in rows)
     tot_cost = sum(r["cost"] for r in rows)
     tot_calls = sum(r["llm_calls"] for r in rows)
+    active_rows = sum(1 for r in rows if r["llm_calls"] > 0)
     if tot_in or tot_out:
+        est = tot_in / 1e6 * 0.14 + tot_cr / 1e6 * 0.028 + tot_out / 1e6 * 0.28
+        cost_note = f"${tot_cost:.2f}" if tot_cost > 0 else f"${est:.2f}（按 flash 报价估算，pi 未回传 cost）"
         print(f"LLM {tot_calls} 次调用｜输入 {tot_in/1e6:.2f}M（缓存读 {tot_cr/1e6:.2f}M）"
-              f"｜输出 {tot_out/1e6:.2f}M｜成本 ${tot_cost:.2f}"
-              f"｜每题均 {tot_calls/max(len(rows),1):.0f} 次")
+              f"｜输出 {tot_out/1e6:.2f}M｜成本 {cost_note}"
+              f"｜有调用的题 {active_rows} 道，均 {tot_calls/max(active_rows,1):.0f} 次/题")
     else:
         print("LLM token：本轮无 usage 事件（P49-5 之前跑的轮次没有这层计量）")
     print("\n== 最慢 %d 题 ==" % min(topn, len(rows)))
