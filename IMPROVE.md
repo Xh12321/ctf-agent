@@ -3386,6 +3386,9 @@ run-55435：005/008 只拿第一个 flag，第二个没拿到。
   ①首次真打 ②等价命令命中缓存 ③带 `cd` 前缀仍命中 ④缓存键与 http_request 一致。
   **冒烟抓到一个真 bug**：写入条件写成 `int(res.exit_code or 1) == 0`，
   exit_code=0 时 `0 or 1` 恒为 1 → 缓存永远写不进去。已改为显式判空。
+- `tools/run_report.py` 增加本轮对照口径：HTTP 次数 / 404% / 同 URL 重复% /
+  curl 缓存命中次数（每题的 tool_result 带 `cached_http` 即计一次）。
+  下一轮跑完直接能看出 P49 的缓存是否生效。
 - 回归：`pytest ctfagent` **909 passed**（约 247s）
 
 ### 未做（按体检报告的顺序留到后面）

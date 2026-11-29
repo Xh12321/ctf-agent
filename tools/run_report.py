@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import statistics as st
 import sys
@@ -94,6 +95,7 @@ def main(argv: list[str]) -> int:
     rt = defaultdict(int)
     waste = defaultdict(Counter)
     hints = Counter()
+    cached = Counter()
     for r in c.execute(
             f"select project_id, type, payload from events where project_id in ({ph})", ids):
         pid = r["project_id"]
@@ -101,6 +103,9 @@ def main(argv: list[str]) -> int:
         if r["type"] in ("thought", "tool"):
             rt[pid] += 1
         s = str(r["payload"] or "")
+        # P49：裸 curl 命中 90s 响应缓存时，tool_result 会带 cached_http 标记
+        if r["type"] == "tool_result" and "cached_http" in s:
+            cached[pid] += 1
         for k, rx in ((k, v) for k, v in WASTE.items()):
             import re
             if re.search(rx, s, re.I):
@@ -108,9 +113,21 @@ def main(argv: list[str]) -> int:
         if r["type"] == "tool" and "interactive_session" in s:
             waste[pid]["交互会话"] += 1
 
+    # P49：HTTP 层浪费（缓存生效后，同 URL 重复应明显下降）
+    http = defaultdict(lambda: {"n": 0, "n404": 0, "sig": Counter()})
+    for r in c.execute(
+            f"select project_id, method, url, status from http_exchanges where project_id in ({ph})", ids):
+        d = http[r["project_id"]]
+        d["n"] += 1
+        if str(r["status"]) == "404":
+            d["n404"] += 1
+        d["sig"][(r["method"], re.sub(r"https?://[^/]+", "", str(r["url"] or "")))] += 1
+
     rows = []
     for pid, nm in kids.items():
         total = sum(x["dur"] for x in runs.get(pid, []))
+        h = http.get(pid) or {"n": 0, "n404": 0, "sig": Counter()}
+        dup = sum(v - 1 for v in h["sig"].values() if v > 1)
         rows.append({
             "name": nm, "pid": pid, "min": total / 60.0,
             "starts": len(runs.get(pid, [])),
@@ -119,16 +136,25 @@ def main(argv: list[str]) -> int:
             "rt": rt.get(pid, 0), "flags": flags.get(pid, 0), "pts": pts.get(pid, 0),
             "waste": dict(waste.get(pid, {})),
             "nodes": c.execute("select count(*) from nodes where project_id=?", (pid,)).fetchone()[0],
+            "http": h["n"], "h404": h["n404"], "hdup": dup, "cached": cached.get(pid, 0),
         })
 
     ds = [r["min"] for r in rows]
+    tot_http = sum(r["http"] for r in rows)
+    tot_404 = sum(r["h404"] for r in rows)
+    tot_dup = sum(r["hdup"] for r in rows)
+    tot_cached = sum(r["cached"] for r in rows)
     print(f"\n题数 {len(rows)} ｜ 满分未知 ｜ 已拿 flag {sum(r['flags'] for r in rows)} ｜ 得分 {sum(r['pts'] for r in rows)}")
     print(f"时长 中位 {st.median(ds):.1f} / 均值 {st.mean(ds):.1f} / max {max(ds):.1f} 分钟")
     print(f"启动次数 >1 的题：{sum(1 for r in rows if r['starts'] > 1)} 个")
+    print(f"HTTP {tot_http} 次｜404 {tot_404}（{tot_404/max(tot_http,1)*100:.0f}%）"
+          f"｜同URL重复 {tot_dup}（{tot_dup/max(tot_http,1)*100:.0f}%）"
+          f"｜curl 缓存命中 {tot_cached} 次")
     print("\n== 最慢 %d 题 ==" % min(topn, len(rows)))
     for r in sorted(rows, key=lambda x: -x["min"])[:topn]:
         print(f"  {r['name'][:26]:28s} {r['min']:6.1f}分 启动{r['starts']} "
               f"轮{r['turns']:3d} 往返{r['rt']:5d} 节点{r['nodes']:4d} "
+              f"HTTP{r['http']:4d}/404 {r['h404']:3d}/重 {r['hdup']:3d}/缓存 {r['cached']:3d} "
               f"flag{r['flags']} {r['pts']:5d}分")
         if r["waste"]:
             print(f"      浪费: {r['waste']}")
