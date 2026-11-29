@@ -1411,6 +1411,18 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 body = body + _fn
         except Exception:
             pass
+        # P50：ID 区间扫描零命中 ≠ 没有对象 —— 提示扩段/换同族端点（同区间只提示一次）
+        try:
+            from .scanstop import sweep_gap_note
+            _seen = getattr(ctx, "_sweep_hint_seen", None)
+            if not isinstance(_seen, set):
+                _seen = set()
+                ctx._sweep_hint_seen = _seen
+            _gap = sweep_gap_note(command, res.stdout or "", state=_seen)
+            if _gap:
+                body = body + _gap
+        except Exception:
+            pass
         return _text(body)
 
     @tool(
@@ -2168,7 +2180,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 "evidence": {"type": "string", "description": "复现证据（请求/响应/命令输出片段）"},
                 "port": {"type": "integer", "description": "可选，记账用端口"},
                 "template": {"type": "string",
-                             "description": "可选：SSRF/代理的参数模板，用 {P} 代表目标 URL"
+                             "description": "可选：SSRF/代理��参数模板，用 {P} 代表目标 URL"
                                             "（如 http://h/fetch?url={P}）。填了就把这条通道登记到图上，"
                                             "后续 channel_request 可直接复用，嵌套 SSRF 必须用它。"},
             },

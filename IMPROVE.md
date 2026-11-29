@@ -3376,10 +3376,23 @@ run-55435：005/008 只拿第一个 flag，第二个没拿到。
 - `test_p50_idor.py` 2 项（纪律在 web-exploit 角色内、不污染 reverse 角色）
 - 回归：`pytest ctfagent/agents` + worker 相关 **176 passed**
 
-### 未解决（留待下一轮）
+### P50-2：scanstop 姊妹逻辑（已落地）
 
-枚举范围本质是策略选择，提示词只能降概率；要更稳需要 harness 层
-「扫描结果为空 → 自动扩一段再试」的工具化（`scanstop` 的姊妹逻辑）。
+提示词只能降概率，所以在 harness 层补了确定性的一半：
+
+`agents/scanstop.py: sweep_gap_note()` —— 识别「ID 区间扫描」（`seq A B`、
+`{A..B}`、`scan_xxx.py A B` 这类脚本参数），区间跨度 ≥50、输出很短且无命中特征
+（200/HIT/flag）时，在工具结果尾部追加：
+
+> 【枚举空转 · 别结案】…某段全空只说明这段没有对象…① 往上扩一段（如 B+1 到 B+1000）
+> ② 同族端点（archive/receipt/detail/invoice/print）分别试 ③ 不要据此把越权面标成死路
+
+同一区间只提示一次（`ctx._sweep_hint_seen`），且要求命令里带 HTTP 线索，
+避免对普通数字循环误报。它与 P47-2 的「扫到全 404 就停」正好互补：
+**扫到全 404 要停，扫完零命中不能当否定证据**。
+
+验收：`test_p50_sweep.py` 6 项（seq 空转、脚本参数形式、有命中不提示、
+小范围/非扫描不误报、同区间去重、P47-2 旧行为不回归）；回归 `pytest ctfagent` **921 passed**。
 
 ## P49 验证轮（2026-11-29 晚，按需做题）
 
