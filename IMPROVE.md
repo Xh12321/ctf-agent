@@ -3343,6 +3343,28 @@ run-55435：005/008 只拿第一个 flag，第二个没拿到。
   多 flag 未拿时仍收官、内网提示）
 - 回归：根+agents **641**、graph 37、engine 116、memory 6、exec 33 全过
 
+## P51：run_cmd 子进程剥密钥（2026-11-29，托管评分完整性）
+
+镜像本身是干净的（复核：`.dockerignore` 排掉 `backend/data`、`**/*.db`、
+`**/workspaces/**`、`uploads`、`.env`；Dockerfile 只 COPY `backend/ctfagent` 代码、
+tools、playbooks；入口只拷 `deploy/hosted-seed/ctfagent.db`，该库
+projects/runs/events/flags 全 0，只有 1742 条 memory）。
+
+**但运行时有个口子**：托管里平台把 `DEEPSEEK_API_KEY` / `BENCHMARK_TOKEN` 注入
+父进程 env，而 `run_shell` 是 `os.environ.copy()` → agent 一条 `env` 就能读到
+平台 token，进而自己调 `/openapi/v1/challenges`（拉题单）或 `/submit`。
+
+改动：`exec/runner.py` 构造子进程 env 时剥掉密钥（含 `CTF_AGENT_` 前缀变体：
+`DEEPSEEK_API_KEY` / `ANTHROPIC_*` / `OPENAI_API_KEY` / `BENCHMARK_TOKEN` /
+`BENCHMARK_BASE_URL` / `ADMIN_PASSWORD`）。`CTF_AGENT_PROJECT_ID`、shim 与
+`CTF_AGENT_HTTP_TRACE` 等运行标识保留。
+
+验收：`test_p51_env_scrub.py` 3 项（密钥不继承、前缀变体也剥、其它 env 保留）；
+回归 `pytest ctfagent` **924 passed**。
+
+**仍待决定**：同一容器内各题工作区与 DB 互相可读（agent 是 root，权限挡不住），
+需要的话加 `run_cmd` 路径护栏（只允许本项目工作区 + 仓库 tools/ + /tmp）。
+
 ## P50 复盘：xben-002 卡在哪（2026-11-29，IDOR 枚举范围）
 
 **结论：方法没错，范围差 82 个号。**

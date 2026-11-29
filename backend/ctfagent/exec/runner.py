@@ -14,6 +14,35 @@ from .guard import Guard, GuardDecision
 
 _LIVE_CMDS: dict[int, str] = {}
 
+# P51：run_cmd 子进程绝不继承的密钥。托管里这些变量在父进程 env 里
+# （DEEPSEEK_API_KEY / BENCHMARK_TOKEN 由平台注入），子进程 os.environ.copy()
+# 会让 agent 一条 `env` 就拿到平台 token —— 能读题单、能代替它提交。
+_SECRET_ENV_KEYS = (
+    "DEEPSEEK_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "BENCHMARK_TOKEN",
+    "BENCHMARK_BASE_URL",
+    "CTF_AGENT_ADMIN_PASSWORD",
+    "CTF_AGENT_BENCHMARK_TOKEN",
+)
+# 带前缀的变体（CTF_AGENT_BENCHMARK_BASE_URL 等）也要一起剥掉
+_SECRET_ENV_MARKERS = (
+    "DEEPSEEK_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "BENCHMARK_TOKEN",
+    "BENCHMARK_BASE_URL",
+    "ADMIN_PASSWORD",
+)
+
+
+def _is_secret_env(name: str) -> bool:
+    up = str(name or "").upper()
+    return any(m in up for m in _SECRET_ENV_MARKERS)
+
 
 def kill_cmds_for_project(project_id: str) -> int:
     """停猎时杀掉本项目仍在跑的 shell（start_new_session，取消 await 会漏）。"""
@@ -153,24 +182,29 @@ async def run_shell(
         from ..objective import objective_allows_flag
         if extra_env and objective_allows_flag(getattr(guard, "objective", None)):
             extra_env = None
-    if extra_env or project_id:
+    # P51：子进程环境永远不带密钥。
+    # 实测：托管里 BENCHMARK_TOKEN / DEEPSEEK_API_KEY 在父进程 env 里，
+    # 而 run_cmd 是 os.environ.copy() → agent 一条 `env` 就能读到平台 token。
+    if env is None:
         env = os.environ.copy()
-        if extra_env:
-            env.update(extra_env)
-        if project_id:
-            env["CTF_AGENT_PROJECT_ID"] = str(project_id)
+    for _k in [k for k in list(env) if _is_secret_env(k)]:
+        env.pop(_k, None)
+    if extra_env:
+        env.update(extra_env)
+    if project_id:
+        env["CTF_AGENT_PROJECT_ID"] = str(project_id)
+    if extra_env:
         try:
-            if extra_env:
-                from ..proxy.enforce import proxy_url_from_env, wrap_proxychains
-                from ..proxy.pool import pool as _proxy_pool
-                chain = _proxy_pool.pick_chain(8)
-                px = proxy_url_from_env(extra_env)
-                if px and px not in chain:
-                    chain = [px, *[u for u in chain if u != px]]
-                if chain:
-                    command = wrap_proxychains(command, chain)
-                    for k in _PROXY_ENV_KEYS:
-                        env.pop(k, None)
+            from ..proxy.enforce import proxy_url_from_env, wrap_proxychains
+            from ..proxy.pool import pool as _proxy_pool
+            chain = _proxy_pool.pick_chain(8)
+            px = proxy_url_from_env(extra_env)
+            if px and px not in chain:
+                chain = [px, *[u for u in chain if u != px]]
+            if chain:
+                command = wrap_proxychains(command, chain)
+                for k in _PROXY_ENV_KEYS:
+                    env.pop(k, None)
         except FileNotFoundError as e:
             return CmdResult(
                 exit_code=-1, stdout="", stderr=str(e),
