@@ -479,7 +479,7 @@ SYSTEM_PROMPT_BINARY_TMPL = """你是 ctf-agent 的主智能体（从者），�
 - Python 仅 `z3` / `Crypto` / `sympy` / `PIL` / `capstone` / `pwntools`（绝对路径见 skill `{kit_skill}` 二进制段）。
 - 邻题入口越界。邻题节点上的算法、密钥、flag 候选不是本题手法。
 - 不要打本机控制台、本机网卡和物机网关。
-- 禁止用 unique_code、题名、平台名去公网检��� writeup。
+- 禁止用 unique_code、题名、平台名去公网检������� writeup。
 {hint_gate_line} 提示是构造指南，禁止 leet 化或把中间 dump 当旗。
 
 # 执行纪律
@@ -680,7 +680,7 @@ _GOAL_TOOL_HINTS = {
     ),
     "flag": (
         "- `report_flag`：拿到 flag 立即上报。未齐正确 flag 继续；齐了立即收工。\n"
-        "- `report_shell`：拿到命令执行时���报，然后继续定位 flag。\n"
+        "- `report_shell`：拿到命���执���时���报，然后继续定位 flag。\n"
         "- `request_hint`：实在卡住才拉评测提示（每次扣分）。开局禁止。已拉取过返回缓存不再扣。"
     ),
     "src": (
@@ -1346,7 +1346,7 @@ def build_turn_instruction(
             )
     elif kind == "filter":
         early = (
-            "- 早期：HTTP 入口返回拦截/过滤页。并行多路 `recon` + `web-exploit`，换方法与通道探测，"
+            "- 早期：HTTP 入口返回拦截/过滤页。并行多��� `recon` + `web-exploit`，换方法与通道探测，"
             "不要结案去枚举目录。\n"
         )
     elif _surface_turn_hints(entry_surface) or "入口 URL：" in (brief or ""):
@@ -1563,6 +1563,10 @@ def build_subagents(objective: str = "getshell", *, raw_capability: bool = False
     # 结果是工人手里有 rsc.py / actuator.py 也不会用，全靠手搓。
     common_tail = (
         "你是执行层工人：只实施被委派的那一面，完成后用简短结论回报。"
+        # P52：实测工人平均每次输出 ~1,000 token，是从者的两倍（172/154/66k 拆分），
+        # 而工人干的活不需要长推理 —— 加输出预算，直接省生成时间。
+        "输出纪律：不复述已知结论、不复读工具输出、不复述下一步计划；"
+        "每次只写「意图 + 结论」一两句，细节留在工具结果里。"
         "不要再开子进程。命令用 `run_cmd`，Web 用 `http_request`；"
         "**手搓之前先过下面这份能力索引**：形态命中就先跑那条命令，全不命中才自己写。"
         "\n\n" + _WORKER_CAP_BLOCK_MARKER + "\n"
@@ -1634,6 +1638,7 @@ def build_subagents(objective: str = "getshell", *, raw_capability: bool = False
         "recon": {
             "description": "信息收集：只做被委派的那一面（端口/子域/目录/指纹/DNS/证书/JS/vhost/HTTP 入口/nuclei）。",
             "prompt": ("你是信息收集专家。只做从者委派的那一面，不要越权扫别的面；每个信息点建成攻击图节点。"
+                    "发现即回传：拿到结果先写节点再回报一行结论，不要为了推理把同一份响应读第二遍。"
                     "不要一上来全端口或大字典路径爆破。禁止再开子进程。"
                     "本面工具同一助手回合并行提交，禁止串行干等一条命令。"
                     + recon_fallback +
