@@ -3373,15 +3373,21 @@ run-55435：005/008 只拿第一个 flag，第二个没拿到。
    的 lesson/episode 计数对齐 seed（990/752）；`var/`、`tools/bin/`、
    `tools/nuclei_kit/`、`tools/deskb_data/` 明确为不进 git 的数据资产。
 
+5. **`projects.remove_workspace()`（新）+ `_purge_project_rows` 接线**：删项目时
+   连工作区目录一起删。此前只 DELETE 数据库行、全仓没有 rmtree —— 实测留下
+   2 个孤儿目录、28 个项目行没有目录。目录名按 `_PID_RE` 兜底，拒绝路径穿越。
+
 ### 验收
 
 - `test_p49_cmdnorm.py` 6 项（cd 剥离、子目录不误伤、cmdcache 解锁、
   curl 白名单/黑名单、curl 与 http_request 同键、run_cmd 接线）
-- 回归：`pytest ctfagent` **906 passed**（214s）
+- `test_p49_workspace_gc.py` 3 项（删目录、非法 pid 拒绝、`_purge` 接线）
+- 回归：`pytest ctfagent` **909 passed**（约 214s）
 
 ### 未做（按体检报告的顺序留到后面）
 
-- P1：附件内容寻址 + `delete_project` 目录 GC；events/日志 retention；
-  意图生成幂等（当前 76% 永久 open）。
+- P1：events/日志 retention；意图生成幂等（当前 76% 永久 open）；
+  跨轮同题复用工作区 + 每轮归档清理（工作区 45% 重复，实测 `challenge/` 0 个，
+  不是附件抄送问题）。**删项目 GC 已在本轮落地**（`projects.remove_workspace`）。
 - P2：拆 `run_project_loop` / `build_ctfagent_tools`、`_build_instruction`
   参数对象化、测试移出包；补 token/usage 计量（现在"往返"是事件数，不是调用数）。

@@ -4,12 +4,43 @@ from __future__ import annotations
 import asyncio
 import re
 import socket
+from pathlib import Path
 
 from .db import db, new_id, now, _dumps, _loads
 from .objective import AGENT, FLAG, normalize_objective, objective_allows_flag
 from .scope import Scope, forbidden_project_target_reason, is_loopback, is_private
 
 _IP_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+# 项目 id 只允许这些字符：删目录前用它兜底，防止任何形式的路径穿越。
+_PID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def workspace_path(pid: str) -> Path:
+    from .config import settings
+
+    return Path(str(settings.workspaces_dir)) / str(pid)
+
+
+def remove_workspace(pid: str) -> bool:
+    """删除项目工作区目录（P49）。
+
+    体检发现：`_purge_project_rows()` 只 DELETE 数据库行，全仓没有任何 rmtree，
+    于是删掉的项目在工作区留下整份文件（实测 2 个孤儿目录）。删除是幂等的，
+    任何异常都不外抛 —— 清目录失败不该让删除接口 500。
+    """
+    target = str(pid or "").strip()
+    if not _PID_RE.match(target):
+        return False
+    try:
+        path = workspace_path(target)
+        if not path.is_dir():
+            return False
+        import shutil
+
+        shutil.rmtree(path, ignore_errors=True)
+        return True
+    except Exception:
+        return False
 
 
 def _clean_target(raw: str) -> tuple[str, str | None]:
@@ -407,6 +438,8 @@ async def _purge_project_rows(pid: str) -> None:
     for tbl in _PROJECT_DATA_TABLES:
         await db.execute(f"DELETE FROM {tbl} WHERE project_id=?", (pid,))
     await db.execute("DELETE FROM projects WHERE id=?", (pid,))
+    # P49：数据库行删完，工作区目录也要删（此前只删行，文件永久残留）。
+    remove_workspace(pid)
 
 
 async def list_child_ids(pid: str) -> list[str]:
