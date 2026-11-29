@@ -479,7 +479,7 @@ SYSTEM_PROMPT_BINARY_TMPL = """你是 ctf-agent 的主智能体（从者），�
 - Python 仅 `z3` / `Crypto` / `sympy` / `PIL` / `capstone` / `pwntools`（绝对路径见 skill `{kit_skill}` 二进制段）。
 - 邻题入口越界。邻题节点上的算法、密钥、flag 候选不是本题手法。
 - 不要打本机控制台、本机网卡和物机网关。
-- 禁止用 unique_code、题名、平台名去公网检索 writeup。
+- 禁止用 unique_code、题名、平台名去公网检��� writeup。
 {hint_gate_line} 提示是构造指南，禁止 leet 化或把中间 dump 当旗。
 
 # 执行纪律
@@ -680,7 +680,7 @@ _GOAL_TOOL_HINTS = {
     ),
     "flag": (
         "- `report_flag`：拿到 flag 立即上报。未齐正确 flag 继续；齐了立即收工。\n"
-        "- `report_shell`：拿到命令执行时上报，然后继续定位 flag。\n"
+        "- `report_shell`：拿到命令执行时���报，然后继续定位 flag。\n"
         "- `request_hint`：实在卡住才拉评测提示（每次扣分）。开局禁止。已拉取过返回缓存不再扣。"
     ),
     "src": (
@@ -1649,6 +1649,8 @@ def build_subagents(objective: str = "getshell", *, raw_capability: bool = False
                     "带文件名、路径、本地文件或上传的参数就是攻击面，不要只跟着 JS 接口名单走。"
                     "登录页不是唯一的面。同站其它接口只要有接收服务端路径、文件名或上传内容的参数，就单独当攻击面，不要停在已经报过的登录参数上。"
                     "静态目录穿不过、WEB-INF 读不到，不能写成文件面已关闭。页面和 JS 没有、但状态或长度和首页不同的路径，要单独当攻击面。"
+                    "越权/IDOR：401/403 只说明不是你的对象，不等于不存在；同族端点（receipt/archive/detail/invoice/print）要分别试。"
+                    "按对象 ID 枚举时先覆盖自有 ID 到 +1500 的连续段，再稀疏采样更远区间；某段全 404 只说明这段没有对象，不说明没有别人的对象。"
                     "针对给定攻击面做探测与实弹验证，优先通往 RCE/读文件/越权；"
                     "确认漏洞 report_finding 附真实 PoC。"
                     "静态 SPA、无表单、同源 XHR=0 不是无攻击面：打路由/查询参数、Cookie、Authorization、"
