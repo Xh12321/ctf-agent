@@ -290,6 +290,22 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/jailbreak/picklejail.py --probe-class builtins getattr",
      "GLOBAL(module,'__dict__') + SETITEM 注入别名再取属性"),
 
+    # 2026-11-19（P26）：本场两题卡在这两个变体上，把判据做成路由。
+    ("自定义 Unpickler 连 __setattr__/__getattribute__ 都换了、禁 REDUCE；"
+     "保护代码自己用属性链拿内建（如 object.mgk.nested.__import__）",
+     "playbooks/cards/CD-178-pickle-jail-mgk-chain.md",
+     "cat {T}/playbooks/cards/CD-178-pickle-jail-mgk-chain.md",
+     "判据：读**保护函数的实现**而非黑名单——它靠哪条属性链拿内建，"
+     "那条链就在 find_class 允许范围内；沿它逐段 GLOBAL 取中间对象，"
+     "再用 BUILD/SETITEM/SETATTRS 达成等价调用（不需要 REDUCE）"),
+
+    ("输入被限制到极小字符集（约 { } = ( ) \" : * > + 空格），字母数字下划线全禁，"
+     "eval/exec 求值、可能套两层",
+     "playbooks/cards/CD-179-fstring-narrow-charset.md",
+     "cat {T}/playbooks/cards/CD-179-fstring-narrow-charset.md",
+     "判据：确认 True/False 可用（{}=={}）且 f\"{65:c}\" 能出字符 → 图灵完备。"
+     "布尔累加造数字、:c 造字符、相邻 f-string 自动拼接，不需要找漏网关键词"),
+
     ("有 printf(buf) 且 buf 可控",
      "tools/fmtstr.py",
      "python3 {T}/tools/fmtstr.py plan --target {OFF} --value {VAL}",
@@ -668,7 +684,7 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/board.py --selftest",
      "分值 × 时间 × 熔断合流成一条「接下来做哪题」的决策"),
 
-    ("想复盘本局量化画像（分数区间耗时/���������通关损失/浪费率）",
+    ("想复盘本局量化画像（分数区间耗时/�����������������通关损失/浪费率）",
      "tools/metrics.py",
      "python3 {T}/tools/metrics.py {V}",
      "事件 CSV → 战役量化画像 + 自动诊断；复盘先看这个"),
@@ -1105,8 +1121,34 @@ def capability_index(
     # 剩余交给 semroute/deskb 按需检索 —— 155 条紧凑条目占 8.7KB，
     # 而模型在 155 条里挑对一条的概率远低于一次检索。
     rest = ranked[head_n:]
+    # 2026-11-18：`limit` 此前是**死参数**（声明了但函数体从不使用，
+    # 实测 limit=5/24/48/200 渲染结果完全相同，均为 12576 字符）。
+    #
+    # 但**不能无条件截断** —— 2026-11-09（P14-e2）定下的纪律是
+    # 「路由扩到 144 条后若仍按 limit 截断，后来补的 96 条依旧进不了
+    # 模型视野 —— 等于白补」，配套回归 test_all_routes_visible_in_index
+    # 锁死「无 focus 时一条都不能丢」。
+    #
+    # 因此这里的取舍是：
+    #   - **无 focus**（拿不到局面信息）→ 一条不丢，保持既有行为不变；
+    #     这是「文档化 ≠ 可发现性」教训的直接落地，不能破。
+    #   - **有 focus**（已知当前局面）→ 按相关性裁剪，剩余交给
+    #     semroute.py / deskb.py 按需检索（索引里已写明回退路径）。
+    #     这才是真正省上下文的地方：工人侧现在**总是**传 focus。
+    #
+    # 裁剪时必须**保住 deskb 域卡片**：它们是按题型精准命中的知识
+    # （reverse 角色拿 11 张逆向卡、pwn 拿 19 张），
+    # 排在路由表末尾被切掉 = 该域专属知识彻底消失。
+    # 策略：域卡片最多占一半预算（另一半留给通用路由），
+    # 避免"钉在前面"把通用路由全挤掉 —— 通用路由才是跨题面的主力。
     if focused:
-        rest = rest[:24]
+        budget = max(0, int(limit) - head_n) if limit and limit > 0 else 24
+        pinned = [r for r in rest if r[1].endswith("deskb.py")]
+        keep_rest = [r for r in rest if not r[1].endswith("deskb.py")]
+        pin_budget = max(1, budget // 2) if pinned else 0
+        pinned = pinned[:pin_budget]
+        keep_rest = keep_rest[: max(0, budget - len(pinned))]
+        rest = pinned + keep_rest
     if rest:
         lines.append("\n## 其余形状（按形状选中工具，参数照工具 --help 拼）")
         for shape, rel, cmd, _why in rest:

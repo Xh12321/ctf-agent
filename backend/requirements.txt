@@ -1,29 +1,40 @@
+# ctf-agent 后端依赖
+#
+# 全部**锁定精确版本**。原因（2026-11-10 审计）：
+# 原先只写 `>=`（如 `fastapi>=0.115`），导致同一份代码在不同时间构建会装到
+# 差异极大的依赖：实测系统 python 上是 fastapi 0.115.11 / starlette 0.46.1，
+# 而 venv 与镜像是 fastapi 0.162.2 / starlette 1.10.0 ——
+# 后者用了新的延迟路由（_IncludedRouter），路由遍历方式都变了。
+# 依赖漂移会让「本地测试通过、镜像行为不同」，排查成本极高。
+# 升级依赖时请改这里的版本并重跑全量测试 + 重建镜像。
+
 # Web 框架
-fastapi>=0.115
-uvicorn[standard]>=0.30
-python-multipart>=0.0.9
+fastapi==0.162.2
+starlette==1.10.0
+uvicorn[standard]==0.54.0
+python-multipart==0.0.33
 
 # 数据与校验
-aiosqlite>=0.20
-pydantic>=2.7
-pydantic-settings>=2.3
-packaging>=24.0
+aiosqlite==0.22.1
+pydantic==2.14.3
+pydantic-settings==2.16.2
+packaging==26.3
 
 # 图与评分
-networkx>=3.3
+networkx==3.7
 
 # HTTP
-httpx[socks]>=0.27
+httpx[socks]==0.28.1
 
 # 红队/SRC 免费代理源
-pyfreeproxy>=0.5.1
+pyfreeproxy==0.5.3
 
 # 报告
-jinja2>=3.1
-weasyprint>=62
-markdown>=3.6
+jinja2==3.1.6
+weasyprint==70.0
+markdown==3.11.3
 
 # 控制台登录：口令哈希、RSA 密文、TOTP
-argon2-cffi>=23.1
-cryptography>=43.0
-pyotp>=2.9
+argon2-cffi==25.1.0
+cryptography==50.0.2
+pyotp==2.10.0

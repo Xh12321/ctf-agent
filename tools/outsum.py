@@ -173,6 +173,48 @@ def _shape(text: str) -> str:
     return f"{n} 行 / {len(text)} 字节"
 
 
+def html_structure_view(text: str, *, budget: int = 1400) -> str:
+    """把 HTML 压成「结构视图」：去掉脚本/样式，只留标题、链接、表单、注释、可见文本。
+
+    Web 题是最大头，而一次 http_request 常带回几十 KB 的 `<script>`/`<style>`，
+    真正有用的是：**链接/表单/注释/可见文本**。实测这类压缩能去掉 70~90% 的字符。
+    """
+    s = str(text or "")
+    if not s or len(s) < 2000:
+        return ""
+    low = s[:2048].lstrip().lower()
+    if not (low.startswith("<") or "<html" in low or "<body" in low or "<script" in low):
+        return ""
+    body = re.sub(r"(?is)<script\b.*?</script>", " ", s)
+    body = re.sub(r"(?is)<style\b.*?</style>", " ", body)
+    body = re.sub(r"(?is)<!--(.*?)-->", lambda m: "\n[注释] " + " ".join(m.group(1).split()) + "\n", body)
+    keep: list[str] = []
+    m = re.search(r"(?is)<title[^>]*>(.*?)</title>", s)
+    if m and m.group(1).strip():
+        keep.append("[title] " + " ".join(m.group(1).split())[:160])
+    links: list[str] = []
+    for attr, url in re.findall(r'(?is)\b(href|src|action)\s*=\s*["\']([^"\']{1,300})["\']', body):
+        u = url.strip()
+        if u.startswith(("javascript:", "data:")) or u in links:
+            continue
+        links.append(u)
+    if links:
+        keep.append("[链接/表单 %d] " % len(links) + " ".join(links[:40]))
+    forms: list[str] = []
+    for tag in re.findall(r"(?is)<(?:input|select|textarea)\b[^>]{0,300}>", body):
+        nm = re.search(r'(?i)\bname\s*=\s*["\']([^"\']+)["\']', tag)
+        ty = re.search(r'(?i)\btype\s*=\s*["\']([^"\']+)["\']', tag)
+        if nm:
+            forms.append(f"{nm.group(1)}:{ty.group(1) if ty else 'text'}")
+    if forms:
+        keep.append("[表单字段] " + " ".join(dict.fromkeys(forms))[:300])
+    visible = re.sub(r"(?is)<[^>]+>", " ", body)
+    visible = re.sub(r"\s+", " ", visible).strip()
+    if visible:
+        keep.append("[可见文本] " + visible[:budget])
+    return "\n".join(keep)[: budget * 2]
+
+
 def summarize(
     stdout: str,
     stderr: str = "",
@@ -219,31 +261,46 @@ def summarize(
     parts: list[str] = []
     parts.append(f"[输出摘要] 原始 {_shape(stdout + stderr)}")
     if meta["saved"]:
-        parts.append(f"全文已落盘: {meta['saved']}（需要细节用 grep/head/sed 精读）")
+        # P45-3：给出【行数 + 短引用 + 回读语法】，把"重跑命令"换成"区间回读"。
+        # 实测：同一条命令被原样重复执行 450 次（BCTF 那轮），很大原因是模型
+        # 只看到摘要、不知道全文在哪、也不知道该怎么精确取。
+        total_lines = stdout.count("\n") + (0 if stdout.endswith("\n") else 1)
+        ref = os.path.basename(meta["saved"])
+        parts.append(f"全文已落盘：{meta['saved']}（共 {total_lines} 行）")
+        parts.append(
+            f"回读全文用 read_file(path='{ref}', offset=<起行>, limit=<行数>)；"
+            f"**这里是筛选视图，需要细节就回读指定行，不要重跑命令**"
+        )
 
     if key_lines:
         parts.append(f"\n----- 关键行（按工具判据筛选: {', '.join(rules)}）-----")
         parts.append("\n".join(key_lines))
-        meta["dropped"] = len(stdout.splitlines()) - len(key_lines)
+        meta["dropped"] = max(0, len(stdout.splitlines()) - len(key_lines))
         parts.append(
             f"\n[注意] 以上是**筛选后的视图**，不是全部输出。"
             f"约 {meta['dropped']} 行未显示；"
             f"「摘要里没有」≠「不存在」，需要确认请查全文。"
         )
     else:
-        # 没有命中任何判据：给头尾，并明确说明
-        head = stdout[: raw_budget // 2]
-        tail = stdout[-raw_budget // 2:] if len(stdout) > raw_budget else ""
-        parts.append("\n----- 头段 -----")
-        parts.append(head)
-        if tail:
-            parts.append("\n----- 尾段 -----")
-            parts.append(tail)
-            meta["dropped"] = max(0, len(stdout) - raw_budget)
-            parts.append(
-                f"\n[注意] 未命中任何工具判据，只给头尾；"
-                f"中间约 {meta['dropped']} 字符未显示，需要请查全文。"
-            )
+        # 没有命中任何判据：先给 HTML 结构视图（Web 题大头），再退回头尾
+        struct = html_structure_view(stdout)
+        if struct:
+            parts.append("\n----- 页面结构（已去脚本/样式，只留标题·链接·表单·注释·可见文本）-----")
+            parts.append(struct)
+            parts.append("（原始 HTML 见上方落盘文件，需要源码用 read_file 回读）")
+        else:
+            head = stdout[: raw_budget // 2]
+            tail = stdout[-raw_budget // 2:] if len(stdout) > raw_budget else ""
+            parts.append("\n----- 头段 -----")
+            parts.append(head)
+            if tail:
+                parts.append("\n----- 尾段 -----")
+                parts.append(tail)
+                meta["dropped"] = max(0, len(stdout) - raw_budget)
+                parts.append(
+                    f"\n[注意] 未命中任何工具判据，只给头尾；"
+                    f"中间约 {meta['dropped']} 字符未显示，需要请查全文。"
+                )
 
     if stderr.strip():
         err = stderr[:stderr_budget]

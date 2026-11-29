@@ -324,6 +324,27 @@ async def _drain(project: dict) -> None:
     from ..graph.store import findings_pending_review
 
     pid = str(project.get("id") or "")
+    # P37-1：猎面没在跑就别开复核会话。实测 g-series 那轮 `hunt stopped`
+    # 出现 858 次（681 条 thought 全是复核会话在反复试工具），
+    # 却一条 finding 也没验出来 —— 会话起得来、工具全是死的，纯烧往返。
+    try:
+        from ..config import settings as _st
+        idle_ok = bool(getattr(_st, "review_idle_sessions", False))
+    except Exception:
+        idle_ok = False
+    if not idle_ok:
+        _DRAINING.discard(pid)
+        try:
+            from ..events import emit as _emit
+            await _emit(
+                pid, "log",
+                {"level": "info",
+                 "message": "本题未在跑：跳过停跑后的二次验证/评级（避免工具被 hunt stopped "
+                            "挡回白烧往返）。需要复核请先续跑本题。"},
+            )
+        except Exception:
+            pass
+        return
     attempts: dict[tuple[str, str], int] = {}
     try:
         async with _DRAIN_SEM:
@@ -399,7 +420,20 @@ async def _drain(project: dict) -> None:
 
 
 async def resume_pending_reviews() -> None:
-    """进程起来后，把空闲项目里没做完的复核接着做。正在跑的猎自己会拉起复核。"""
+    """进程起来后，把**刚收尾**的项目里没做完的复核接着做。
+
+    正在跑的猎自己会拉起复核（`status == running` 直接跳过）。
+
+    ## P35-6b：为什么要有时间窗与数量上限
+
+    三大试题集重启实测：这里原来会遍历**所有**历史项目，把陈年 findings 的复核
+    重新拉起来 —— 而它们几乎必然失败（日志里成片
+    `[review] … 已试 3 次仍未写回，先验下一条`），于是一次重启就白开几十上百个
+    Pi 进程、烧掉对应 LLM token，还跟正常做题抢 `pi_max_live` 槽位。
+
+    现在只救「最近 grace 时间内收尾」的项目（默认 30 分钟），且每次启动最多救
+    `review_resume_max_projects` 个（默认 3）。早年的 findings 不再反复重试。
+    """
     await asyncio.sleep(3)
     try:
         from ..engine.scheduler import manager
@@ -407,20 +441,41 @@ async def resume_pending_reviews() -> None:
             return
     except Exception:
         return
+    from ..config import settings as _settings
     from ..db import db
     from ..graph.store import findings_pending_review
     from ..projects import get_project
 
     try:
+        grace = float(getattr(_settings, "review_resume_grace_sec", 1800) or 0)
+        cap = int(getattr(_settings, "review_resume_max_projects", 3) or 3)
+    except Exception:
+        grace, cap = 1800.0, 3
+
+    try:
         rows = await db.fetchall("SELECT id, status FROM projects")
     except Exception:
         return
+    picked = 0
+    now = time.time()
     for row in rows or []:
+        if picked >= max(0, cap):
+            break
         if str(row.get("status") or "") == "running":
             continue
         pid = str(row.get("id") or "")
         if not pid:
             continue
+        if grace > 0:
+            try:
+                last = await db.fetchone(
+                    "SELECT MAX(ended_at) AS e FROM runs WHERE project_id=?", (pid,),
+                )
+                ts = float((last or {}).get("e") or 0)
+            except Exception:
+                continue
+            if ts <= 0 or (now - ts) > grace:
+                continue
         try:
             pending = await findings_pending_review(pid)
         except Exception:
@@ -433,6 +488,7 @@ async def resume_pending_reviews() -> None:
             proj = None
         if proj:
             schedule_drain(proj)
+            picked += 1
 
 
 def start_manual(project: dict, finding: dict, mode: str) -> dict[str, Any]:

@@ -15,10 +15,33 @@ STACK_TOKENS: frozenset[str] = frozenset({
     "redis", "mysql", "mssql", "mongodb", "docker", "k8s", "go", "golang",
     "rails", "laravel", "express", "dotnet", "aspnet", "ruby",
 })
+# 正文（idea/method/rule）与当前图技术栈匹配的额外词表。
+# 只用 when 标签会漏掉「PostgreSQL/Next.js」这类明确指向，导致通用骨架挤掉正解。
+DOMAIN_TOKENS: frozenset[str] = STACK_TOKENS | frozenset({
+    "postgres", "postgresql", "sqlite", "nextjs", "nuxt", "react", "vue",
+    "fastapi", "gin", "actuator", "jwt", "freemarker", "jinja2", "velocity",
+    "libpq", "graphql", "grpc",
+})
+
+
+def _domain_hits(lesson: dict, signals: set[str]) -> int:
+    import re as _re
+    text = " ".join(str(lesson.get(k) or "") for k in ("idea", "method", "rule"))
+    flat = _re.sub(r"[\s._\-/]+", "", text.lower())
+    n = 0
+    for tok in DOMAIN_TOKENS:
+        if tok in signals and tok in flat:
+            n += 1
+    return min(n, 2)
+
+
 CUE_TOKENS: frozenset[str] = frozenset({
     "error_reflects_input", "debug_endpoint", "auth_surface",
     "file_read_surface", "inject_surface", "upload_surface", "deserialize_surface",
     "foothold",
+    # 2026-11-25（P34）：store._CUE_RULES 新增的三个形状，必须在这里登记，
+    # 否则 scrub_lesson 的 _keep_when 会把它们当未知 token 丢掉。
+    "crypto_oracle", "source_leak", "rce_surface",
 })
 PROCESS_TACTICS: frozenset[str] = frozenset({
     "weaponize", "channel_oracle", "content_enum", "fingerprint",
@@ -315,25 +338,58 @@ def graph_methodology_signals(graph: dict | None) -> set[str]:
     sig.update(stack_tokens_of(tags))
     from .store import cues_from_text
     sig.update(cues_from_text(" ".join(titles), " ".join(tags)))
+    # P46-2：补上正文中的明确栈词（PostgreSQL/Next.js/libpq…），
+    # 否则 _domain_hits 永远拿不到"这是 PostgreSQL 题"这个信号。
+    flat = re.sub(r"[\s._\-/]+", "", " ".join(titles + tags).lower())
+    for tok in DOMAIN_TOKENS:
+        if tok in flat:
+            sig.add(tok)
     return sig
 
 
 def score_methodology(lesson: dict, signals: set[str], *, strict: bool) -> float:
-    """strict（CTF）：必须和当前图线索/栈/战术有交集，不给泛 web 保底分。"""
+    """strict（CTF）：必须和当前图线索/栈/战术有交集，不给泛 web 保底分。
+
+    2026-11-18 修复：失败蒸馏产出的 lesson 里 `when`/`do` 本来就是空的
+    （失败经验没有"手法"，只有"这条不work"），strict 门槛会把它判 0 分，
+    于是 `retrieve_lessons` 直接 continue —— 蒸馏了但用不上。
+    现在：**avoid 命中也算有交集**（避免某手法本身就是可用的战术信号）。
+    """
     when = {str(x).lower() for x in (lesson.get("when") or [])}
     do = {str(x).lower() for x in (lesson.get("do") or [])}
     avoid = {str(x).lower() for x in (lesson.get("avoid") or [])}
     when_hit = len(when & signals)
     do_hit = len(do & signals)
     stack_hit = len((when & STACK_TOKENS) & signals)
-    if strict and when_hit == 0 and do_hit == 0 and stack_hit == 0:
+    avoid_hit = len(avoid & signals)
+    if strict and when_hit == 0 and do_hit == 0 and stack_hit == 0 and avoid_hit == 0:
         return 0.0
     if strict and do and not lesson_consumes_evidence(list(do), signals):
         return 0.0
     conf = float(lesson.get("confidence") or 0.4)
     score = conf * 0.45 + 0.28 * when_hit + 0.22 * do_hit + 0.12 * stack_hit
-    if avoid and (avoid & signals):
-        score += 0.08
+    if avoid_hit:
+        # 避免命中：这是**最该被看见**的一课（同一形状上这条路走过且不通）
+        score += 0.08 + 0.25 * min(avoid_hit, 2)
+    # P34：带 idea 的剧本才有"怎么做"的原文；骨架剧本只有路线。
+    # 同分时优先把有肉的那条注入进去（此前 196 条手法会被 105 条骨架挤掉）。
+    has_idea = bool(str(lesson.get("idea") or "").strip())
+    if has_idea:
+        score += 0.15
+        # P46-2：反复通关过的手法要比"只被写进库一次"的更靠前；
+        # wins 封顶，避免老库滚雪球。
+        try:
+            score += 0.04 * min(max(int(lesson.get("wins") or 0), 0), 5)
+        except Exception:
+            pass
+    elif not avoid_hit:
+        # P46-2：无手法骨架降权。骨架的 when 是多条 episode 累加出来的，
+        # 命中信号更多但**没有可执行内容**；实测（08 号题）它把正解压到第 66 位。
+        # 只在确实带 avoid 的失败教训上不降权（那类在同类失败上最有用）。
+        score -= 0.12
+    # P46-2：正文与当前图栈的直接命中（PostgreSQL / Next.js / libpq 等），
+    # 比只命中泛化 when 标签更能说明"这条就是给这题的"。
+    score += 0.22 * _domain_hits(lesson, signals)
     if not strict:
         score += 0.08
     return score

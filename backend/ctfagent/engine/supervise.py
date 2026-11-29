@@ -705,6 +705,9 @@ class LoopSupervisor:
     stall_class: str = "none"  # none | infra | method | chain
     want_rebind: bool = False  # 入口不可达：循环侧尝试重绑可重建目标
     infra_streak: int = 0
+    # 应用层入口探测的连续失败数（与 infra_streak 分开：后者由事件文本推断，
+    # 本字段只由 loop 的 probe_entry_health 写入，避免两个写入方互相覆盖）。
+    entry_app_fail_streak: int = 0
     rebind_same_addr: int = 0
     last_entry_addr: str = ""
     entry_identity_mismatch: bool = False

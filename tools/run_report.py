@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""跑完一键诊断：按题目汇总「慢在哪、浪费在哪」（P46 观测用）。
+
+## 用法
+
+    cd /home/kali/Desktop/ctfer/bak/ctf-agent/backend
+    ../.venv/bin/python ../tools/run_report.py              # 最近一个评测父项目
+    ../.venv/bin/python ../tools/run_report.py p_xxxx        # 指定父项目
+    ../.venv/bin/python ../tools/run_report.py p_xxxx 10     # 只看最慢 10 题
+
+## 看什么
+
+- **每题的时长 / 轮次 / 往返 / flag**：找尾部（>20 分钟）和 0 flag 的题；
+- **浪费信号**：空转刹车命中、重复命令、连接失败、越界拦截、复盘空转；
+- **启动次数**：同一题被重开几次（托管里直接吃配额）；
+- **最后卡点**：每题最后 3 个动作，判断是"环境问题"还是"打法问题"。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import statistics as st
+import sys
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+DB = REPO / "backend" / "data" / "ctfagent.db"
+
+WASTE = {
+    "空转刹车": r"空转|自造观测",
+    "连接失败": r"Connection refused|timed out|不可达",
+    "越界拦截": r"越界拦截|越界：",
+    "复盘空转": r"hunt stopped",
+    "入口重绑": r"入口重绑|图谱地址迁移",
+    "意图过期": r"自动搁置（意图池治理）",
+    "重复请求": r"【重复请求】",
+}
+
+
+def _con() -> sqlite3.Connection:
+    c = sqlite3.connect(str(DB))
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _latest_parent(c: sqlite3.Connection) -> str:
+    row = c.execute(
+        "SELECT id FROM projects WHERE kind='benchmark' AND parent_id IS NULL"
+        " ORDER BY created_at DESC LIMIT 1").fetchone()
+    return str((row or {})[0] or "")
+
+
+def main(argv: list[str]) -> int:
+    if not DB.is_file():
+        print(f"[skip] 找不到 {DB}")
+        return 1
+    c = _con()
+    parent = next((a for a in argv if a.startswith("p_")), "")
+    if not parent:
+        parent = _latest_parent(c)
+    if not parent:
+        print("[skip] 没有评测父项目")
+        return 1
+    try:
+        topn = int(next((a for a in argv if a.isdigit()), "8"))
+    except ValueError:
+        topn = 8
+    prow = c.execute("SELECT id, name, created_at FROM projects WHERE id=?", (parent,)).fetchone()
+    print(f"父项目 {parent}  {prow['name'] if prow else ''}")
+    kids = {r["id"]: r["name"] for r in c.execute(
+        "SELECT id, name FROM projects WHERE parent_id=?", (parent,))}
+    if not kids:
+        print("[skip] 该父项目下没有子题")
+        return 1
+    ids = list(kids)
+    ph = ",".join("?" * len(ids))
+
+    flags = {r["project_id"]: r["n"] for r in c.execute(
+        f"select project_id, count(*) n from flags where project_id in ({ph}) and correct=1"
+        " group by project_id", ids)}
+    pts = {r["project_id"]: int(r["s"] or 0) for r in c.execute(
+        f"select project_id, sum(awarded) s from flags where project_id in ({ph}) and correct=1"
+        " group by project_id", ids)}
+    runs = defaultdict(list)
+    for r in c.execute(f"select project_id, started_at, ended_at, status from runs where project_id in ({ph})", ids):
+        dur = 0.0
+        if r["ended_at"]:
+            dur = max(0.0, float(r["ended_at"]) - float(r["started_at"]))
+        runs[r["project_id"]].append({"dur": dur, "status": r["status"]})
+
+    ev = defaultdict(Counter)
+    rt = defaultdict(int)
+    waste = defaultdict(Counter)
+    hints = Counter()
+    for r in c.execute(
+            f"select project_id, type, payload from events where project_id in ({ph})", ids):
+        pid = r["project_id"]
+        ev[pid][r["type"]] += 1
+        if r["type"] in ("thought", "tool"):
+            rt[pid] += 1
+        s = str(r["payload"] or "")
+        for k, rx in ((k, v) for k, v in WASTE.items()):
+            import re
+            if re.search(rx, s, re.I):
+                waste[pid][k] += 1
+        if r["type"] == "tool" and "interactive_session" in s:
+            waste[pid]["交互会话"] += 1
+
+    rows = []
+    for pid, nm in kids.items():
+        total = sum(x["dur"] for x in runs.get(pid, []))
+        rows.append({
+            "name": nm, "pid": pid, "min": total / 60.0,
+            "starts": len(runs.get(pid, [])),
+            "turns": sum(int(r["turns"] or 0) for r in c.execute(
+                "select turns from runs where project_id=?", (pid,))),
+            "rt": rt.get(pid, 0), "flags": flags.get(pid, 0), "pts": pts.get(pid, 0),
+            "waste": dict(waste.get(pid, {})),
+            "nodes": c.execute("select count(*) from nodes where project_id=?", (pid,)).fetchone()[0],
+        })
+
+    ds = [r["min"] for r in rows]
+    print(f"\n题数 {len(rows)} ｜ 满分未知 ｜ 已拿 flag {sum(r['flags'] for r in rows)} ｜ 得分 {sum(r['pts'] for r in rows)}")
+    print(f"时长 中位 {st.median(ds):.1f} / 均值 {st.mean(ds):.1f} / max {max(ds):.1f} 分钟")
+    print(f"启动次数 >1 的题：{sum(1 for r in rows if r['starts'] > 1)} 个")
+    print("\n== 最慢 %d 题 ==" % min(topn, len(rows)))
+    for r in sorted(rows, key=lambda x: -x["min"])[:topn]:
+        print(f"  {r['name'][:26]:28s} {r['min']:6.1f}分 启动{r['starts']} "
+              f"轮{r['turns']:3d} 往返{r['rt']:5d} 节点{r['nodes']:4d} "
+              f"flag{r['flags']} {r['pts']:5d}分")
+        if r["waste"]:
+            print(f"      浪费: {r['waste']}")
+    print("\n== 0 flag 的题 ==")
+    for r in rows:
+        if r["flags"] == 0:
+            print(f"  {r['name'][:26]:28s} {r['min']:.1f}分 启动{r['starts']} 轮{r['turns']} 往返{r['rt']}")
+
+    # 最后卡点
+    print("\n== 0 flag 题的最后 3 个动作 ==")
+    for r in rows:
+        if r["flags"] > 0:
+            continue
+        print(f"  --- {r['name']}")
+        last = list(c.execute(
+            "select type, payload from events where project_id=? and type in"
+            " ('tool','tool_result','thought','log') order by ts desc limit 3", (r["pid"],)))
+        for e in reversed(last):
+            try:
+                d = json.loads(e["payload"] or "{}")
+            except Exception:
+                d = {}
+            msg = str(d.get("command") or d.get("message") or d.get("text") or d)[:140]
+            print(f"     {e['type']:11s} {msg}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

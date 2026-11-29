@@ -120,19 +120,30 @@ def pi_per_project_limit() -> int:
 
 
 def cap_hunt_workers(roles: list[str], *, per_project: int | None = None) -> list[str]:
-    """从者占 1 槽，工人截断到 per_project-1。"""
+    """从者占 1 槽，**写互斥**工人截断到 per_project-1；只读 recon 不占槽。
+
+    P32：recon 只读、无副作用，且是 CTF 开局 tactic 占比最高的一类。
+    让它不占 per_project 写闸（仍占全局闸），开局就能多铺几路只读侦察
+    而不挤掉 web-exploit 的写槽。写互斥角色（web-exploit/rce-hunt/...）仍截断。
+    """
     n = (per_project if per_project is not None else pi_per_project_limit()) - 1
-    if n <= 0:
-        return []
     out: list[str] = []
     seen: set[str] = set()
+    write_used = 0
     for raw in roles:
         name = str(raw or "").strip().lower()
         if not name or name in seen or name in ONESHOT_ROLES or _is_review_role(name):
             continue
         seen.add(name)
+        # 只读 recon 不占写槽（开关默认开），直接放行不消耗 n
+        if _is_read_only_role(name) and recon_unthrottled():
+            out.append(name)
+            continue
+        if n <= 0:
+            break
         out.append(name)
-        if len(out) >= n:
+        write_used += 1
+        if write_used >= n:
             break
     return out
 
@@ -142,9 +153,34 @@ def _is_review_role(role: str) -> bool:
     return r == REVIEW_ROLE or r.startswith(REVIEW_ROLE + ":")
 
 
+# P32：只读侦察角色。recon 天然只读（端口/目录/指纹/子域，无目标写副作用），
+# 且是 CTF 开局 tactic 占比最高的一类（P26 实测 fingerprint 122 / content_enum 73）。
+# 让 recon 不占 per_project 写互斥闸（仍占全局 pi_max_live 闸），
+# 这样开局能多铺几路只读侦察而不挤掉 web-exploit 的写槽。
+_READ_ONLY_ROLES = frozenset({"recon"})
+
+
+def recon_unthrottled() -> bool:
+    """只读 recon 是否不占 per_project 闸（默认开；CTF_AGENT_RECON_UNTHROTTLED=off 关）。"""
+    try:
+        v = getattr(settings, "recon_unthrottled", True)
+    except Exception:
+        return True
+    if isinstance(v, str):
+        return v.strip().lower() not in ("0", "false", "off", "no")
+    return bool(v)
+
+
+def _is_read_only_role(role: str) -> bool:
+    return (role or "").strip().lower() in _READ_ONLY_ROLES
+
+
 def _counts_toward_per_project(role: str) -> bool:
     r = (role or "").strip().lower()
     if not r or r in ONESHOT_ROLES or _is_review_role(r):
+        return False
+    # P32：只读 recon 不占 per_project 写闸（开关默认开）
+    if _is_read_only_role(r) and recon_unthrottled():
         return False
     return True
 
@@ -469,7 +505,34 @@ def kill_live_for_project(
         n += kill_cmds_for_project(want)
     except Exception:
         pass
+    # 清理本项目起的常驻后台服务（bgserve）。
+    # 它们有意逃过 killpg（否则活不过单次 run_cmd），代价是停猎不会自动死；
+    # 本地多题并行时残留监听会干扰下一题，所以在这里按 project 收口。
+    # 只在**全量停止**（keep 为空）时做：session.py 的局部停止要保留给审计角色用。
+    if not keep:
+        try:
+            _prune_bgserve(want)
+        except Exception:
+            pass
     return n
+
+
+def _prune_bgserve(project_id: str) -> None:
+    """调用 tools/bgserve.py prune 清理本项目的残留监听器。失败静默。"""
+    import subprocess
+
+    script = REPO_ROOT / "tools" / "bgserve.py"
+    if not script.is_file():
+        return
+    state = Path(os.path.expanduser("~")) / ".ctf-agent-bgserve.json"
+    if not state.is_file():
+        return   # 没起过服务，省一次子进程
+    py = os.environ.get("CTF_AGENT_PY") or "python3"
+    try:
+        subprocess.run([py, str(script), "prune", "--project", str(project_id)],
+                       capture_output=True, timeout=20)
+    except Exception:
+        pass
 
 
 def extension_path() -> Path:

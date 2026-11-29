@@ -7,7 +7,7 @@ from ..engine.intranet_reach import SSRF_NEIGHBOR_RULE
 from ..graph.cvss31 import CVSS31_REVIEW
 from ..objective import normalize_objective, objective_allows_flag, objective_is_src
 from ..scope import Scope, authorized_registrable_domains
-from .kali_kit import KIT_SKILL_HINT
+from .kali_kit import KIT_SKILL_HINT, kit_skill_hint
 from .capability_index import capability_index
 from .tools import tool_names
 
@@ -73,6 +73,44 @@ def _des_domain_for(cfg: dict | None) -> str:
 
 
 _FINDINGS_MAX_LINES = 40
+
+
+def _internal_net_tools_block(objective: str | None = None, brief: str = "") -> str:
+    """P42：内网测绘与通道的工具指引；P44：按局面门控（纯 Web 题不给，避免带偏）。
+
+    托管 run-54863：纯 Web 的「媒体内容平台综合渗透」从 800 掉到 300、启动 3 次，
+    高度怀疑是被这段提示 + 新工具引去扫内网。
+    """
+    try:
+        from .tools import _INTERNAL_STRONG_RE, _INTERNAL_WEAK_RE, internal_tools_allowed
+        allow = internal_tools_allowed({"config": {"objective": objective}}, objective)
+        if not (allow.get("scan") or allow.get("channel")):
+            if not (_INTERNAL_STRONG_RE.search(str(brief or ""))
+                    or _INTERNAL_WEAK_RE.search(str(brief or ""))):
+                return ""
+    except Exception:
+        pass
+    return (
+        "【内网/多跳 · 工具选择】\n"
+        "- 摸内网：`fscan_run(targets='10.x.x.0/24', ports='…')` 一次出「存活+端口+服务指纹+弱口令」，"
+        "只回新增并自动落图；fscan 不可用时用 `lan_sweep`。**不要逐个端口手工 curl**。\n"
+        "- 嵌套/多跳：经 SSRF/代理打内层时，先用 `report_pivot_capability(..., template='http://入口/fetch?url={P}')`"
+        "把通道登记到图上，再 `channel_request(channel=<id>, target='http://内层:8080/x')`；"
+        "第二跳 SSRF 重复同样动作 —— 通道可以套通道。\n"
+        "- 判据：本机直连内层 refusal/超时、而经通道有响应，说明是**通道没搭**，不是目标不通。\n"
+        "- **多 flag/深入**：拿到第一个 flag 后，**不要停**：继续用通道读内层其他服务/配置/deploy-key，"
+        "第二个 flag 常在内层另一台主机或另一个端口。\n"
+    )
+
+
+def _turn_lessons_block(workspace: str | None) -> str:
+    """P37-6：把本题前几回合沉淀的可迁移手法拼进「台账摘要」段。"""
+    try:
+        from .turn_lessons import format_lessons
+
+        return format_lessons(workspace)
+    except Exception:
+        return ""
 
 
 def findings_digest(workspace: str | None, *, limit: int = _FINDINGS_MAX_LINES) -> str:
@@ -371,6 +409,8 @@ SYSTEM_PROMPT_TMPL = """你是 ctf-agent 的主智能体（从者），运行在
 
 # 执行纪律
 - 内置 bash / 读文件已禁用。命令用 `run_cmd`，HTTP 用 `http_request`。
+- 读写工作区文件用 `read_file`（带行号，一次可达 400 行）/ `edit_file`（补丁式改一处）/ `write_file`（新建脚本）。**不要**用 `sed -n '40,70p'` 一小段一小段读源码，也**不要**用 `cat > f <<EOF` 反复整份重写脚本 —— 这两种写法最费往返。
+- **大输出不要重跑命令**：`run_cmd`/`http_request` 的结果被压缩时会给出「全文已落盘 + 行数 + 短引用」，要细节就用 `read_file(path='raw-xxxx.txt', offset=<起行>, limit=<行数>)` 回读指定区间。同一条命令重跑一遍 = 白烧一次往返。
 - 从者写完本轮小结就停止自己的工具。工人继续把入口页、内容页和其中的脚本读完，沿着页面里出现的地址验证，不要因为已经有一条发现就停。
 - CTF / 红队 / SRC 均可联网。已识别产品或版本时用 WebSearch 查 CVE/N-day/官方公告，再用 http_request 拉公告页（公网文档域名不越界）。没有版本不要对着目标喷 N-day 词表。
 - 工作区跨命令持久。遇蜜罐用 `mark_honeypot`。
@@ -405,7 +445,7 @@ SYSTEM_PROMPT_TMPL = """你是 ctf-agent 的主智能体（从者），运行在
 
 # 输出
 可用工具：{tool_list}。
-工作目录：{workspace}。
+工作目录：{workspace}（run_cmd 就在该目录下执行；命令直接写相对路径，不需要 `cd`）。
 """
 
 
@@ -443,19 +483,19 @@ SYSTEM_PROMPT_BINARY_TMPL = """你是 ctf-agent 的主智能体（从者），�
 {hint_gate_line} 提示是构造指南，禁止 leet 化或把中间 dump 当旗。
 
 # 执行纪律
-- 命令用 `run_cmd`，取文件可用 `http_request`。禁止 nmap / dirsearch / 目录爆破 / hydra / 跳板隧道。
+- 命令用 `run_cmd`，取文件可用 `http_request`。读写工作区文件优先 `read_file`/`edit_file`/`write_file`。禁止 nmap / dirsearch / 目录爆破 / hydra / 跳板隧道。
 - 禁止把「没旗」当成要 nmap、dirsearch 或目录爆破；不要派其它模式工人。
 - 访问码/argv 只是进门。占位 stdout（点号/denied/complete）不是答案，也不等于 VM 是诱饵。
-- 解释器 stdout 打出 flag{{ 不是交旗前置：指令集已还原、把运算应用到本题数据后立刻 report_flag。
-- 禁止超级大字典、rockyou、hashcat 全库。本题不是口令喷洒或后渗透题。
+- 解释器 stdout 打出 flag{{ 不是交旗前置：指令集已��原、把运算应用到本题数据后立刻 report_flag。
+- 禁止超级大���典、rockyou、hashcat 全库。本题不是口令喷洒或后渗透题。
 - 连续错误 flag 否证的是该次提交的值，不是整条逆向链已死。
 - 口令/密钥先从二进制本体找：strings → 全 256 键单字节 XOR 扫描 → 算法常量指纹（工具命令见 skill `{kit_skill}` 二进制段）。解出的口令/密钥登记战利品台账（同 skill），同评测后续题优先复用。
 - 静态语义有歧义时用 gdb 喂已知输入实测校准（断点断在写入/变换之后再 dump）；优先直跑/仿真取末态，手写模拟器是最后手段且必须与一次真实运行对拍。
 - **先过能力索引再手搓**：响应/文件形态命中上方「能力索引」任何一条，就先跑那条命令；只有全不命中才自己写代码，并把「这是能力缺口」写进 journal。
 - **win predicate 先代数化**（拿到判定逻辑的第一动作）：把「通关条件」抄成一条可求值的布尔表达式（校验比哪两个量、`==` 还是 `>=`、哪一段内存/常量参与），再问「什么取值能满足它」。不要先逐行读汇编 —— 判定条件里常有一个比主逻辑短得多的入口（硬编码常量、单点校验、可改的初始化）。逐行逆主逻辑是最后手段，不是第一手段。
-- **两个假设规则**：同一个「为什么不对」的解释最多验证两轮；第二轮仍不成立就换**正交路线**（换调用点/换输入通道/换仿真 vs 静态），不要在同一处换第 3 个猜测。同一函数同一常量的多种解释都算**同一个假设**。
-- **故障不是否证**：缺工具、缺依赖（`ModuleNotFoundError`/`No such file`）、`ELF` 加载失败、ptrace 被拒，都是**环境状态**，不是这条逆向链的结论。连发 2 次同类错误就换等价路线（换库/换静态路径/换 obs.py 被动观测），禁止用同一个失败命令反复烧步数。
-- **并发先抢工位**：可能有其它会话在同题工作。对同一二进制/服务/利用点开打前先 `lease.py claim --key '<工具|目标>' --owner <你的session>`；rc=3 就读 FINDINGS.md 等结论或换正交路线，禁止对拍。干完必须 `release`。
+- **两个假设规则**：同一个「为什么不对」的解释最多验证两轮；第二轮仍不成立就换**正交路线**（换调用点/换输入通道/换仿真 vs 静态），不要在同一��换第 3 个猜测。同一函数同一常量的多种解释都算**同一个假设**。
+- **故障不是否证**：缺工具、缺依赖（`ModuleNotFoundError`/`No such file`）、`ELF` 加载失败、ptrace 被拒，都是**环境状态**，不是这条逆向链的结论。连发 2 次�������类错误就换等价路线（换库/换静态路径/换 obs.py 被动观测），禁止用同一个失败命令反复烧步数。
+- **并发先抢工位**：可能有其它会话在同题工作。对同一二进制/服务/利用点开打前先 `lease.py claim --key '<工具|目标>' --owner <你的session>`；rc=3 就读 FINDINGS.md 等结论或换正交路线，禁��对拍。干完必须 `release`。
 
 # 本机工具
 需要 file/objdump/r2/z3 等绝对路径时，调用 skill `{kit_skill}` 的二进制段。不要用该 skill 开 nmap、dirsearch、目录爆破或 WAF 绕过。禁止 which / command -v / type / ls /usr/share/wordlists / ls seclists / 猜包名。未列出的工具当不存在。
@@ -476,7 +516,7 @@ SYSTEM_PROMPT_BINARY_TMPL = """你是 ctf-agent 的主智能体（从者），�
 
 # 输出
 可用工具：{tool_list}。
-工作目录：{workspace}。
+工作目录：{workspace}（run_cmd 就在该目录下执行；命令直接写相对路径，不需要 `cd`）。
 共��事实台账：{workspace}/FINDINGS.md —— **开局先读**；������或否证一条事实后立刻追加一行。
 禁止重新验证台账里已 CONFIRMED/REJECTED 的事实；同一题并发的其它会话与工人共用这一份。
 """
@@ -558,6 +598,8 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 - **内网扫描的端口表要写全**：漏一个端口=整题走错方向。至少覆盖 `7000/7001/8008/8082/8888/9200/2375/6443/10250/15672/27017`。用 `netrecon.py scan --ports default`；并且**`filtered` 不等于 `closed`**（超时可能只是防火墙丢包），别把超时当成服务不存在。
 - **hint 只在「已否证 ≥3 个假设」后买，买完必须立刻用尽**：买过 hint 却没把提示里的每一句变成一条可执行验证，就是既扣分又没拿到分（实测：9 题买了 hint，0 题解出）。拿到 hint 后第一步是把它拆成 N 条「这句话意味着去看什么」，逐条验证并 `add_node`。
 - 内置 bash / 读文件已禁用。命令用 `run_cmd`，HTTP 用 `http_request`。
+- 读写工作区文件用 `read_file`（带行号，一次可达 400 行）/ `edit_file`（补丁式改一处）/ `write_file`（新建脚本）。**不要**用 `sed -n '40,70p'` 一小段一小段读源码，也**不要**用 `cat > f <<EOF` 反复整份重写脚本 —— 这两种写法最费往返。
+- **大输出不要重跑命令**：`run_cmd`/`http_request` 的结果被压缩时会给出「全文已落盘 + 行数 + 短引用」，要细节就用 `read_file(path='raw-xxxx.txt', offset=<起行>, limit=<行数>)` 回读指定区间。同一条命令重跑一遍 = 白烧一次往返。
 - CTF / 红队 / SRC 均可联网。已识别产品或版本时用 WebSearch 查 CVE/N-day/官方公告，再用 http_request 拉公告页（公网文档域名不越界）。没有版本不要对着目标喷 N-day 词表。
 - 工作区跨命令持久。遇蜜罐用 `mark_honeypot`。
 - 禁止破坏性写入：不要 DROP/DELETE 业务库、不要打满磁盘、不要改生产配置。SQLi 只用 SELECT/布尔/报错证明。
@@ -606,7 +648,7 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 
 # 输出
 可用工具：{tool_list}。
-工作目录：{workspace}。
+工作目录：{workspace}（run_cmd 就在该目录下执行；命令直接写相对路径，不需要 `cd`）。
 共享事实台账：{workspace}/FINDINGS.md —— **开局先读**；确认或否证一条事实后立刻追加一行。
 禁止重新验证台账里已 CONFIRMED/REJECTED 的事实；同一题并发的其它会话与工人共用这一份。
 """
@@ -764,6 +806,29 @@ def build_brief(project: dict | None, graph: dict | None = None) -> str:
         parts.append(
             "未二次验证（pending_review，不能当已结案）：" + "；".join(titles)
         )
+    # 2026-11-19（P28）：子项目开局注入**父项目共享台账**尾部。
+    # 本场实测 78 条结论跨题复用率 0%（各子项目 FINDINGS.md 完全隔离），
+    # 这里让后来者一开局就能看到同场其它题已验证过的通用手法。
+    # 2026-11-23（P31-1B）：固定尾部 12 条 → 按当前局面信号取 top-N。
+    # focus 用题面描述/提示/入口/题型拼成，把最可能与当前题面相关的手法排前。
+    try:
+        _parent_id = str((project or {}).get("parent_id") or "").strip()
+        if _parent_id:
+            from ..config import settings as _settings
+            from ..memory.sharedledger import format_shared_block
+            import os as _os
+            _parent_ws = _os.path.join(str(_settings.workspaces_dir), _parent_id)
+            _focus = " ".join(str(x) for x in (
+                desc, hint,
+                str(cfg.get("ctf_category") or ""),
+                " ".join(str(t) for t in _project_ports(project)),
+                entry_url,
+            ) if str(x or "").strip())
+            _block = format_shared_block(_parent_ws, focus=_focus)
+            if _block:
+                parts.append(_block.strip())
+    except Exception:
+        pass
     return "\n".join(parts)
 
 
@@ -885,7 +950,7 @@ def build_system_prompt(
             scope_desc=scope_desc, tool_list=tool_list, workspace=workspace,
             goal_block=_GOAL_BLOCKS[obj], goal_tool_hint=_GOAL_TOOL_HINTS[obj],
             subagent_list=subagent_list or "（无）", brief_block=_brief_block(brief),
-            kali_kit=KIT_SKILL_HINT,
+            kali_kit=kit_skill_hint(str(_REPO_ROOT)),
             **frags,
         )
     from ..i18n.prompts import with_output_lang
@@ -923,9 +988,22 @@ def binary_fanout_roles(objective: str = "getshell") -> list[str]:
 def ensure_live_page_reader(
     roles: list[str], objective: str | None, *, http: bool, keep_rce: bool = False,
 ) -> list[str]:
-    """HTTP 的 agent 测试保持 web-exploit 和 recon。已有漏洞或凭证时把 rce-hunt 留在名额里。"""
+    """HTTP 的 agent 测试保持 web-exploit 和 recon。
+
+    P46-3：CTF 拿到漏洞/凭据后必须把 flag-hunt 加进来。
+    此前 `objective_allows_flag` 直接提前 return，导致 `keep_rce` 在 CTF 下永远失效：
+    实测 finding 已入库但连续多轮没有 flag-hunt，flag 停在半空。
+    """
     cleaned = [str(r).strip() for r in roles if str(r).strip()]
-    if not http or objective_allows_flag(objective) or not objective_is_src(objective):
+    if not http:
+        return cleaned
+    if objective_allows_flag(objective):
+        if keep_rce and "flag-hunt" not in cleaned:
+            # 夺旗工人放最前：cap_hunt_workers 下优先保证收口；
+            # 其余 web-exploit/recon 仍保留，由写/读槽自行分配。
+            cleaned = ["flag-hunt", *cleaned]
+        return cleaned
+    if not objective_is_src(objective):
         return cleaned
     if keep_rce and "rce-hunt" not in cleaned and "privesc" not in cleaned:
         cleaned = ["rce-hunt", *cleaned]
@@ -937,6 +1015,14 @@ def ensure_live_page_reader(
         if role not in out:
             out.append(role)
     return out
+
+
+def graph_has_foothold(graph: dict | None) -> bool:
+    """图上已有 shell/立足点（P46-4）。"""
+    for n in (graph or {}).get("nodes") or []:
+        if isinstance(n, dict) and str(n.get("type") or "") in ("foothold", "goal"):
+            return True
+    return False
 
 
 def graph_needs_rce_hunter(graph: dict | None) -> bool:
@@ -1154,21 +1240,34 @@ TURN_TMPL = """[ctf-agent 编排器 · 第 {turn} 轮]
 {brief_line}
 ## 当前目标
 {goal_line}
+{flag_progress}
+{flag_closure}
 
 ## 当前攻击图快照
 {graph_summary}
 {findings}
 ## 开放意图
 {intents}
-{evolution}{steering}
+{evolution}{steering}{critic_block}
 ## 本轮任务
-你是从者：规划 → 调度并发角色工人 → 把工具/回传结果落成图上的点 → 决策下一步。
-{task_hint}
-{open_line}
+{role_task}
 - 同一证据组合只短验证一次；失败调用 `resolve_intent`。
 - 本轮每条活体结果（路径、状态码、指纹、报错、脚本结论）判断能否 add_node；漏写等于御主看不见。
 本轮结束前用一句话总结。
 """
+
+# 2026-11-19（P26）：工人视角的任务段。
+# 此前 TURN_TMPL 里写死「你是从者：规划 → 调度并发角色工人」，却原样发给所有工人 ——
+# 本场实测 25 条 thought 里模型明确写下「the prompt is contradictory」，
+# g-04 甚至推理出「There's no subagent tool available anyway. So I should do the work
+# myself as a single agent.」——工人绕过自己的角色定位，按从者身份干活。
+# 现在工人拿到自己的一份：只做被委派的那一面，不再派工人。
+WORKER_TASK_TMPL = """你是 `{role}` 工人：**只做从者委派给你的那一面**，做完用简短结论回报。
+- 不要再开子进程，也不要再派工人（你没有派工人的工具）。
+- 上面「本轮任务」里凡是「委派/并行拉起/调度某角色工人」的句子**都是写给从者的**，
+  对你只表示「这一面需要有人做」：你自己能做就自己做，做不了就在结论里说明交给谁。
+- 只做你这一面。遇到别的面记一行 `note`，交给从者派别的工人，不要自己换面。
+{worker_open_line}"""
 
 
 def build_turn_instruction(
@@ -1180,6 +1279,10 @@ def build_turn_instruction(
     lock_intents: bool = False,
     has_human: bool = False,
     workspace: str | None = None,
+    critic_block: str = "",
+    worker_view: str = "",
+    flag_progress: str = "",
+    flag_closure: str = "",
 ) -> str:
     steer_block = ""
     blob = (steering or "").strip()
@@ -1250,7 +1353,7 @@ def build_turn_instruction(
         if objective_allows_flag(objective):
             early = (
                 "- 早期：先自己 http_request 看入口源码/注释/robots/题面路径，像 flag 立刻 report_flag。"
-                "立刻委派 `web-exploit` 打题面功能（默认口令/源码链接/题面指出的读写面）。"
+                "立刻委派 `web-exploit` 打题面功能（默认口令/源码链接/题面����出的读写面）。"
                 "没有旗再后台 `recon`：nmap --top-ports 1000，目录中型字典。"
                 "禁止把 nmap/ffuf 当本轮唯一动作。禁止螺旋升圈，禁止开局 -p- 或 large 路径表。邻题关。\n"
             )
@@ -1260,7 +1363,7 @@ def build_turn_instruction(
                 "没有面就 `recon`（nmap --top-ports 1000，中档目录、JSFinder）；"
                 "已经看见入口、参数或接口就委派 `web-exploit` 深入利用，并并行 `src-hunt` 找还没报的洞；"
                 "已经证实的读文件、写入、凭证继续做到命令执行。不要等侦察全部结束才许打。"
-                "按入口形态选类型，不要 11 路全开。"
+                "按入口形态选类型，不要 11 �����全开。"
                 "禁止螺旋升圈、禁止开局 -p-、禁止 Kali 直连与 socks/shell 横向。"
                 "已验证 SSRF 必须 report_pivot_capability。\n"
             )
@@ -1302,7 +1405,7 @@ def build_turn_instruction(
         goal_line = f"发现更多漏洞，并把已证实的危害做到 getshell。路径：侦察→找攻击面→深入利用。命令执行后 report_shell 收工。目标：{tgt}"
         task_hint = (
             early
-            + "- 两件事同时做：一格继续找还没报的洞，一格把已经证实的读文件、写入或凭证做到命令执行。"
+            + "- ��件��同��做：一格继续找还没报的洞，一格把已经证实的读文件、写入或凭证做到命令执行。"
             "按入口形态从 XSS/注入/命令执行/文件/越权/逻辑/泄露/后门/N-day 里选该测的。"
             "没有 HTML 不要硬打 XSS，没有版本不要喷 N-day。活页面上的文件参数不要丢掉。\n"
             "- 不要停在第一条，也不要等侦察全部结束才利用。命令执行后 report_shell 收工。\n"
@@ -1340,7 +1443,7 @@ def build_turn_instruction(
                 if objective_allows_flag(objective):
                     empty_intents = (
                         "（无——请先看入口源码并委派 web-exploit 打题面；"
-                        "没有旗再 recon top-1000/中型字典，不要把扫描当开局）"
+                        "没有旗再 recon top-1000/中型字典，不要把扫描当开��������）"
                     )
                 elif objective_is_src(objective):
                     empty_intents = (
@@ -1359,16 +1462,89 @@ def build_turn_instruction(
                     empty_intents = "（无——请先并行委派 web-exploit + src-hunt + recon；按入口形态选类型）"
                 else:
                     empty_intents = "（无——请先并行委派第 1 圈 recon + web-exploit；旁站关）"
+    # P26：按视角渲染「本轮任务」段。
+    # - 从者（worker_view 为空）：规划 → 调度工人 → 落图 → 决策，沿用 task_hint。
+    # - 工人（worker_view=角色名）：只做被委派那一面，**不再派工人**，
+    #   避免把从者指令发给工人造成指令自相矛盾（本场实测 25 条 thought 在吐槽矛盾）。
+    role_name = str(worker_view or "").strip()
+    if role_name:
+        role_task = WORKER_TASK_TMPL.format(
+            role=role_name,
+            worker_open_line="- 打完这一面就收工回报，不要为了显得有产出而扩大范围。",
+        ).rstrip()
+    else:
+        role_task = (
+            "你是从者：规划 → 调度并发角色工人 → 把工具/回传结果落成图上的点 → 决策下一步。\n"
+            + task_hint + "\n" + open_line
+        ).rstrip()
     return TURN_TMPL.format(
         turn=turn, goal_line=goal_line, graph_summary=graph_summary or "（空，尚未开始）",
+        flag_progress=(flag_progress or ""), flag_closure=(flag_closure or ""),
         intents=intents or empty_intents,
         steering=steer_block, task_hint=task_hint,
+        critic_block=(critic_block or ""),
         brief_line=brief_line, evolution=evo_block, open_line=open_line,
-        findings=findings_digest(workspace),
+        role_task=role_task,
+        findings=findings_digest(workspace) + _internal_net_tools_block(objective, brief) + _turn_lessons_block(workspace),
     )
 
 
-def build_subagents(objective: str = "getshell") -> dict[str, dict]:
+# 工人提示里的能力索引占位符。build_subagents 先放标记，
+# 由 agents/session.py 的 _role_system() 在运行时按「角色 + 当前局面」替换，
+# 这样索引才能真正按局面裁剪（此前是 build 期写死的全量 237 条）。
+_WORKER_CAP_BLOCK_MARKER = "«CTFAGENT_WORKER_CAPABILITY_BLOCK»"
+
+
+def worker_capability_block(
+    role: str,
+    *,
+    focus: str = "",
+    des_domain: str = "",
+    limit: int = 24,
+    project_cfg: dict | None = None,
+) -> str:
+    """工人角色的能力索引（按局面裁剪）。
+
+    2026-11-18 性能改造。此前 `build_subagents` 里写死
+    `_capability_block(limit=24)`，但 `capability_index` 的 limit 是**死参数**
+    （实测 limit=5/24/48/200 渲染结果完全相同，均 12576 字符），
+    所以每个工人都吞下全量 237 条路由 —— 而工人会话占 74-80%（P15 实测
+    108 会话里 74 个是工人），是上下文最大的一块。
+
+    现在：
+    1. `limit` 真正生效（capability_index 侧修的）；
+    2. 传入该角色的 focus（题面 + 共享台账尾部 + 端口），按局面排序；
+    3. 知识域按**题型**取（项目配置的 ctf_category），reverse/protocol-model
+       这类固定域角色用角色自己的域覆盖。
+    """
+    role_key = str(role or "").strip().lower()
+    dom = str(des_domain or "")
+    if not dom:
+        # 角色固定域优先（reverse/protocol 拿自己那套卡）
+        if role_key == "reverse":
+            dom = "reverse"
+        elif role_key in ("protocol-model", "protocol_model"):
+            dom = "pwn"
+        else:
+            # 其余角色按题目题型取（web/pwn/reverse/crypto/misc）
+            dom = _des_domain_for(project_cfg)
+    try:
+        return _capability_block(limit=limit, des_domain=dom, focus=focus)
+    except Exception:
+        return "（本机无扩展工具清单）"
+
+
+def build_subagent_templates(objective: str = "getshell") -> dict[str, str]:
+    """返回各角色提示的**含标记原文**（能力索引还没渲染）。
+
+    2026-11-18：运行时（agents/session.py）要用「角色 + 当前局面」重渲染
+    能力索引，所以 build 期必须保留一份带占位符的原文。
+    """
+    agents = build_subagents(objective, raw_capability=True)
+    return {r: str(s.get("prompt") or "") for r, s in agents.items()}
+
+
+def build_subagents(objective: str = "getshell", *, raw_capability: bool = False) -> dict[str, dict]:
     allows_flag = objective_allows_flag(objective)
     is_src = objective_is_src(objective)
     if allows_flag:
@@ -1389,7 +1565,7 @@ def build_subagents(objective: str = "getshell") -> dict[str, dict]:
         "你是执行层工人：只实施被委派的那一面，完成后用简短结论回报。"
         "不要再开子进程。命令用 `run_cmd`，Web 用 `http_request`；"
         "**手搓之前先过下面这份能力索引**：形态命中就先跑那条命令，全不命中才自己写。"
-        "\n\n" + _capability_block(limit=24) + "\n"
+        "\n\n" + _WORKER_CAP_BLOCK_MARKER + "\n"
         "已识别产品/版本时用 WebSearch 查 CVE/N-day，公告页用 http_request 拉取（公网文档不越界）。"
         "每条有信息量的响应当场 add_node（service/info/danger/vuln），不要攒到结束、不要只写在回报里。"
         "严格遵守作业对象注册域；不要改打同品牌其它 TLD。遇蜜罐用 mark_honeypot。"
@@ -1453,7 +1629,7 @@ def build_subagents(objective: str = "getshell") -> dict[str, dict]:
             "目录：先小档，打过或空转再中档；第 3 圈递归/扩展名不是更大词表；必须 timeout。"
         )
         web_ctf = ""
-    kit_hint = "\n" + KIT_SKILL_HINT
+    kit_hint = "\n" + kit_skill_hint(str(_REPO_ROOT))
     agents: dict[str, dict] = {
         "recon": {
             "description": "信息收集：只做被委派的那一面（端口/子域/目录/指纹/DNS/证书/JS/vhost/HTTP 入口/nuclei）。",
@@ -1597,4 +1773,19 @@ def build_subagents(objective: str = "getshell") -> dict[str, dict]:
                 + common_tail + kit_hint
             ),
         }
+    # 2026-11-18：把占位符换成**按角色裁剪**的索引。
+    # build 期没有局面信息（focus 为空），但 limit 现在真正生效，
+    # 每个工人只带 24 条而不是全量 237 条。
+    # 运行时 agents/session.py 的 _role_system() 会用「角色 + 当前局面」
+    # 再渲染一次，替换掉这里的结果。
+    # raw_capability=True 时保留占位符原文（供运行时重渲染）。
+    if not raw_capability:
+        for _role, _spec in agents.items():
+            _prompt = str(_spec.get("prompt") or "")
+            if _WORKER_CAP_BLOCK_MARKER not in _prompt:
+                continue
+            _spec["prompt"] = _prompt.replace(
+                _WORKER_CAP_BLOCK_MARKER,
+                worker_capability_block(_role, limit=24),
+            )
     return agents

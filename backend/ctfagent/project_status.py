@@ -9,8 +9,21 @@ agent 测试：墙钟、连续 30 轮无新节点且无新漏洞、或手动停�
 """
 from __future__ import annotations
 
+# P45-7（2026-11-29）：`runtime_cap` / `turn_cap` 不再算"失败"。
+#
+# 背景：BCTF 第 4 轮实测有 **5 道题**在撞 40 分钟硬上限后被落成 `error`，
+# 而 `error` 状态**不会被 autopilot 自动重排** —— 于是这些题直接丢掉了
+# 第二遍的机会（第二遍墙钟上限 120 分钟）。01 号题历史上正是靠第二遍才通关。
+# 更糟的是它还占着 3 个并发名额直到收尾。
+#
+# 修法：撞墙（时间/轮数）属于"这一遍打完了"，不是"这题失败了" → 落 `idle`，
+# 让 autopilot 能重新排队、进入下一遍。只有"图空转"（真的没东西可打）才算失败。
 HUNT_FAILED_REASONS = frozenset({
-    "graph_idle", "runtime_cap", "turn_cap", "empty_rounds",
+    "graph_idle", "empty_rounds",
+})
+# 撞墙类原因：落 idle（可重排 / 进下一遍），不落 error
+HUNT_WALL_REASONS = frozenset({
+    "runtime_cap", "turn_cap",
 })
 EMPTY_ROUND_STOP = 30
 
@@ -217,8 +230,17 @@ def displayed_status(
 def final_project_status(
     *, goal: bool, exhausted: bool = False, pause_reason: str | None = None,
 ) -> str:
+    """最终状态。
+
+    - `completed`：拿到目标（flag/满分）
+    - `error`：图空转等"真失败"
+    - `idle`：撞墙（`runtime_cap`/`turn_cap`）或其它可重排的原因
+      → P45-7：撞墙不再是 error，autopilot 可以重新排队并进入下一遍。
+    """
     if goal:
         return "completed"
+    if pause_reason in HUNT_WALL_REASONS:
+        return "idle"
     if exhausted or (pause_reason in HUNT_FAILED_REASONS):
         return "error"
     return "idle"

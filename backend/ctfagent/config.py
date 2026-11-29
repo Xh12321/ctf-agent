@@ -98,6 +98,9 @@ class Settings(BaseSettings):
     # 每个猎面：从者 + 工人。finding-review / 御主一次性另占全局闸，不算进这一项。
     pi_per_project: int = 4
     pi_per_project_cap: int = 8
+    # P32：只读 recon 角色不占 per_project 写互斥闸（仍占全局 pi_max_live）。
+    # 开局能多铺几路只读侦察而不挤掉 web-exploit 的写槽。off 关闭（回到旧行为）。
+    recon_unthrottled: bool = True
     # 旧名：与 pi_per_project 同义；0 不再表示不封顶。
     claude_per_project: int = 4
     claude_per_project_cap: int = 8
@@ -165,6 +168,22 @@ class Settings(BaseSettings):
     # 回合内无思考/工具/命令才当会话卡死；不是顾问让出，也不卡长命令。
     turn_hang_sec: int = 8 * 60
     cmd_timeout: int = 0               # 0=单条命令不限时
+    # P35-2：同一 HTTP 请求（方法+URL+头+体）在 N 秒内复用响应，0=关闭。
+    # 实测 22% 请求完全重复（GET /src ×29、POST /admin 同 payload ×13…）。
+    http_cache_ttl_sec: float = 90.0
+    http_cache_max: int = 200
+    # P35-1 逃生门：curl 观测 shim 总开关。关掉后 run_cmd 的 PATH 不再前置 shim，
+    # 相当于回到「裸 curl 不被观测」的旧行为（排查 shim 是否干扰时用）。
+    http_trace_enabled: bool = True
+    # P35-6b：重启后只救「最近 N 秒内收尾」的项目做复核，且每次最多救几个。
+    # 此前会重扫全部历史项目，陈年 findings 复核必然写不回来（已试 3 次仍未写回），
+    # 白白抢 Pi 槽位与 token。0=关闭按时间过滤，上限 0=不救。
+    review_resume_grace_sec: int = 1800
+    review_resume_max_projects: int = 3
+    # P37-1：猎面停跑后是否还开「空闲短会话」去做二次验证/评级。
+    # 默认关：实测那类会话的工具全被 `hunt stopped` 挡回，681 条 thought 白烧，
+    # 一条 finding 也没验出来（secondary_verified 仅 17%）。
+    review_idle_sessions: bool = False
     graph_idle_pause_sec: int = 0                    # CTF：不再按墙钟判图空转（改看方案数）
     graph_idle_empty_plans: int = 6                  # CTF：连续这么多御主方案无新节点/交旗/本地长计算 → 失败
     graph_idle_cmd_progress_sec: int = 60            # 成功 run_cmd 达此时长视为图仍在推进

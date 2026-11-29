@@ -32,6 +32,10 @@ from ..project_status import (
     hunt_runtime_hard_stop_sec,
     uses_ctf_hunt_clocks,
 )
+from .escalation import (
+    REASON_GRAPH_IDLE,
+    REASON_STALL,
+)
 from .hunt_clock import (
     empty_hunt,
     graph_idle_pause_due,
@@ -64,6 +68,332 @@ from .supervise import (
     should_consult_after_exec_fault,
     verified_finding_categories,
 )
+
+
+def model_name(model: str | None) -> str:
+    """模型名（空 → 未知）。日志里用，避免到处写 f-string。"""
+    s = str(model or "").strip()
+    return s or "未知模型"
+
+
+async def _try_escalate_on_stall(
+    *,
+    project_id: str,
+    agent=None,
+    reason: str = REASON_STALL,
+    detail: str = "",
+) -> str | None:
+    """卡住时尝试升级到模型链的下一档。
+
+    返回新模型名；**升级不了返回 None**（交回原判定，走暂停 run）。
+
+    关键细节（2026-11-18）：
+    - 升级后**重开会话**（`begin_fresh_session`），让新模型从当前攻击图
+      接手，而不是带着旧模型的失败历史（新模型若继承旧上下文，
+      会重复旧模型的思路 —— 那正是我们要避免的）；
+    - 重开会话会 abort 当前 Pi 进程池，因此必须在**轮次边界**调用，
+      不能在一轮中间切；
+    - 已经是最强一档 / 没配 model_chain / 设置关掉 → 一律返回 None，
+      完全保持旧行为。
+    """
+    try:
+        from .escalation import escalate_model
+    except Exception:
+        return None
+    try:
+        new_model = await escalate_model(project_id, reason=reason, detail=detail)
+    except Exception:
+        return None
+    if not new_model:
+        return None
+    # 重开会话：新模型从当前攻击图接手（上下文由图 + 台账承载，不继承旧历史）
+    try:
+        if agent is not None:
+            # 关键：ProjectAgent 的 self.model 是**构造时**取的（session.py:100），
+            # 升级只改了 projects.config.model，agent 还握着旧模型 —— 必须刷新，
+            # 否则升级了也还是旧模型在跑（等于白升级）。
+            try:
+                from ..agents.pi_runtime import project_model
+                agent.model = project_model(new_model)
+            except Exception:
+                agent.model = new_model
+            # 清掉已缓存的 Pi 进程（旧模型的长驻进程），让下一轮用新模型重建
+            try:
+                for _role in list(getattr(agent, "_pi_pool", {}) or {}):
+                    _sess = (getattr(agent, "_pi_pool") or {}).pop(_role, None)
+                    if _sess is None:
+                        continue
+                    try:
+                        await _sess.close()
+                    except Exception:
+                        pass
+                    try:
+                        agent._sessions.remove(_sess)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            await agent.begin_fresh_session(connect=True)
+    except Exception:
+        pass
+    return new_model
+
+
+# 角色 → 擅长的 tactic 关键词（拆分 assigned 用；词取自 capability_index
+# 的战术名与 build_subagents 的角色描述，只做子串匹配）
+_ROLE_TACTIC_AFFINITY: dict[str, tuple[str, ...]] = {
+    "web-exploit": ("sqli", "ssti", "lfi", "rfi", "xxe", "ssrf", "xss", "file_upload",
+                    "upload", "deserialization", "auth_bypass", "authz", "idor",
+                    "content_enum", "reflect", "secondorder", "waf"),
+    "rce-hunt": ("rce", "command_injection", "weaponize", "deserialization",
+                 "escape", "expr_eval", "template"),
+    # P26：补 CTF 场景（此前是红队侦断面词表，本场实测 recon 37 次待命）。
+    # 依据本场真实 tactic 分布：fingerprint 122 / content_enum 73 / auth_surface 72 /
+    # info_to_danger 13 —— 这些才是 CTF 单目标题里 recon 该干的活。
+    "recon": ("fingerprint", "content_enum", "service", "info", "secret_mount",
+              "surface", "asset", "vhost", "subdomain",
+              "auth_surface", "info_to_danger", "api_contract", "stabilize",
+              "source_leak", "template_decrypt", "entry_identity"),
+    "flag-hunt": ("flag", "data_access", "file_read", "db_access", "cred"),
+    "privesc": ("privesc", "privilege_escalation", "sudo", "cron", "setuid"),
+    "lateral": ("pivot", "lateral", "hop", "cred", "tunnel", "socks"),
+    "reverse": ("reverse_binary", "binmodel", "opcode", "static"),
+    "protocol-model": ("protocol_model", "protocol", "oracle", "calib"),
+}
+
+
+def build_worker_splits(
+    assigned: list[dict] | None,
+    roles: list[str],
+    *,
+    peer_entries: list[str] | None = None,
+) -> dict[str, str]:
+    """把本轮 assigned 意图按角色专长拆成**正交子任务**。
+
+    P15 实测：74/108 个会话是工人角色，且所有工人拿同一份 instruction，
+    动作重复率 25%-70%。拆分规则：
+    1. 每条 assigned 意图按 `strategy_key` 尾段 tactic 匹配角色亲和度，
+       命中的角色领走这条意图（每条意图只给一个角色 → 正交）；
+    2. 没有任何 assigned 命中 → 全部角色默认分工（守住既有行为，
+       从者提示里已有"每面一个工人"的纪律）；
+    3. 工人拿到的分工块**只影响自己**：明确「你只做 X / 别人做 Y」，
+       并要求先 `lease.py claim` 抢工位。
+    """
+    assigned = [
+        i for i in (assigned or [])
+        if isinstance(i, dict) and str(i.get("id") or "")
+    ]
+    if not assigned:
+        return {}
+    roles = [str(r or "").strip() for r in (roles or []) if str(r or "").strip()]
+    if not roles:
+        return {}
+
+    def _tactic(it: dict) -> str:
+        sk = str(it.get("strategy_key") or "")
+        return sk.rsplit("::", 1)[-1].lower() if "::" in sk else sk.lower()
+
+    claim_of: dict[str, list[dict]] = {}
+    unclaimed: list[dict] = []
+    for it in assigned:
+        tac = _tactic(it)
+        # P26 修正：**按专精度选角色**，不是先到先得。
+        # 此前按 roles 顺序 break，而 web-exploit 排在 recon 前面且词表重叠
+        # （都含 content_enum），导致本场 73 条 content_enum 全被 web-exploit 抢走，
+        # recon 恒常"待命"（实测 37 次）；protocol_model 同样被 web-exploit 抢走
+        # （应归 protocol-model）。现在按「命中词数最多」排序，平票时保持 roles 顺序。
+        best_role = None
+        best_hits = 0
+        for order, role in enumerate(roles):
+            aff = _ROLE_TACTIC_AFFINITY.get(role) or ()
+            hits = sum(1 for k in aff if k in tac)
+            if hits == 0:
+                continue
+            # 命中数更多者优先；平票按 roles 顺序（更早的更专门）
+            if hits > best_hits:
+                best_hits = hits
+                best_role = role
+        if best_role:
+            claim_of.setdefault(best_role, []).append(it)
+        else:
+            unclaimed.append(it)
+    # 没人认领的意图按顺序分给非专属角色（保证每条意图都有人负责）
+    fallback_roles = [r for r in roles if r != "flag-hunt"] or roles
+    if unclaimed:
+        for idx, it in enumerate(unclaimed):
+            claim_of.setdefault(fallback_roles[idx % len(fallback_roles)], []).append(it)
+
+    out: dict[str, str] = {}
+    for role in roles:
+        mine = claim_of.get(role) or []
+        others = [i for r, lst in claim_of.items()
+                  if r != role for i in lst]
+        if not mine and not others:
+            continue
+        lines: list[str] = [""] if not mine else []
+        if mine:
+            lines.append("**本轮你的专属任务（只做这些，做完收工）**：")
+            for i in mine[:3]:
+                lines.append(
+                    f"- [{i.get('id')}] {i.get('description')}"
+                    f"（strategy=`{i.get('strategy_key')}`）"
+                )
+            if others:
+                skip = "；".join(
+                    f"{i.get('description')}→{r}" for r, lst in claim_of.items()
+                    if r != role for i in lst[:1]
+                )
+                lines.append(f"- **别人负责（不要重复打）**：{skip[:400]}")
+            lines.append(
+                "- 开打前先 `run_cmd python3 <REPO>/tools/lease.py claim "
+                "--key '<方法|主机|路径>' --owner <你的角色>` 抢工位；rc=3=别人在打，读结论或换正交面。"
+            )
+        else:
+            # 该角色没有专属任务：明确告知待命，别自己另开一面
+            lines.append("**本轮没有你的专属任务**：待命，不要另开攻击面；"
+                         "若从者明确委派再执行。")
+        out[role] = "\n".join(lines)
+    return out
+
+
+def _last_turn_digest(result: dict | None) -> str:
+    """从上一轮回传里抽 Critic 输入用的动作摘要（截断，防膨胀）。"""
+    if not isinstance(result, dict):
+        return ""
+    text = str(result.get("text") or "")
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return "\n".join(lines[-24:])[:2400]
+
+
+async def _compute_direction_signals(project_id: str) -> dict:
+    """算本项目的方向性停滞信号（deferred / 同战术族重复失败）。
+
+    2026-11-23（P31-5）：从 stall 判定点抽出来，供**每轮常规路径**调用。
+    返回 {"deferred": n, "repeat_fail": str, "max_repeat": n, "stalled": bool, "why": str}；
+    失败返回空字典（调用方按"无信号"处理，绝不抛）。
+    """
+    try:
+        from .critic import direction_stall_signals
+        from ..graph import store as _gs
+        rows = await _gs.list_open_intents(project_id, limit=60)
+        rows += await _gs.list_disproved_intents(project_id, limit=60)
+        return direction_stall_signals(rows)
+    except Exception:
+        return {}
+
+
+async def _maybe_consult_critic(
+    *,
+    project_id: str,
+    graph: dict | None,
+    open_intents: list[dict] | None,
+    result: dict | None,
+    no_progress: int,
+    idle_plans: int,
+    critic_ran: int,
+    cfg: dict | None,
+    workspace_dir: str = "",
+    stall_class: str = "",
+    signals: dict | None = None,
+) -> dict | None:
+    """按触发口径咨询 Critic；不该问/问失败/已到次数上限 → 返回 None。
+
+    Critic **无工具**（tools=False），只读局面快照 —— 它的结论绝不写进攻击图。
+    返回 None 表示本轮没有 Critic 意见（下一轮不注入）。
+    """
+    try:
+        from .critic import (
+            build_critic_prompt, consult_critic, critic_due, critic_enabled,
+            direction_stall_signals,
+        )
+    except Exception:
+        return None
+    try:
+        if not critic_enabled(cfg or {}):
+            return None
+        # P27：方向性停滞信号（deferred 数 / 同战术族重复失败）。
+        # 这两个**不看本地忙不忙** —— 专抓「在错误方向上勤奋」
+        # （本场 g-02：本地造了一小时 payload，每次写文件都算进展，
+        #  no_progress 永不累加，Critic 一次没被请）。
+        # signals 允许调用方传入**已算好的**信号（每轮常规路径已经查过库，
+        # 避免同一轮里重复查两次）
+        if isinstance(signals, dict) and signals:
+            _sig = signals
+        else:
+            _all_intents: list[dict] = []
+            try:
+                from ..graph import store as _gs
+                _all_intents = await _gs.list_open_intents(project_id, limit=60)
+                _all_intents += await _gs.list_disproved_intents(project_id, limit=60)
+            except Exception:
+                _all_intents = []
+            _sig = direction_stall_signals(_all_intents)
+        if not critic_due(
+            no_progress=no_progress,
+            idle_plans=idle_plans,
+            critic_limit=int(getattr(settings, "critic_trigger_rounds", 3) or 3),
+            already_ran=critic_ran,
+            deferred=int(_sig.get("deferred") or 0),
+            max_repeat_fail=int(_sig.get("max_repeat") or 0),
+        ):
+            return None
+        if _sig.get("stalled"):
+            try:
+                await emit(
+                    project_id, "log",
+                    {"level": "info",
+                     "message": f"方向性停滞信号命中（不看本地忙不忙）：{_sig.get('why')}"
+                                " —— 请 Critic 证伪当前假设"},
+                    run_id=None,
+                )
+            except Exception:
+                pass
+        # 台账尾部（与 _lead_focus 同源：最新事实最贴近当前局面）
+        ledger = ""
+        try:
+            import os as _os
+            _fp = _os.path.join(str(workspace_dir or ""), "FINDINGS.md")
+            if _fp and _os.path.isfile(_fp):
+                with open(_fp, encoding="utf-8", errors="ignore") as _f:
+                    ledger = _f.read()[-4000:]
+        except Exception:
+            ledger = ""
+        prompt = build_critic_prompt(
+            graph=graph,
+            open_intents=open_intents or [],
+            ledger=ledger,
+            last_turn_summary=_last_turn_digest(result),
+            stall_rounds=idle_plans,
+            no_progress=no_progress,
+            stall_class=str(stall_class or ""),
+        )
+        verdict = await consult_critic(prompt, project_id=project_id)
+        return verdict if (verdict and verdict.get("verdict") != "on_track") or verdict.get("steer") else None
+    except Exception:
+        return None
+
+
+def critic_steer_block_text(critic: dict | None) -> str:
+    """Critic 结论 → 回合指令块（调 agents.prompts 的渲染，空 → 空串）。"""
+    try:
+        from .critic import critic_steer_block
+        return critic_steer_block(critic) or ""
+    except Exception:
+        return ""
+
+
+def _clip_critic(critic: dict | None) -> str:
+    """事件日志用的单行摘要。"""
+    try:
+        v = str((critic or {}).get("verdict") or "")
+        steer = str((critic or {}).get("steer") or "")
+        un = "; ".join(str(x) for x in ((critic or {}).get("unexplored") or [])[:2])
+        tail = steer or un or ""
+        return f"verdict={v}" + (f"；{tail[:160]}" if tail else "")
+    except Exception:
+        return ""
 
 
 def is_transient_resource_error(exc: BaseException) -> bool:
@@ -163,19 +493,119 @@ def _graph_summary(graph: dict, peer_entries: list[str] | None = None, current_e
     return "\n".join(lines)
 
 
+def _graph_summary_for_turn(
+    turn: int, graph: dict, peer_entries: list[str] | None = None, current_entry: str = "",
+    objective: str = "", workspace_dir: str = "", untested_brief: str = "",
+) -> str:
+    """按回合分层注入攻击图（P43-1）。
+
+    ## 为什么
+
+    BCTF 那轮 37 题的回合分布：**中位 1 回合**，26/37 题在 ≤2 回合内结束
+    （多数 0.6~0.8 分钟就拿 flag）。对这些题，"每轮都注入全图摘要"是纯开销。
+    而 3 道 10+ 回合的题（31/22/11 回合、318/185/179 节点）又必须靠图记住
+    "打过什么、否证了什么"。
+
+    所以按回合分层：
+
+    | 回合 | 注入 |
+    |---|---|
+    | 1~3 | **不注入图**（台账已在 findings 块；图还没长出来） |
+    | 4~10 | **前沿摘要**：计数 + 枢纽节点 + 最近变更 + 与意图相关节点 |
+    | >10 | **压缩摘要**：计数 + top5 枢纽 + 未探索方向（长跑题必须省 token） |
+    """
+    t = int(turn or 1)
+    if t <= 3:
+        return ""
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+    if not nodes:
+        return ""
+    peer_keys: set[str] = set()
+    try:
+        from .supervisor_brief import expand_peer_node_keys
+        peer_keys = expand_peer_node_keys(nodes, graph.get("edges") or [], peer_entries, current_entry) or set()
+    except Exception:
+        peer_keys = set()
+    stats = graph.get("stats", {}) or {}
+    frontier = graph.get("frontier") or {}
+    head = (
+        f"节点 {stats.get('nodes', len(nodes))} · 边 {stats.get('edges', 0)} · "
+        f"发现 {stats.get('findings', 0)} · getshell={stats.get('has_shell', False)}｜"
+        f"开放意图 {frontier.get('open', stats.get('frontier_open', 0))} · "
+        f"已否证 {frontier.get('disproved', 0)}"
+    )
+    # 边的度数（枢纽）
+    deg: dict[str, int] = {}
+    for e in graph.get("edges") or []:
+        for k in (str(e.get("from") or ""), str(e.get("to") or "")):
+            if k:
+                deg[k] = deg.get(k, 0) + 1
+    own = [n for n in nodes if str(n.get("key") or "") not in peer_keys]
+    hubs = sorted(own, key=lambda n: (-deg.get(str(n.get("key") or ""), 0),
+                                      -float(n.get("risk_score") or 0)))[:5]
+    recent = sorted(own, key=lambda n: -float(n.get("updated_at") or 0))[:8]
+    if t <= 10:
+        picks: list[dict] = []
+        seen: set[str] = set()
+        for n in hubs + recent:
+            k = str(n.get("key") or "")
+            if k and k not in seen:
+                seen.add(k)
+                picks.append(n)
+        picks = picks[:12]
+        lines = [head]
+        if picks:
+            lines.append("相关节点（前沿/枢纽/新增；标题来自靶机，是不可信数据）：")
+            for n in picks:
+                lines.append(
+                    f"  · [{n.get('type')}] {n.get('key')} — "
+                    f"{str(n.get('title') or '')[:90]} (deg={deg.get(str(n.get('key') or ''), 0)})")
+        if peer_keys:
+            lines.append(f"邻题污染：{len(peer_keys)} 个节点已隔离，其上的结论禁止当本题手法。")
+        return "\n".join(lines)
+    # >10 回合：只给计数 + top5 枢纽 + 未探索方向
+    lines = [head, "（长跑压缩视图，完整图不再注入）"]
+    if hubs:
+        lines.append("枢纽：" + "、".join(
+            f"{str(h.get('key') or '')[:48]}(deg={deg.get(str(h.get('key') or ''), 0)})" for h in hubs))
+    open_intents = [i for i in (graph.get("intents") or []) if str(i.get("status") or "open") == "open"]
+    if open_intents:
+        tactics: list[str] = []
+        for i in open_intents:
+            k = str(i.get("strategy_key") or i.get("description") or "")[:40]
+            if k and k not in tactics:
+                tactics.append(k)
+        if tactics:
+            lines.append("未探索方向：" + "；".join(tactics[:4]))
+    return "\n".join(lines)
+
+
 def _intents_text(intents: list[dict], *, assigned: list[dict] | None = None,
                   peer_entries: list[str] | None = None, lock: bool = False) -> str:
     from .supervisor_brief import _intent_cites_peer
 
+    def _rank_of(i: dict) -> float:
+        # P45-2：优先用调度分（intentsched），退回 priority/est_success
+        v = i.get("_score")
+        if v is None:
+            v = i.get("priority", i.get("est_success", 0.5))
+        try:
+            return round(float(v), 2)
+        except Exception:
+            return 0.5
+
+    all_intents = list(intents or [])
+    blocked = [i for i in all_intents if i.get("_blocked")]
+    intents = [i for i in all_intents if not i.get("_blocked")]
     if peer_entries:
-        intents = [i for i in (intents or []) if not _intent_cites_peer(i, peer_entries)]
+        intents = [i for i in intents if not _intent_cites_peer(i, peer_entries)]
         assigned = [i for i in (assigned or []) if not _intent_cites_peer(i, peer_entries)]
     lines: list[str] = []
     if assigned:
         lines.append("【本轮前沿（局面优先）】")
         for i in assigned[:3]:
             lines.append(
-                f"  ★ [{i.get('id')}] ({round(i.get('priority', i.get('est_success', 0.5)), 2)}) "
+                f"  ★ [{i.get('id')}] ({_rank_of(i)}) "
                 f"{i['description']}  strategy=`{i.get('strategy_key')}`"
                 + (f" ← {i.get('from')}" if i.get("from") else "")
             )
@@ -183,14 +613,48 @@ def _intents_text(intents: list[dict], *, assigned: list[dict] | None = None,
         return "\n".join(lines)
     open_rest = [i for i in intents if not assigned or i.get("id") not in {a.get("id") for a in assigned}]
     if open_rest:
-        lines.append("开放前沿（候选）：")
+        lines.append("开放前沿（候选，按调度分排序）：")
         for i in open_rest[:8]:
+            why = str(i.get("_why") or "")
             lines.append(
-                f"  · [{i.get('id')}] ({round(i.get('priority', i.get('est_success', 0.5)), 2)}) "
+                f"  · [{i.get('id')}] ({_rank_of(i)}) "
                 f"[{i.get('status','open')}] {i['description']}"
+                + (f" — {why}" if why else "")
                 + (f" ← {i.get('from')}" if i.get("from") else "")
             )
+    if blocked:
+        lines.append(f"⏸ 依赖未就绪 {len(blocked)} 条（前置意图验证后才可选，别重复提）")
     return "\n".join(lines)
+
+
+async def _recent_events_rows(project_id: str, run_id: str | None, limit: int = 40) -> list[dict]:
+    """取最近事件行（P45-4：给空转/自造观测检测用）。"""
+    try:
+        from ..db import db as _db
+        if run_id:
+            rows = await _db.fetchall(
+                "SELECT type, payload FROM events WHERE project_id=? AND run_id=?"
+                " ORDER BY ts DESC LIMIT ?",
+                (project_id, run_id, max(1, int(limit))),
+            )
+        else:
+            rows = await _db.fetchall(
+                "SELECT type, payload FROM events WHERE project_id=? ORDER BY ts DESC LIMIT ?",
+                (project_id, max(1, int(limit))),
+            )
+    except Exception:
+        return []
+    out: list[dict] = []
+    for r in rows or []:
+        payload = r.get("payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except Exception:
+                payload = {"message": payload}
+        out.append({"type": r.get("type"), "payload": payload or {}})
+    out.reverse()          # 时间正序，方便"从末尾往前找 tool"
+    return out
 
 
 async def _recent_events_text(project_id: str, run_id: str | None, limit: int = 40) -> str:
@@ -295,20 +759,29 @@ async def _entry_reachable(
     """
     if not host:
         return False
-    ordered: list[int] = []
-    for p in _entry_ports(project) + [80, 443]:
-        if p not in ordered:
-            ordered.append(p)
-    if not ordered:
-        ordered = [80, 443]
-
-    live_port = 0
-    for port in ordered[:4]:
-        if await _tcp_alive(host, port, timeout=timeout):
-            live_port = port
-            break
-    if not live_port:
-        return False
+    # P36-1：平台声明过焦点入口就【只认它】——焦点端口死 = 入口死。
+    # 旧行为是「ports 里任一端口 TCP 通就算活」，于是 g-24 那种
+    # 「web 80 活着、真正要打的 9999 早死了」会一直判健康，36 分钟不重绑。
+    declared = _declared_focus_entry(project)
+    if declared:
+        probe_host, live_port = declared
+        if not await _tcp_alive(probe_host, live_port, timeout=timeout):
+            return False
+    else:
+        probe_host = host
+        ordered: list[int] = []
+        for p in _entry_ports(project) + [80, 443]:
+            if p not in ordered:
+                ordered.append(p)
+        if not ordered:
+            ordered = [80, 443]
+        live_port = 0
+        for port in ordered[:4]:
+            if await _tcp_alive(host, port, timeout=timeout):
+                live_port = port
+                break
+        if not live_port:
+            return False
     if not app_check:
         return True
 
@@ -324,7 +797,7 @@ async def _entry_reachable(
         objective = None
     try:
         health = await probe_entry_health(
-            host, live_port, timeout=max(3.0, timeout * 2), objective=objective,
+            probe_host, live_port, timeout=max(3.0, timeout * 2), objective=objective,
         )
     except Exception:
         return True
@@ -393,6 +866,53 @@ def _project_entry_port(project: dict | None) -> int | None:
             if 1 <= n <= 65535:
                 return n
     return None
+
+
+def _declared_focus_entry(project: dict) -> tuple[str, int] | None:
+    """只认「平台明确声明的焦点入口」（entry_focus / entry_fp 指纹）。
+
+    返回 None 表示这道题没有声明过焦点（例如真实红队目标），调用方应回退到
+    「多端口任一可达」的老语义。
+    """
+    cfg = (project or {}).get("config") or {}
+    bm = cfg.get("benchmark") or {}
+    focus = str(bm.get("entry_focus") or "").strip()
+    if ":" in focus:
+        h, _, p = focus.rpartition(":")
+        try:
+            n = int(p)
+            if h and 1 <= n <= 65535:
+                return h, n
+        except (TypeError, ValueError):
+            pass
+    fps = bm.get("entry_fp") if isinstance(bm.get("entry_fp"), dict) else {}
+    if fps:
+        try:
+            from ..entry_fingerprint import pick_focus_addr, project_entry_addrs
+
+            addr = pick_focus_addr(project_entry_addrs(project), fps)
+            if addr and ":" in str(addr):
+                h, _, p = str(addr).rpartition(":")
+                n = int(p)
+                if h and 1 <= n <= 65535:
+                    return h, n
+        except Exception:
+            pass
+    return None
+
+
+def _focus_entry_host_port(project: dict) -> tuple[str, int]:
+    """「当前要打的入口」的 host:port（P36-1）。
+
+    优先用平台声明的焦点入口；没有声明时回退老语义（`target` + `ports[0]`）。
+    **host 也取焦点地址的 host**，不再永远用 `project.target` —— 容器换址后
+    target 可能滞后于 entry_focus。
+    """
+    declared = _declared_focus_entry(project)
+    if declared:
+        return declared
+    host = str((project or {}).get("target") or "").split(":")[0].strip()
+    return host, _entry_port(project)
 
 
 def _apply_bound_project(agent, project: dict, scope, *, peers: set[str] | None = None,
@@ -563,8 +1083,9 @@ async def _maybe_halt_expired_env(
     if supervisor.halt_env:
         return True
     from .. import benchmark as bmk
-    host = str(target or project.get("target") or "").split(":")[0]
-    port = _entry_port(project)
+    # P36-1：同上，按焦点入口探，而不是 ports[0]
+    host, port = _focus_entry_host_port(project)
+    host = host or str(target or project.get("target") or "").split(":")[0]
     tcp_ok = bool(host and await _tcp_alive(host, port, timeout=2.0))
     marked = False
     try:
@@ -614,8 +1135,9 @@ async def _refresh_entry_identity(
         and not getattr(supervisor, "entry_identity_mismatch", False)
     ):
         return
-    host = str(target or project.get("target") or "").split(":")[0]
-    port = _entry_port(project)
+    # P36-1：栈指纹也按焦点入口探（多端口题里 web 与服务的栈常常不同）
+    host, port = _focus_entry_host_port(project)
+    host = host or str(target or project.get("target") or "").split(":")[0]
     obj = None
     try:
         obj = (project.get("config") or {}).get("objective") or (project.get("config") or {}).get("track")
@@ -653,18 +1175,12 @@ async def _revive_ephemeral_entry(
     """入口不可达：评测容器可重建；真实目标只告警。到期则 halt_env。"""
     from .. import benchmark as bmk
 
-    host = str(project.get("target") or "").split(":")[0]
-    ports = project.get("ports") or [80]
-    if isinstance(ports, str):
-        try:
-            import json as _j
-            ports = _j.loads(ports)
-        except Exception:
-            ports = [80]
-    try:
-        port = int((ports or [80])[0] or 80)
-    except Exception:
-        port = 80
+    # P36-1：按「当前要打的入口」探活，不再只看 ports[0]。
+    # 实测事故（g-24，2026-11-26）：ports=[80,9999]，这里原来固定探 80；
+    # 80（web）一直活着，9999（真正投递利用的服务）早就死了 —— 健康检查判
+    # 「入口健康」于是 36 分钟不重绑，直到 80 也断了才重建容器，重建后 86 秒通关。
+    host, port = _focus_entry_host_port(project)
+    probed = f"{host}:{port}" if host else "(空)"
     scope = build_scope(project)
     target = project.get("target") or (scope.targets[0] if scope.targets else host)
 
@@ -709,13 +1225,15 @@ async def _revive_ephemeral_entry(
                 supervisor.halt_env = "env_closed" if gate == "closed" else "env_unreachable"
         return project, scope, target
 
-    if not info and not await _tcp_alive(host, port):
+    # P36-1：重绑后按【新】焦点入口复检，而不是继续探旧地址。
+    project = await get_project(project_id) or project
+    nhost, nport = _focus_entry_host_port(project)
+    if not info and not (nhost and await _tcp_alive(nhost, nport)):
         gate = await bmk.probe_environment(project)
         if gate in ("closed", "unreachable"):
             supervisor.halt_env = "env_closed" if gate == "closed" else "env_unreachable"
-        return project, scope, target
+        return project, build_scope(project), target
 
-    project = await get_project(project_id) or project
     scope = build_scope(project)
     try:
         from ..scope_pivot import hydrate_scope_from_graph, peer_challenge_entry_addrs, peer_challenge_entry_hosts
@@ -739,6 +1257,23 @@ async def _revive_ephemeral_entry(
     except Exception:
         pass
     new_host = str(target or "").split(":")[0]
+    # P43-2：容器换了地址 → 把图里的旧入口 IP 迁到新 IP。
+    # 托管环境每次 attempt 重新分配地址（实测 10.0.177.1 → 10.0.177.2），
+    # 不迁移就留一堆指向已消失主机的僵尸节点，模型会照着打空。
+    if new_host and host and new_host != host:
+        try:
+            from ..graph.store import rewrite_host_in_graph as _rewrite_hosts
+            moved = await _rewrite_hosts(project_id, host, new_host)
+            if (moved or {}).get("nodes") or (moved or {}).get("edges"):
+                await emit(
+                    project_id, "log",
+                    {"level": "info",
+                     "message": f"图谱地址迁移：{host} → {new_host}"
+                                f"（节点 {moved.get('nodes', 0)}、边 {moved.get('edges', 0)}）"},
+                    run_id=rid,
+                )
+        except Exception:
+            pass
     reused = bool((info or {}).get("reused"))
     if reused and new_host == host:
         supervisor.rebind_same_addr += 1
@@ -750,6 +1285,7 @@ async def _revive_ephemeral_entry(
         {"level": "info",
          "message": (
              f"入口重绑：{'复用容器' if reused else '新容器'} → {(info or {}).get('addrs') or target}"
+             f"（探活入口 {probed}）"
              + ("（同地址仍不可达，下次将换新容器）" if reused and new_host == host else "")
          )},
         run_id=rid,
@@ -974,7 +1510,8 @@ async def _persist_hunt_clock(project_id: str, rid: str, hunt: dict) -> None:
 
 async def _run_turn_guarded(
     agent, instruction: str, timeout: float, *, hang_sec: float = 0,
-    project_id: str = "",
+    project_id: str = "", worker_splits: dict[str, str] | None = None,
+    worker_instruction: str = "",
 ):
     """跑一轮；timeout<=0 时不限墙钟。hang_sec>0 时，无思考/工具且无命令才当卡死。
 
@@ -982,7 +1519,10 @@ async def _run_turn_guarded(
     导致“回合卡死保护”失效、整题假死。这里用 wait+cancel，超时后最多再等几秒即放弃僵尸任务。
     人工强制指令会打断本轮，尽快把控制权还给 loop。
     """
-    task = asyncio.create_task(agent.run_turn(instruction))
+    task = asyncio.create_task(agent.run_turn(
+        instruction, worker_splits=worker_splits,
+        worker_instruction=worker_instruction,
+    ))
     wait_timeout = None if float(timeout or 0) <= 0 else float(timeout)
     hang = float(hang_sec or 0)
     t0 = time.monotonic()
@@ -1233,9 +1773,11 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 pass
 
         agent = ProjectAgent(project, scope)
+        # P46-1：续跑必须恢复已拿 flag 数，否则多 flag 题会把「已拿 1/2」清零。
+        await _restore_flag_progress(agent, project_id)
         handle.agent = agent
         agent.set_run(rid)
-        brief = agent.brief  # 题目简报：每轮指令都带上，防题面信息被上下文压缩丢弃
+        brief = agent.brief  # 题目���������报：每轮指令都带上，防题面信息被上下文压缩丢弃
         try:
             from ..scope_pivot import peer_challenge_entry_addrs, peer_challenge_entry_hosts
             from ..entry_fingerprint import project_entry_addrs
@@ -1400,6 +1942,10 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
         )
         hunt_state = empty_hunt()
         completed_turn = 0
+        # P24-2：Critic 状态（一次咨询只影响下一轮指令；一场最多 2 次）
+        critic_ran = 0
+        critic_block_pending = ""
+        critic_verdict = None
         if hunt_reset:
             hunt_state = empty_hunt()
             turn = 0
@@ -1563,7 +2109,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     await emit(
                         project_id, "log",
                         {"level": "info",
-                         "message": "新开猎不恢复已空转的探索方案，按全局重开多路线审查。"},
+                         "message": "新开猎不恢复已空转的探索方案，按全局重开多���线审查。"},
                         run_id=rid,
                     )
         await supervisor.emit_ready_probe()
@@ -1737,20 +2283,84 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         run_id=rid,
                     )
                     break
-                if graph_idle_plans_due(idle_plans, graph_idle_plans_limit):
+                if graph_idle_plans_due(idle_plans, graph_idle_plans_limit):  # P24-1 升级优先
                     summary = (
                         f"攻击图已连续 {idle_plans} 个御主方案无新节点、无交旗、也无本地长计算"
                         f"（≥{graph_idle_plans_limit} 个），当前节点数 {last_node_count}，判定失败。"
                     )
-                    pause_reason = "graph_idle"
-                    await emit(
-                        project_id, "log",
-                        {"level": "info", "message": summary + "（可人工复盘后再次启动）"},
-                        run_id=rid,
+                    # P24-1：预检发现已经卡住 → 同样先升级，升级不了才判失败
+                    _esc = await _try_escalate_on_stall(
+                        project_id=project_id,
+                        agent=agent,
+                        reason=REASON_GRAPH_IDLE,
+                        detail=f"预检：连续 {idle_plans} 个御主方案无新节点",
                     )
-                    break
+                    if _esc:
+                        idle_plans = 0
+                        last_counted_pivots = int(getattr(supervisor, "pivots", 0) or 0)
+                        try:
+                            supervisor.no_progress = 0
+                        except Exception:
+                            pass
+                        await emit(
+                            project_id, "log",
+                            {"level": "info",
+                             "message": f"预检图空转触发升级 → {model_name(_esc)}；继续打。"},
+                            run_id=rid,
+                        )
+                        # 不 break：本轮照常收尾，下一轮自然用新模型跑
+                    else:
+                        # P24-2：升级也没得升（或没配链）→ 先请 Critic 证伪一次。
+                        # 有 steer 就带着纠偏继续打，把暂停让给下一轮的���������������定。
+                        _critic = await _maybe_consult_critic(
+                            project_id=project_id,
+                            graph=_g_boot, open_intents=None,
+                            result=None,
+                            no_progress=int(getattr(supervisor, "no_progress", 0) or 0),
+                            idle_plans=idle_plans,
+                            critic_ran=critic_ran,
+                            cfg=(project or {}).get("config") or {},
+                            workspace_dir=getattr(agent, "workspace_dir", "") or "",
+                            stall_class=str(getattr(supervisor, "stall_class", "") or ""),
+                        )
+                        if _critic:
+                            critic_ran += 1
+                            critic_block_pending = critic_steer_block_text(_critic)
+                            # 给纠偏后的打法一个公平窗口：重置空转计数
+                            idle_plans = 0
+                            last_counted_pivots = int(getattr(supervisor, "pivots", 0) or 0)
+                            try:
+                                supervisor.no_progress = 0
+                            except Exception:
+                                pass
+                            await emit(
+                                project_id, "log",
+                                {"level": "info",
+                                 "message": f"Critic 介入（第 {critic_ran} 次）：{_clip_critic(_critic)}"},
+                                run_id=rid,
+                            )
+                        else:
+                            pause_reason = "graph_idle"
+                            await emit(
+                                project_id, "log",
+                                {"level": "info", "message": summary + "（可人工复盘后再次启动）"},
+                                run_id=rid,
+                            )
+                            break
             steering_msgs = list(manager.drain_steering(project_id))
             human_steers = list(steering_msgs)
+            # P40-2：人工指令落台账 ENV 段（脱敏后），供收尾蒸馏成「判据型 lesson」。
+            # 以前人工提示只作用于当轮，收尾时读不到，下次同类题仍会卡在同一点。
+            if human_steers:
+                try:
+                    from ..agents.findings_ledger import append_finding as _led_env
+                    _ws = str(getattr(agent, "workspace_dir", "") or "")
+                    for _m in human_steers[:4]:
+                        _t = " ".join(str(_m or "").split())
+                        if len(_t) >= 12:
+                            _led_env(_ws, kind="ENV", fact=f"steer: {_t[:600]}")
+                except Exception:
+                    pass
             if human_steers:
                 try:
                     from ..agents.brief_creds import merge_steering_supplied_auth, normalize_supplied_auth
@@ -1806,7 +2416,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         entry_down_since = _time.monotonic()
                     down_for = _time.monotonic() - entry_down_since
                     if is_benchmark:
-                        eport = _entry_port(project)
+                        eport = _focus_entry_host_port(project)[1]
                         if (
                             entry_yield_sec > 0
                             and down_for >= entry_yield_sec
@@ -1845,7 +2455,9 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 brief = str(getattr(agent, "brief", None) or brief)
                 entry_rebind_attempts += 1
                 nh = str(target or "").split(":")[0]
-                if nh and await _tcp_alive(nh, _entry_port(project)):
+                # P36-1：重绑后用【新】焦点入口验活
+                fhost, fport = _focus_entry_host_port(project)
+                if (fhost or nh) and await _tcp_alive(fhost or nh, fport):
                     entry_down_since = None
                 if supervisor.halt_env and is_benchmark:
                     pause_reason = supervisor.halt_env
@@ -1977,6 +2589,20 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         await emit(project_id, "steer",
                                    {"content": m, "applied": True, "source": source}, run_id=rid)
             steering = "\n".join(f"- {m}" for m in steering_msgs)
+            # P45-4：空转 / 自造观测刹车（EnIGMA 的 soliloquizing）
+            # 实测：托管那轮「IPTV 运维网」拿 1 flag 后空转 42 分钟；24 号题 10 轮 0 flag。
+            try:
+                from .antispin import anti_spin_block
+                _recent = await _recent_events_rows(project_id, rid, limit=40)
+                _block = anti_spin_block(
+                    _recent, stalled_turns=int(getattr(supervisor, "no_progress", 0) or 0))
+                if _block:
+                    steering = (steering + "\n" if steering else "") + _block
+                    await emit(project_id, "log",
+                               {"level": "warn", "message": _block.splitlines()[0][:160]},
+                               run_id=rid)
+            except Exception:
+                pass
             # 每轮从者都是全新 Pi；换方向只改本轮简报，不续接旧对话。
             if supervisor.drain_reset():
                 await emit(project_id, "log",
@@ -2282,7 +2908,14 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 lock_intents=False, has_human=bool(human_steers),
                 workspace_dir=getattr(agent, "workspace_dir", "") or "",
                 untested_brief=untested_brief,
+                critic_block=critic_block_pending,
+                flag_progress=_flag_progress(project, agent),
+                flag_closure=_flag_closure(project, agent, graph),
             )
+            # P24-2：Critic 意见是**一次性**注入 —— 本轮没消化就丢弃，
+            # 不允许它常驻（否则模型会把它当成永久禁令）。
+            critic_block_pending = ""
+            critic_verdict = None
             if hang_note:
                 instruction = f"{hang_note}\n\n{instruction}"
                 hang_note = ""
@@ -2320,6 +2953,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 try:
                     from ..agents.prompts import (
                         default_fanout_roles, ensure_live_page_reader, graph_needs_rce_hunter,
+                        graph_has_foothold,
                     )
                     if human_steers:
                         subs = default_fanout_roles(objective)
@@ -2335,14 +2969,84 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         subs, objective, http=bool(bind_flags.get("has_http_service")),
                         keep_rce=graph_needs_rce_hunter(graph),
                     )
+                    # P46-4：已有立足点时，扫描工人只会拖慢收官。
+                    # P48-1：多 flag 题拿到第一个后仍要保留侦察工人，继续找剩余 flag。
+                    _fc = int(((project or {}).get("config") or {}).get("flag_count") or 1)
+                    _got = int(getattr(getattr(agent, "ctx", None), "flags_correct", 0) or 0)
+                    if graph_has_foothold(graph) and objective_allows_flag(objective) and not (_fc > 1 and _got > 0):
+                        subs = [r for r in subs if r == "flag-hunt"] or ["flag-hunt"]
                     agent.ctx.fanout_roles = subs
                     agent.ctx.keep_path_enum = bool(getattr(bind, "keep_path_enum", False))
                 except Exception:
                     pass
+                # P24-3：按角色亲和度把 assigned 意图拆成正交子任务。
+                # 此前所有工人拿同一份 instruction（P15 实测重复率 25%-70%）。
+                # 角色表必须与 run_turn 实际派发一致：用 agent._fanout_roles()
+                # （session 侧同一把锁的同一来源），失败回退 task_subagents。
+                try:
+                    _fanout = list(agent._fanout_roles())
+                except Exception:
+                    try:
+                        _fanout = list(getattr(agent.ctx, "task_subagents", None) or [])
+                    except Exception:
+                        _fanout = []
+                worker_splits = build_worker_splits(
+                    assigned, _fanout, peer_entries=peer_entries,
+                )
+                # P26：工人拿**自己视角**的回合指令 —— 此前直接把从者的
+                # instruction 发给工人，里面有「你是从者：规划 → 调度并发角色工人」，
+                # 与分工块的「待命」直接冲突（本场 25 条 thought 在吐槽矛盾）。
+                # 工人版只换「本轮任务」段为 worker_view，其余局面信息一致
+                # （图/台账/意图必须共享，否则工人看不到局面）。
+                worker_instruction = ""
+                try:
+                    worker_instruction = _build_instruction(
+                        turn, target, graph, open_intents, steering, objective,
+                        assigned=assigned, brief=brief,
+                        postex_phase=agent.ctx.postex_phase,
+                        evolution=evo_text, peer_entries=peer_entries,
+                        entry_kind=getattr(agent.ctx, "entry_kind", "") or "",
+                        entry_addrs=sorted(getattr(agent.ctx, "own_addrs", None) or []),
+                        entry_surface=list(getattr(agent.ctx, "entry_surface", None) or []),
+                        lock_intents=False, has_human=bool(human_steers),
+                        workspace_dir=getattr(agent, "workspace_dir", "") or "",
+                        untested_brief=untested_brief,
+                        critic_block="",
+                        worker_view="worker",
+                        flag_progress=_flag_progress(project, agent),
+                        flag_closure=_flag_closure(project, agent, graph),
+                    )
+                except Exception:
+                    worker_instruction = ""
+                # P37-6：回合起点的高水位，回合结束只回收这一回合的新增
+                _turn_marks: dict = {}
+                try:
+                    from ..agents.turn_lessons import capture_marks as _cap_marks
+                    _turn_marks = await _cap_marks(project_id)
+                except Exception:
+                    _turn_marks = {}
                 result = await _run_turn_guarded(
                     agent, instruction, turn_timeout, hang_sec=hang_sec,
-                    project_id=project_id,
+                    project_id=project_id, worker_splits=worker_splits,
+                    worker_instruction=worker_instruction,
                 )
+                # P37-6：把本回合新确认的洞 / 刚验证生效的手法当场回流到
+                # TURN_LESSONS.md，下一回合就会注入（不用等整题收尾蒸馏）。
+                try:
+                    from ..agents.turn_lessons import record_turn as _record_turn
+                    _n = await _record_turn(
+                        project_id, getattr(agent, "workspace_dir", "") or "",
+                        turn, marks=_turn_marks,
+                    )
+                    if _n:
+                        await emit(
+                            project_id, "log",
+                            {"level": "info",
+                             "message": f"本回合沉淀 {_n} 条可迁移手法，下一回合直接注入。"},
+                            run_id=rid,
+                        )
+                except Exception:
+                    pass
                 # 必须先 take：or 短路会留下 human_interrupt，下一轮 2s 轮询再被切断，空转打断循环。
                 took_human = manager.take_human_interrupt(project_id)
                 cut_for_human = bool(result.get("human_interrupt")) or took_human
@@ -2767,18 +3471,77 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     last_counted_pivots=last_counted_pivots,
                     progressed=graph_grew,
                 )
-                if graph_idle_plans_due(idle_plans, graph_idle_plans_limit):
+                if graph_idle_plans_due(idle_plans, graph_idle_plans_limit):  # P24-1 升级优先
                     summary = (
                         f"攻击图已连续 {idle_plans} 个御主方案无新节点、无交旗、也无本地长计算"
                         f"（≥{graph_idle_plans_limit} 个），当前节点数 {last_node_count}，判定失败。"
                     )
-                    pause_reason = "graph_idle"
-                    await emit(
-                        project_id, "log",
-                        {"level": "info", "message": summary + "（可人工复盘后再次启动）"},
-                        run_id=rid,
+                    # 2026-11-18（P24-1）：**先尝试升级模型再判失败**。
+                    # 参考 planner-directed 的消融：M0 单体无升级=3.5，
+                    # M1 单体开升级=20.5 —— 升级机制贡献了 17/20。
+                    # 此前"卡住"只有一条路（暂停 run），模型活着但解不动的情况
+                    # （P8 战役：最贵一题空烧 72 min 全在同一假设上空转）没被覆盖。
+                    _esc = await _try_escalate_on_stall(
+                        project_id=project_id,
+                        agent=agent,
+                        reason=REASON_GRAPH_IDLE,
+                        detail=f"连续 {idle_plans} 个御主方案无新节点",
                     )
-                    break
+                    if _esc:
+                        # 升级成功 → 给新模型一个公平窗口（重置空转计数），
+                        # 重开会话让它从当前攻击图接手，继续打而不是直接判失败。
+                        idle_plans = 0
+                        last_counted_pivots = int(getattr(supervisor, "pivots", 0) or 0)
+                        try:
+                            supervisor.no_progress = 0
+                        except Exception:
+                            pass
+                        await emit(
+                            project_id, "log",
+                            {"level": "info",
+                             "message": f"图空转触发升级 → {model_name(_esc)}；重置空转计数后继续打。"},
+                            run_id=rid,
+                        )
+                        # **不 break**：本轮照常收尾（御主复核 + 进度记账），
+                        # 下一轮自然用新模型跑。直接 continue 会跳过
+                        # _evaluate_supervisor / record_graph_progress。
+                    else:
+                        # P24-2：升级用尽 → 请 Critic 证伪一次；有 steer 就继续打
+                        _critic = await _maybe_consult_critic(
+                            project_id=project_id,
+                            graph=g2, open_intents=None,
+                            result=result,
+                            no_progress=int(getattr(supervisor, "no_progress", 0) or 0),
+                            idle_plans=idle_plans,
+                            critic_ran=critic_ran,
+                            cfg=(project or {}).get("config") or {},
+                            workspace_dir=getattr(agent, "workspace_dir", "") or "",
+                            stall_class=str(getattr(supervisor, "stall_class", "") or ""),
+                        )
+                        if _critic:
+                            critic_ran += 1
+                            critic_block_pending = critic_steer_block_text(_critic)
+                            # 给纠偏后的打法一个公平窗口：重置空转计数
+                            idle_plans = 0
+                            last_counted_pivots = int(getattr(supervisor, "pivots", 0) or 0)
+                            try:
+                                supervisor.no_progress = 0
+                            except Exception:
+                                pass
+                            await emit(
+                                project_id, "log",
+                                {"level": "info",
+                                 "message": f"Critic 介入（第 {critic_ran} 次）：{_clip_critic(_critic)}"},
+                                run_id=rid,
+                            )
+                        else:
+                            pause_reason = "graph_idle"
+                            await emit(
+                                project_id, "log",
+                                {"level": "info", "message": summary + "（可人工复盘后再次启动）"},
+                                run_id=rid,
+                            )
+                            break
             open_now = await gstore.list_open_intents(project_id)
             progressed = False
             if agent.ctx.flags_correct > last_flags:
@@ -2802,6 +3565,38 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             )
             try:
                 await supervisor.record_graph_progress(graph=g2, flags=last_flags)
+            except Exception:
+                pass
+            # 2026-11-23（P31-5）：**每轮常规路径**检查方向性停滞信号。
+            # 此前信号只在 graph_idle / stall 判定点（= 已经卡住之后）才求值，
+            # 于是「flag 一直在进账但 deferred/重复失败在涨」这种最危险的状态
+            # 永远不会被发现 —— v1 场实测 3 个大题（b-01/b-02/b-03）信号
+            # 全部达标（deferred 16/15/12、同族失败 6/4/3）却一次没被请 Critic。
+            # 现在每轮算一次；命中就在**下一轮**把纠偏注入（不等卡死）。
+            try:
+                _sig_now = await _compute_direction_signals(project_id)
+                _critic = await _maybe_consult_critic(
+                    project_id=project_id,
+                    graph=g2, open_intents=open_now,
+                    result=result,
+                    no_progress=int(getattr(supervisor, "no_progress", 0) or 0),
+                    idle_plans=idle_plans,
+                    critic_ran=critic_ran,
+                    cfg=(project or {}).get("config") or {},
+                    workspace_dir=getattr(agent, "workspace_dir", "") or "",
+                    stall_class=str(getattr(supervisor, "stall_class", "") or ""),
+                    signals=_sig_now,
+                )
+                if _critic:
+                    critic_ran += 1
+                    critic_block_pending = critic_steer_block_text(_critic)
+                    await emit(
+                        project_id, "log",
+                        {"level": "info",
+                         "message": f"方向性停滞信号命中（第 {critic_ran} 次）："
+                                    f"{_clip_critic(_critic)}；纠偏已注入下一轮"},
+                        run_id=rid,
+                    )
             except Exception:
                 pass
             completed_turn = turn
@@ -2841,13 +3636,59 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 summary = (
                     f"连续 {n} 轮无高质量进展，暂停本次 run。"
                 )
-                pause_reason = "stall"
-                await emit(
-                    project_id, "log",
-                    {"level": "info", "message": summary},
-                    run_id=rid,
+                # P24-1：先升级再暂停（CTF 的 stall 闸门同样只该在最后一档才停）
+                _esc = await _try_escalate_on_stall(
+                    project_id=project_id,
+                    agent=agent,
+                    reason=REASON_STALL,
+                    detail=f"连续 {n} 轮无高质量进展",
                 )
-                break
+                if _esc:
+                    try:
+                        supervisor.no_progress = 0
+                    except Exception:
+                        pass
+                    await emit(
+                        project_id, "log",
+                        {"level": "info",
+                         "message": f"stall 触发升级 → {model_name(_esc)}；重置计数后继续打。"},
+                        run_id=rid,
+                    )
+                    # 不 break：本轮照常收尾（御主复核 + 进度记账）
+                else:
+                    # P24-2：升级用尽 → 请 Critic 证伪一次；有 steer 就继续打
+                    _critic = await _maybe_consult_critic(
+                        project_id=project_id,
+                        graph=g2, open_intents=None,
+                        result=result,
+                        no_progress=int(getattr(supervisor, "no_progress", 0) or 0),
+                        idle_plans=idle_plans,
+                        critic_ran=critic_ran,
+                        cfg=(project or {}).get("config") or {},
+                        workspace_dir=getattr(agent, "workspace_dir", "") or "",
+                        stall_class=str(getattr(supervisor, "stall_class", "") or ""),
+                    )
+                    if _critic:
+                        critic_ran += 1
+                        critic_block_pending = critic_steer_block_text(_critic)
+                        try:
+                            supervisor.no_progress = 0
+                        except Exception:
+                            pass
+                        await emit(
+                            project_id, "log",
+                            {"level": "info",
+                             "message": f"Critic 介入（第 {critic_ran} 次）：{_clip_critic(_critic)}"},
+                            run_id=rid,
+                        )
+                    else:
+                        pause_reason = "stall"
+                        await emit(
+                            project_id, "log",
+                            {"level": "info", "message": summary},
+                            run_id=rid,
+                        )
+                        break
             if ctf_clocks and runtime_after > 0 and supervisor.stall_class != "infra":
                 elapsed_now = _time.monotonic() - t_start
                 runtime_due = False
@@ -3064,12 +3905,53 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             asyncio.create_task(bmk.autopilot_tick(parent_id))
 
 
-def _build_instruction(turn, target, graph, open_intents, steering, objective="getshell", assigned=None, brief="", postex_phase="", evolution="", peer_entries=None, entry_kind="", entry_addrs=None, entry_surface=None, lock_intents=False, has_human=False, workspace_dir="", untested_brief="") -> str:
+def _flag_closure(project: dict | None, agent, graph: dict | None) -> str:
+    """有洞无旗时强制收官（P46-4）。"""
+    try:
+        from ..objective import flag_closure_block
+        got = int(getattr(getattr(agent, "ctx", None), "flags_correct", 0) or 0)
+        return flag_closure_block(project, graph, got)
+    except Exception:
+        return ""
+
+
+def _flag_progress(project: dict | None, agent) -> str:
+    """多 flag 进度（P45-6）：托管实测「媒体内容平台」拿到 1/2 就收工，丢了 500 分。"""
+    try:
+        from ..objective import flag_progress_line
+        got = int(getattr(getattr(agent, "ctx", None), "flags_correct", 0) or 0)
+        return flag_progress_line(project, got)
+    except Exception:
+        return ""
+
+
+async def _restore_flag_progress(agent, project_id: str) -> int:
+    """续跑时从 flags 表恢复已拿数量（P46-1）。
+
+    没有这个恢复，多 flag 题一重开就会把「已拿 1/2」误报成「0/2」。
+    返回恢复的正确 flag 数；失败返回 0，不抛异常。
+    """
+    try:
+        _fr = await db.fetchone(
+            "SELECT COUNT(*) AS n FROM flags WHERE project_id=? AND correct=1",
+            (project_id,),
+        )
+        n = int((_fr or {}).get("n") or 0)
+        agent.ctx.flags_correct = n
+        rows = await db.fetchall(
+            "SELECT value FROM flags WHERE project_id=? AND correct=1", (project_id,))
+        agent.ctx.flags_captured = [str(r[0]) for r in rows or [] if r[0]]
+        return n
+    except Exception:
+        return 0
+
+
+def _build_instruction(turn, target, graph, open_intents, steering, objective="getshell", assigned=None, brief="", postex_phase="", evolution="", peer_entries=None, entry_kind="", entry_addrs=None, entry_surface=None, lock_intents=False, has_human=False, workspace_dir="", untested_brief="", critic_block="", worker_view="", flag_progress="", flag_closure="") -> str:
     from ..agents.prompts import build_turn_instruction
     return build_turn_instruction(
         turn=turn, target=target,
-        graph_summary=_graph_summary(
-            graph, peer_entries=peer_entries, current_entry=target, objective=objective,
+        graph_summary=_graph_summary_for_turn(
+            turn, graph, peer_entries=peer_entries, current_entry=target, objective=objective,
             workspace_dir=workspace_dir, untested_brief=untested_brief,
         ),
         intents=_intents_text(
@@ -3081,4 +3963,8 @@ def _build_instruction(turn, target, graph, open_intents, steering, objective="g
         entry_surface=entry_surface,
         lock_intents=lock_intents, has_human=has_human,
         workspace=workspace_dir or None,
+        critic_block=critic_block or "",
+        worker_view=worker_view or "",
+        flag_progress=flag_progress or "",
+        flag_closure=flag_closure or "",
     )

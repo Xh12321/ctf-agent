@@ -343,6 +343,20 @@ class AgentContext:
             cookie = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
             if cookie:
                 hdrs.setdefault("Cookie", cookie)
+        # P35-2：同一请求 90s 内不重复打（实测 22% 请求完全重复）。
+        # 只缓存 GET/HEAD，键含 Cookie 等请求头；带 x-ctfagent-no-cache 可强制重打。
+        from ..http_cache import cache_key as _ck, from_settings as _cache_from_settings
+        from ..http_cache import strip_bypass_header as _strip_bypass
+        _cache = getattr(self, "_http_cache", None)
+        if _cache is None:
+            _cache = _cache_from_settings()
+            self._http_cache = _cache
+        _ckey = _ck(method.upper(), url, hdrs, data)
+        if _ckey is not None:
+            _hit = _cache.get(_ckey)
+            if _hit is not None:
+                return _hit
+        hdrs = _strip_bypass(hdrs)
         try:
             resp = await self._request_http(method.upper(), url, headers=hdrs, content=data)
         except Exception as e:
@@ -356,10 +370,15 @@ class AgentContext:
             body = ""
         if len(body) > 24000:
             body = body[:24000] + "\n...[truncated]..."
-        return {
+        _out = {
             "status": resp.status_code,
             "headers": dict(list(resp.headers.items())[:40]),
             "body": body,
             "final_url": str(resp.url),
             "engine": "httpx",
         }
+        try:
+            _cache.put(_ckey, _out)
+        except Exception:
+            pass
+        return _out

@@ -24,6 +24,7 @@ from .prompts import (
     build_brief,
     build_finding_review_instruction,
     build_subagents,
+    build_subagent_templates,
     build_system_prompt,
     binary_fanout_roles,
     default_fanout_roles,
@@ -98,6 +99,11 @@ class ProjectAgent:
         self._project_skill_names = self._write_skills()
         self.model = project_model(cfg.get("model"))
         self._roles = build_subagents(self.objective)
+        # 2026-11-18：保留含能力索引占位符的原始模板，供运行时按局面重渲染
+        try:
+            self._worker_templates = build_subagent_templates(self.objective)
+        except Exception:
+            self._worker_templates = {}
         # TSecBench 二进制逆向模式：题面下发可执行文件/固件/字节码 → 受限工人集合
         self.binary_mode = (
             _allows_flag
@@ -171,12 +177,41 @@ class ProjectAgent:
         proj = getattr(self.ctx, "project", None) or self.project or {}
         return config_output_lang(proj.get("config") if isinstance(proj, dict) else {})
 
+    async def _refresh_focus_graph(self) -> None:
+        """每轮开始时取一次攻击图节点快照，供 _lead_focus() 裁剪能力索引。
+
+        2026-11-18 新增。失败一律吞掉（拿不到就退回"题面+台账"的 focus，
+        最差退回全量索引 —— 绝不能因为图查询失败就丢能力）。
+        """
+        try:
+            from ..graph import store as gstore
+            graph = await gstore.get_graph(self.project_id)
+            nodes = (graph or {}).get("nodes") or []
+            lines: list[str] = []
+            for n in nodes:
+                ntype = str(n.get("type") or "")
+                title = str(n.get("title") or n.get("key") or "")
+                tags = " ".join(str(t) for t in (n.get("tags") or []))
+                if not (title or tags):
+                    continue
+                lines.append(f"{ntype} {title} {tags}")
+                if len(lines) >= 40:
+                    break
+            self._focus_graph_lines = lines
+        except Exception:
+            self._focus_graph_lines = []
+
     def _lead_focus(self) -> str:
         """给能力索引用的「当前局面」文本（同步、轻量、失败返回空）。
 
         2026-11-17：索引曾占系统提示 50.7% 且每轮重发，但单轮只用得上 3~5 条。
         这里用题面 + 已确认事实台账做相关性排序的输入；拿不到就返回空，
         索引退回原顺序（绝不因为检索挂了就丢能力）。
+
+        2026-11-18：补上**攻击图节点**——「当前局面的形状」最直接的来源就是
+        已经落到图上的节点（发现了什么服务、什么信息点、什么漏洞、什么端口）。
+        此前 focus 只有题面 + 台账（且台账当时恒空），导致 worker 侧的
+        focus 几乎等价于「题面」，裁剪效果打折；图节点是确定性的局面信号。
         """
         parts: list[str] = []
         try:
@@ -198,6 +233,14 @@ class ProjectAgent:
                 parts.append(f"端口 {ports}")
         except Exception:
             pass
+        # 攻击图节点：类型 + 标题 + 标签（这是"看到什么形状"的真实证据）
+        # 节点快照由 _refresh_focus_graph() 在每轮开始时异步取好放这里
+        # （_lead_focus 是同步的，不能直接 await 图查询）。
+        try:
+            for line in (getattr(self, "_focus_graph_lines", None) or []):
+                parts.append(line)
+        except Exception:
+            pass
         blob = "\n".join(x for x in parts if x).strip()
         return blob[:6000]
 
@@ -214,6 +257,10 @@ class ProjectAgent:
     def _role_system(self, role: str) -> str:
         spec = self._roles.get(role) or {}
         prompt = str(spec.get("prompt") or "")
+        # 2026-11-18：工���的能力索引按「角色 + 当前局面」在运行时重渲染。
+        # 此前是 build 期写死的全量 237 条（limit 是死参数），工人会话占
+        # 74-80%（P15 实测 108 会话里 74 个是工人），是上下文最大的一块。
+        prompt = self._render_worker_capability(role, prompt)
         tools = ", ".join(tool_names(self.objective))
         from ..i18n.prompts import with_output_lang
         return with_output_lang(
@@ -223,6 +270,29 @@ class ProjectAgent:
             "越界与破坏性写入由平台硬拦，不要改业务状态。",
             self._output_lang(),
         )
+
+    def _render_worker_capability(self, role: str, prompt: str) -> str:
+        """把工人提示里的能力索引块换成按局面裁剪的版本。
+
+        - 优先用 build 期保存的**含标记原文**（_worker_templates）；
+        - 渲染失败时保持原样（宁可全量也不能没有索引）。
+        """
+        from .prompts import _WORKER_CAP_BLOCK_MARKER, worker_capability_block
+        tpl = str((self._worker_templates or {}).get(role) or "")
+        if not tpl or _WORKER_CAP_BLOCK_MARKER not in tpl:
+            return prompt
+        try:
+            block = worker_capability_block(
+                role,
+                focus=self._lead_focus(),
+                project_cfg=(self.project or {}).get("config")
+                if isinstance(self.project, dict) else None,
+            )
+        except Exception:
+            return prompt
+        if not block:
+            return prompt
+        return tpl.replace(_WORKER_CAP_BLOCK_MARKER, block)
 
     def _fanout_roles(self) -> list[str]:
         raw = list(getattr(self.ctx, "fanout_roles", None) or [])
@@ -284,10 +354,109 @@ class ProjectAgent:
                 await distill_failures(project)
         except Exception:
             pass
+        # 2026-11-19（P28）：把本题「可迁移」结论追加到**父项目共享台账**，
+        # 让同场其它题也能看到（本场实测 78 条结论跨题复用率 0%）。
+        # 走 P27 的 transferable_fact 脱敏，绝不把本题 flag/答案带进别的题。
+        try:
+            if isinstance(project, dict):
+                await self._append_to_parent_ledger(project)
+        except Exception:
+            pass
+        # 2026-11-19（P27）：成功蒸馏 —— 与失败蒸馏对称。
+        # 失败只教「别走这条」，成功才教「这样走通了」。本场实战里 78 条台账
+        # 中 74 条是高质量可迁移结论，此前完全没被沉淀成 lesson。
+        # 只在本项目确已通关时产 lesson（没通关不写，避免把运气当手法）。
+        try:
+            if isinstance(project, dict):
+                from ..memory.evolve import distill_successes
+                from ..graph import store as _gs
+                _graph = None
+                try:
+                    _graph = await _gs.get_graph(str(project.get("id") or ""))
+                except Exception:
+                    _graph = None
+                await distill_successes(project, _graph)
+        except Exception:
+            pass
         try:
             await self.ctx.aclose()
         except Exception:
             pass
+
+    async def _append_to_parent_ledger(self, project: dict) -> None:
+        """把本题可迁移结论追加到父项目共享台账（P28）。
+
+        只在「真做出来了」时抽：有正确 flag 或有已验证 vuln/goal ——
+        否则会把卡住的猜测扩散给同场其它题。
+        """
+        pid = str(project.get("id") or self.project_id or "")
+        parent_id = ""
+        try:
+            parent_id = str(project.get("parent_id") or "")
+        except Exception:
+            parent_id = ""
+        if not pid or not parent_id:
+            return
+        from ..config import settings as _settings
+        from ..db import db as _db
+        from ..memory.sharedledger import append_shared, shared_enabled
+        from ..memory.successdistill import facts_from_ledger
+        from ..projects import get_project as _get_proj
+
+        # 父项目开关
+        try:
+            parent = await _get_proj(parent_id)
+        except Exception:
+            parent = None
+        pcfg = ((parent or {}).get("config") or {}) if isinstance(parent, dict) else {}
+        if not shared_enabled(pcfg):
+            return
+        # 只从"真做出来"的题抽
+        try:
+            row = await _db.fetchone(
+                "SELECT COUNT(*) AS n FROM flags WHERE project_id=? AND correct=1", (pid,)
+            )
+            n_flags = int((row or {}).get("n") or 0) if isinstance(row, dict) else 0
+        except Exception:
+            n_flags = 0
+        if n_flags <= 0:
+            # 没有正确 flag：退一步看图上有没有已验证漏洞/goal
+            try:
+                g_row = await _db.fetchone(
+                    "SELECT COUNT(*) AS n FROM nodes WHERE project_id=? "
+                    "AND (type='goal' OR (type='vuln' AND IFNULL(status,'')!=''))",
+                    (pid,),
+                )
+                n_vuln = int((g_row or {}).get("n") or 0) if isinstance(g_row, dict) else 0
+            except Exception:
+                n_vuln = 0
+            if n_vuln <= 0:
+                return
+        # 抽本题可迁移结论
+        facts: list[str] = []
+        try:
+            fp = os.path.join(str(_settings.workspaces_dir), pid, "FINDINGS.md")
+            if os.path.isfile(fp):
+                with open(fp, encoding="utf-8", errors="ignore") as f:
+                    facts = facts_from_ledger(f.read(), limit=8)
+        except Exception:
+            facts = []
+        if not facts:
+            return
+        parent_ws = os.path.join(str(_settings.workspaces_dir), parent_id)
+        name = str(project.get("name") or pid)
+        written = append_shared(parent_ws, facts, source=name)
+        if written:
+            try:
+                await emit(
+                    self.project_id, "log",
+                    {"level": "info",
+                     "message": f"已向战役共享台账追加 {written} 条可迁移结论"
+                                "（同场其它题可见，已脱敏）"},
+                    run_id=None,
+                )
+            except Exception:
+                pass
 
     async def interrupt(self, *, halt: bool = True) -> None:
         if halt:
@@ -606,8 +775,40 @@ class ProjectAgent:
             item["_job_id"] = job_id
         return await self._run_finding_review_items([item], mode=m)
 
+    async def _emit_review(self, payload: dict) -> None:
+        """复核进度广播去重 + 限流（P35-6）。
+
+        三大试题集实测：`finding_review` 事件 8970 条，**单条 finding 最多 218 次广播**，
+        而真正成功的二次验证只有 30 条（17%）。绝大多数广播的 payload 一模一样
+        （「等待模型回复」），纯粹刷 DB 与 WebSocket。
+
+        规则：payload 与上次完全相同就不再发；不同也至少隔 0.5s。
+        真实状态跳变最多延迟 0.5s，对后台复核完全够用。
+        """
+        import json as _json
+
+        try:
+            sig = _json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:
+            sig = repr(payload)
+        now = time.monotonic()
+        prev = getattr(self, "_review_sig", None)
+        if isinstance(prev, tuple) and len(prev) == 2:
+            if prev[0] == sig:
+                return
+            try:
+                if now - float(prev[1]) < 0.5:
+                    return
+            except (TypeError, ValueError):
+                pass
+        self._review_sig = (sig, now)
+        try:
+            await emit(self.project_id, "finding_review", payload, run_id=self.ctx.run_id)
+        except Exception:
+            pass
+
     async def _announce_review_live(self) -> None:
-        """只广播真正在跑的复核，排队不算进行中。"""
+        """只广播真正在���������的复核，排队不算进行中。"""
         from ..review.jobs import list_active
 
         rows = [
@@ -627,10 +828,7 @@ class ProjectAgent:
             "titles": titles,
             "role": FINDING_REVIEW_ROLE,
         }
-        try:
-            await emit(self.project_id, "finding_review", payload, run_id=self.ctx.run_id)
-        except Exception:
-            pass
+        await self._emit_review(payload)
 
     async def _announce_review_queue(self, pending: list[dict], *, attempts: dict[tuple[str, str], int] | None = None) -> None:
         """整队还没做完就保持 running，避免做完一条就把其余显示成已停止。"""
@@ -651,10 +849,7 @@ class ProjectAgent:
             "titles": [str(f.get("title") or "")[:80] for f in open_rows],
             "role": FINDING_REVIEW_ROLE,
         }
-        try:
-            await emit(self.project_id, "finding_review", payload, run_id=self.ctx.run_id)
-        except Exception:
-            pass
+        await self._emit_review(payload)
 
     async def _run_finding_review_items(
         self, pending: list[dict], mode: str | None = None, *, announce: bool = True,
@@ -684,19 +879,15 @@ class ProjectAgent:
             run_id=self.ctx.run_id,
         )
         if announce:
-            await emit(
-                self.project_id, "finding_review",
-                {
-                    "status": "running",
-                    "mode": run_mode,
-                    "finding_id": ids[0] if len(ids) == 1 else "",
-                    "count": len(pending),
-                    "ids": ids,
-                    "titles": [str(f.get("title") or "")[:80] for f in pending],
-                    "role": FINDING_REVIEW_ROLE,
-                },
-                run_id=self.ctx.run_id,
-            )
+            await self._emit_review({
+                "status": "running",
+                "mode": run_mode,
+                "finding_id": ids[0] if len(ids) == 1 else "",
+                "count": len(pending),
+                "ids": ids,
+                "titles": [str(f.get("title") or "")[:80] for f in pending],
+                "role": FINDING_REVIEW_ROLE,
+            })
         role = FINDING_REVIEW_ROLE
         job_id = ""
         if len(pending) == 1 and run_mode in ("secondary", "rating"):
@@ -716,18 +907,14 @@ class ProjectAgent:
         finally:
             if announce:
                 try:
-                    await emit(
-                        self.project_id, "finding_review",
-                        {
-                            "status": "done",
-                            "mode": run_mode,
-                            "finding_id": ids[0] if len(ids) == 1 else "",
-                            "count": len(pending),
-                            "ids": ids,
-                            "role": FINDING_REVIEW_ROLE,
-                        },
-                        run_id=self.ctx.run_id,
-                    )
+                    await self._emit_review({
+                        "status": "done",
+                        "mode": run_mode,
+                        "finding_id": ids[0] if len(ids) == 1 else "",
+                        "count": len(pending),
+                        "ids": ids,
+                        "role": FINDING_REVIEW_ROLE,
+                    })
                 except Exception:
                     pass
         return len(pending)
@@ -820,11 +1007,18 @@ class ProjectAgent:
                 except Exception:
                     pass
 
-    async def run_turn(self, instruction: str) -> dict:
+    async def run_turn(
+        self, instruction: str, *,
+        worker_splits: dict[str, str] | None = None,
+        worker_instruction: str = "",
+    ) -> dict:
         try:
             self.ctx.task_subagents = []
         except Exception:
             pass
+        # 2026-11-18：先刷一次攻击图快照，供 _lead_focus()（同步）按局面
+        # 裁剪能力索引。图节点是"当前局面的形状"最直接的信号。
+        await self._refresh_focus_graph()
         await self.begin_fresh_session(connect=True)
         try:
             self.ctx.mark_activity()
@@ -875,9 +1069,22 @@ class ProjectAgent:
             "再沿着这些地址验证。不要因为已经有发现就停。"
             "一种调用形式在同站别的入口上改变了响应，还没在已确认入口上用过，就继续补，不要新造方法名或参数名。"
         )
-        worker_instr = instruction + "\n\n" + worker_note
+        # P26：工人拿**自己视角**的底稿（不含「你是从者/调度工人」这类句子），
+        # 而不是复用从者的 instruction —— 本场实测 25 条 thought 在吐槽指令矛盾，
+        # g-04 甚至推出「没有派工人的工具，我自己单干」。
+        worker_base = str(worker_instruction or "").strip() or instruction
+        worker_instr = worker_base + "\n\n" + worker_note
+        # P24-3：工人差异化分工。此前所有工人拿同一份 instruction
+        # （P15 实测动作重复率 25%-70%）。loop 侧按角色亲和度把 assigned
+        # 意图拆成正交子任务，这里按角色注入。
         for role in roles:
-            named.append((role, self._run_one(role, self._role_system(role), worker_instr)))
+            split = ""
+            try:
+                split = str((worker_splits or {}).get(role) or "")
+            except Exception:
+                split = ""
+            instr = worker_instr + ("\n\n" + split if split else "")
+            named.append((role, self._run_one(role, self._role_system(role), instr)))
 
         self.ctx.wake_finding_review = self._kick_review
         self._ensure_review_loop()

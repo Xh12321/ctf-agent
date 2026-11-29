@@ -4,7 +4,6 @@
 set -euo pipefail
 
 export CTF_AGENT_HOSTED="${CTF_AGENT_HOSTED:-1}"
-export CTF_AGENT_LLM_GATEWAY="${CTF_AGENT_LLM_GATEWAY:-1}"
 export CTF_AGENT_HOST="${CTF_AGENT_HOST:-0.0.0.0}"
 export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"
 export HOME="${HOME:-/root}"
@@ -18,6 +17,17 @@ export CTF_AGENT_PI_MODEL="${CTF_AGENT_PI_MODEL:-deepseek-flash}"
 
 cd /opt/ctf-agent/backend
 
+# 知识种子库落位：镜像里带的是「只含 memory」的种子库，容器首次启动时拷过去。
+# 已有 data/ctfagent.db（比如挂载了持久卷）则不动，避免覆盖现场沉淀。
+mkdir -p /opt/ctf-agent/backend/data/workspaces \
+         /opt/ctf-agent/backend/data/loot \
+         /opt/ctf-agent/backend/data/reports \
+         /opt/ctf-agent/backend/data/logs
+if [[ ! -f /opt/ctf-agent/backend/data/ctfagent.db && -f /opt/ctf-agent/seed/ctfagent.db ]]; then
+  cp /opt/ctf-agent/seed/ctfagent.db /opt/ctf-agent/backend/data/ctfagent.db
+  echo "[entrypoint] 已载入知识种子库（跨场 lesson/episode，无历史战况）"
+fi
+
 if [[ -z "${DEEPSEEK_API_KEY:-}" && -n "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
   export DEEPSEEK_API_KEY="${ANTHROPIC_AUTH_TOKEN}"
 fi
@@ -27,6 +37,19 @@ fi
 
 if [[ -z "${DEEPSEEK_API_KEY:-}" ]]; then
   echo "[entrypoint] 警告: 未设置 DEEPSEEK_API_KEY（或 ANTHROPIC_AUTH_TOKEN）。请在平台「运行时环境变量」中填写大模型 Key。" >&2
+fi
+
+# 出口形态自适应：托管沙箱常只放通 `*.tsecbench.gw` 网关，本地/直连环境则能直达
+# api.deepseek.com。显式设了 CTF_AGENT_LLM_GATEWAY 就听设的，否则探测一次。
+if [[ -z "${CTF_AGENT_LLM_GATEWAY:-}" ]]; then
+  probe=$(curl -s -o /dev/null -m 6 -w '%{http_code}' https://api.deepseek.com/ 2>/dev/null || true)
+  if [[ "${probe}" =~ ^[2-5][0-9][0-9]$ ]]; then
+    export CTF_AGENT_LLM_GATEWAY=0
+    echo "[entrypoint] 直连 api.deepseek.com 可达（HTTP ${probe}）→ 关闭网关改写"
+  else
+    export CTF_AGENT_LLM_GATEWAY=1
+    echo "[entrypoint] 直连不可达 → 改用 tsecbench 网关（*.tsecbench.gw）"
+  fi
 fi
 if [[ -z "${BENCHMARK_TOKEN:-}" || -z "${BENCHMARK_BASE_URL:-}" ]]; then
   echo "[entrypoint] 提示: 等待平台注入 BENCHMARK_TOKEN / BENCHMARK_BASE_URL。" >&2

@@ -59,6 +59,21 @@
 | CD-149 | 响应取证：四种结局与"0 字节"的真义 | web/响应语义 | selftest 复现 | respforensics 9/9 + 真机复现 |
 | CD-150 | 开题路由闸门：文档化 ≠ 可发现 | 流程/发现层 | selftest 复现 | route 15/15 |
 | CD-151 | 自污染判据：drift/stuck 与"先把环境重置" | 流程/环境自愈 | selftest 复现 | selfpoison 13/13 |
+| CD-164 | 客户端包密文+密钥素材组合搜索 | rev/mobile | selftest 四场景 | keyforge |
+| CD-165 | so 硬编码密钥 + 自定义帧重放 | rev/native | selftest 合成靶 | nativeproto |
+| CD-166 | JS 常量层/派生函数真跑 | rev/js | selftest node 沙箱 | jseval |
+| CD-167 | SQLi 一条龙：载荷/编码/盲注 | web/sqli | selftest 本地 sqlite+WAF | sqlchain |
+| CD-168 | 网关归一化/vhost/参数名 | web/绕过 | selftest 双解析器 | routebypass |
+| CD-169 | 签名材料与作用域复用 | web/密码学 | selftest 合成网关 | sigaudit |
+| CD-170 | JWT none/弱密钥 + JNDI 白名单 | web/JWT | jwtkit forge --alg none | jwtkit |
+| CD-171 | Actuator/Jolokia 写 JSP | web/Java | selftest 三步链 | actuator |
+| CD-172 | Next.js RSC 反序列化 RCE | web/Node | selftest 结构校验+回显 | rsc |
+| CD-173 | dev server/sourcemap 收割 | web/前端 | selftest 假 vite | srcmap |
+| CD-174 | 引用图遍历/能力引用越权 | web/越权 | selftest 引用链 | refwalk |
+| CD-175 | PoW 门与位宽回绕 | logic/数值 | selftest 多场景 | pow/wrapcalc |
+| CD-176 | EVM 调试 RPC 改状态 | blockchain | selftest mock RPC | evmrpc |
+| CD-177 | LLM Agent 端点劫持 | web/AI | selftest 假模型服务 | llm_agent_hijack |
+
 
 > 加卡规则（P9 更新：129–136 全部对应"未解题转成的通用工具"）：**只在真解出/真证伪之后加**；"看起来可能"的东西写进 playbook 正文，
 > 不进卡片库——卡片库的信噪比就是它的全部价值。

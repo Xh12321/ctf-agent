@@ -269,9 +269,12 @@ async def health(request: Request):
             raise RuntimeError("llm_key_missing")
         if not bin_path:
             raise FileNotFoundError("pi not found in PATH")
-        ver = subprocess.check_output(
-            [bin_path, "--version"], timeout=8, text=True, stderr=subprocess.STDOUT,
-        ).strip()
+        # 放到线程里跑：这是 async 函数，直接 check_output 会阻塞整个事件循环
+        # 最长 8 秒（node 启动约 200-500ms 是常态）。
+        ver = (await asyncio.to_thread(
+            subprocess.check_output,
+            [bin_path, "--version"], 8, True, subprocess.STDOUT,
+        )).strip()
         claude_sdk = {"state": "ready", "label": "Pi 就绪", "version": ver[:80], "bin": bin_path}
     except Exception as exc:
         if str(exc) == "llm_key_missing":

@@ -99,6 +99,12 @@
 ## 自测纪律(2026-11-04 补:覆盖率审计后)
 
 
+- **开局用 `--fast`**：`bash tools/selftest_all.sh --fast` 跳过实测 >5s 的 7 个慢工具
+  （`~2min/100 工具`）；全量（`~4.5min/107 工具`）用于工具改动后与收工前。
+  单项复跑：`bash tools/selftest_all.sh rsaoracle.py`。
+- **环境缺件先跑 `tools/preflight.sh`**：自动识别 PEP 668（externally-managed），
+  `--fix` 在没有 root 时只打印精确命令、不会挂起等 sudo 口令；Sage 非必需，
+  缺失时给出 conda/容器/纯 python 三条替代路线。
 - 入口两种风格都支持:`--selftest` 选项 或 `selftest` 子命令;`selftest_all.sh` 里已做回退兼容。
 - 拦截位置:**`_cli()` / `main()` 的第一行**。有些工具先 `print usage` 再 `parse_args`,
   拦截放在 `ArgumentParser(` 之前会被 usage 分支吃掉(症状:只打帮助,或把 `--selftest` 当文件路径)。
@@ -111,7 +117,8 @@
 
 ### 补充索引:只在 selftest 清单里、上面表格没逐条说明的工具
 
-（审计发现:登记 70 项，有 18 项工具在 README/SOP 里查不到名字 —— 会写不会用等于没写。）
+（审计发现:登记 70 项，有 18 项工具在 README/SOP 里查不到名字 —— 会写不会用等于没写。
+**当前登记数见 `bash tools/selftest_all.sh` 输出末行；单一事实源就是该脚本的 `TOOLS` 数组。**）
 
 | 工具 | 一句话 |
 |---|---|
@@ -162,3 +169,183 @@
 |------|------|------|
 | route（自研） | `tools/route.py` | `route.py record --task <code> --observe '<形状>'` → `route.py check --task <code>` —— **开题路由闸门 G0**。用手写第一个请求前，必须先用一句话形状去匹配 SOP 路由表 + 全部卡片；命中就打印现成命令，无命中才允许手搓（须写 `--reason`）。中文按二元组、英文按整词匹配；记录落 `work/<code>/route.json` 可校验 |
 | selfpoison（自研） | `tools/selfpoison.py` | `drift --url '..{P}..' --value .. --n 5` / `stuck --url .. --values 'a,b,c' [--was-distinct]` —— **自污染检测**。drift=重复请求指纹在变（尺寸单调增大 ⇒ 我在改服务端状态）；stuck=不同取值同一指纹（且曾经不同 ⇒ 环境被我污染）。命中 rc=3 并给出"先重置环境"的处置顺序 |
+
+## v3 客户端/协议/新栈能力（参考解 → 通用工具；全部 `--selftest` 离线可跑）
+
+> 定位：把"读参考解才想得到"的顺序固化成**默认动作**。工具不含题号/题名/样例数据，
+> 每个自测都自造等价靶（合成 APK/asar/本地 sqlite/假网关/假 RPC）。
+
+| 工具 | 用法 | 一句话 |
+|------|------|--------|
+| `tools/keyforge.py` | `keyforge.py apk <apk> --prefix 'flag{'` / `asar` / `dir` / `file` / `pem` | 客户端**密钥素材组合搜索**：证书只取单张 DER + Base64 填充 + 多 dex fill-array + 素材异或对/拼接 + 逐字节移位 XOR/AES/RC4；命中打印可复现 recipe |
+| `tools/jseval.py` | `jseval.py sweep main.js` / `func --name derive*` / `literal` / `nodes` | JS 常量层还原：node 真跑 `toString(16)`/拼接/atob/fromCharCode/hex 数组，vm 沙箱调零参派生函数 |
+| `tools/nativeproto.py` | `nativeproto.py scan <so>` → `frame --sample <hex>` → `replay --auto-role` | 原生自定义加密协议：密码学常量定位候选密钥，按帧布局重放，**用响应 HMAC 自证角色**（ChaCha20/AES-CTR? /HMAC-SHA256） |
+| `tools/pow.py` | `pow.py solve --challenge-url .. --post 'nonce={N}'` | PoW 挑战解析（prefix/suffix、hex/dec、hex-zeros vs bits）+ 多进程求解 + 本地 verify 门 |
+| `tools/wrapcalc.py` | `wrapcalc.py plan --unit-price .. --threshold .. --max-settled ..` | int64 校验 / int32 结算的**回绕算账**：直接给数量方案，附 gcd 无解证据与回环自证 |
+| `tools/evmrpc.py` | `evmrpc.py probe` / `solved` / `auto` / `set-storage` / `impersonate` | 暴露的 Anvil/Hardhat RPC 接管：读判据→写状态→复读自证（anvil_/hardhat_/evm_ 命名空间自动试） |
+| `tools/sigaudit.py` | `sigaudit.py mac --params .. --sign .. --material cert=..` / `scope` | 签名/MAC 复算（证书 Base64 正文等材料当 key、canonical 变体）与**授权串作用域复用**检测 |
+| `tools/webprobe/sqlchain.py` | `payloads` / `expr` / `encode` / `extract` / `waf` | SQLi 一条龙：四引擎载荷、无空格/无引号语法、WAF 编码矩阵（含非法 UTF-8 fail-open）、布尔盲注二分抽取 |
+| `tools/webprobe/routebypass.py` | `path` / `host` / `param` / `url` | 网关/后端解析不一致：`%5c`/`%2f`/`..;/` 路径、指标页 vhost、参数名编码、URL 允许列表变体；只认内容差异 |
+| `tools/webprobe/fileparam.py` | `fileparam.py probe --url '..?path={P}' --known ..` | 读文件型参数穿越：固定判别顺序（已知/不存在/同层/上层/出根）+ 编码变体兜底 |
+| `tools/webprobe/refwalk.py` | `refwalk.py walk/expand/lookup` | 引用图遍历到 root、`expand=members` 能力引用、两入口授权不一致（IDOR） |
+| `tools/webprobe/actuator.py` | `actuator.py scan` → `jolokia` → `exploit` | Spring Actuator/Jolokia：MBeanFactory.createStandardContext + AccessLogValve 写 JSP 三步链 |
+| `tools/webprobe/rsc.py` | `rsc.py discover` / `payload` / `exec` | Next.js Server Action / RSC Flight：`$1:constructor:constructor` + `_prefix` 函数体执行 + `PWN::` 回显 |
+| `tools/webprobe/srcmap.py` | `srcmap.py vite --out src` / `next` / `routes --try` | dev server/sourcemap 源码收割；**import 了但未注册的组件**仍可直接 GET |
+| `tools/templates/webcrypto_proof.py` | `init --out cfg.json` → `run --config cfg.json` | 浏览器/WebView 客户端证明离线复现：AES-GCM 拼接顺序 × HMAC 对象矩阵自动试，缺 `Sec-Fetch-Site` 等伪造头时诚实判失败 |
+| `tools/templates/llm_agent_hijack.py` | `serve --port 8001` | 伪造 Anthropic Messages 端点：自动抽 `system` 里的 flag、按 tools 编排 `tool_use` 驱动 MCP（含状态机） |
+
+`jwtkit.py forge` 新增 `--alg none`（空签名篡改）；与 `routebypass.py url` 配合覆盖
+"JWT 提权 + JNDI scheme/IP 允许列表绕过"。
+
+## 知识库检索（Des-CTF-Knowledge，全量内置）
+
+`tools/deskb.py` 把一个外部 CTF 知识库（Des-CTF-Knowledge）**全量内置**为离线检索后端，
+合计约 **40 MB**，零新增依赖（不依赖 `mcp` / `pyyaml`）。
+
+### 分层设计（保证做题速度不受影响）
+
+| 层 | 内容 | 体积 | 加载时机 |
+|---|---|---|---|
+| **层1 核心** | 67 张技法卡 + 2431 条原子 + 11 组陷阱/401 案例 + payload | 1.7 MB | 常驻，参与每次检索 |
+| **层2 参考** | 12 篇技术文章（含 `.idx.md` 章节索引）+ 117 个脚本 + 元信息 | 4.3 MB | 仅 `doc` / `script` 时读 |
+| **层3 原文** | 1049 篇 WP 全文 + frontmatter 索引（含质量分） | 33 MB | 仅 `wp` 时按索引定位 |
+
+**实测耗时**（模块加载后）：
+
+```
+层1 技法卡检索      2.5 ms      ← 默认做题路径
+层1 原子检索       34.0 ms
+层1 陷阱检索        1.4 ms
+层2 读技术文章      0.9 ms
+层2 读脚本源码      4.8 ms
+层3 WP索引检索     37.8 ms      ← 只在显式调用时付
+```
+
+`prompt 构建 0.398 秒`（对比只导入层1 时 0.299 秒），**做题速度无实质影响**。
+
+### 用法
+
+| 命令 | 作用 |
+|---|---|
+| `deskb.py card "<信号>"` | 按观察到的信号查技法卡（首选入口） |
+| `deskb.py card t086-tcache-poisoning` | 按 id 精确取卡（含 steps/traps/**出处**） |
+| `deskb.py atom "<查询>"` | 2431 条长尾原子；`confidence=derived` 需自行验证 |
+| `deskb.py doubt "<信号>"` | 卡住了：返回 `when_to_doubt` + 前人同类失败案例 |
+| `deskb.py doc` | 列 12 篇技术文章（SQL/命令执行/文件包含/PHP反序列化/JWT…） |
+| `deskb.py doc SQL "宽字节"` | 按 `.idx.md` 精读指定章节 |
+| `deskb.py script` / `script <关键词>` | 列 117 个解题脚本 / 看源码（**只读不执行**） |
+| `deskb.py wp "<关键词>"` | 查 1049 篇 WP（索引匹配，快） |
+| `deskb.py wp "<关键词>" -r` | 同时读正文前 4 KB |
+| `deskb.py routes` | 导出 ROUTES 四元组（TSV） |
+| `deskb.py selftest` | 自检（含三层完整性） |
+
+### WP 质量标记
+
+Des 上游实测 52% 的 WP 存在**代码块换行被压平**（`SKILL.md` 亦有说明）。
+导入时为每篇打了质量分，检索结果用 `⚠` 标出风险篇：
+
+```
+ [ 1.41] 磐石CTF2025_..._IO_FILE结构体利用.full.md
+         quality=100
+⚠[ 1.41] 2022_DSCTF决赛wp.full.md
+         quality=60
+        质量问题: 代码换行疑似压平
+```
+
+质量分布：**良好(≥85) 499 篇 / 一般(60-84) 550 篇 / 较差(<60) 3 篇**。
+`search_wp(min_quality=85)` 可只看高质量篇。**抄 WP 里的代码前先核对**。
+
+### 接入 ctf-agent
+
+`capability_index` 在 CTF 场景按题型（`ctf_category`）注入对应域的卡片——
+pwn 19 张 / web 16 / reverse 11 / crypto 9 / misc 6。已知题型时只注入该域
+（prompt 增 +1038~1427 字符），未给题型时只留一条使用指引，保证索引不破 16 KB 预算。
+
+**检索质量**（与原库对拍）：技法卡 Top-1 一致 10/10、Top-5 重合 97.9%；
+技法原子 Top-10 重合 **100%**。
+
+重建数据：`python3 <build>/import_all.py <Des库根目录> tools/deskb_data`。
+
+---
+
+## POC / 模板知识层（nuclei 5751 模板 + vuln-corpus 4184 条）
+
+`tools/nuclei_kit/` 把 873 MB 的 POC 库筛成 **192 MB 可查询知识层**，
+零新增依赖（纯标准库）。
+
+### 关键设计：知识层 + 受限扫描，不是「挂着 nuclei 全量扫」
+
+实测数据决定了这个设计：
+
+| 方案 | 模板数 | 扫单目标耗时 | 误报 |
+|---|---|---|---|
+| 全量 critical+high | 26,999 | **>65 秒未完成** | **29 条**（静态靶站） |
+| 仅 critical | 9,973 | 9-10 秒（加载） | — |
+| 剔 WordPress 后 | 5,790 | 5-7 秒（加载） | — |
+| **按产品限定** | **78** | **0.4 秒** | **0** |
+
+静态 HTML 靶站会被 `status==200` 类模板判成「命令注入/LFI」等 29 条高危误报。
+因此**默认不扫**，只做检索；真要扫必须限定到产品/单模板。
+
+### 三个工具
+
+| 工具 | 用途 | 数据 |
+|---|---|---|
+| `pockit.py` | 查 nuclei 模板：**该发什么请求、看什么特征** | 5,751 模板 / 2,873 产品 / 3,407 CVE |
+| `pocsearch.py` | 查历史 POC：脚本与文档原文 | 4,184 条（341 脚本 + 3,843 文档）/ 859 产品 |
+| `nscan.py` | 受限扫描（明确知道产品时才用） | 强制离线 + scope 护栏 |
+
+```bash
+# 1) 识别到产品 → 查它的已知 POC 打法
+pockit.py product thinkphp          # nuclei 模板
+pockit.py show <模板id>              # 请求路径 + 匹配特征 + YAML 原文
+pocsearch.py product 用友            # 历史 POC（含中文厂商名）
+
+# 2) 按 CVE 查
+pockit.py cve 2020-26948
+pocsearch.py cve 2021-44228         # 能找到 Exploit.java
+
+# 3) 按漏洞类型
+pockit.py vuln rce                  # 998 个
+pocsearch.py vuln deserialize       # 132 条
+
+# 4) 读原文（只读，不执行）
+pocsearch.py cat docs/wpoc/用友OA/xxx.md
+
+# 5) 受限扫描（明确知道产品时）
+nscan.py run --url <target> --product apache    # 0.4 秒
+nscan.py run --url <target> --template <id>     # 0.3 秒
+```
+
+### 为什么 POC 脚本「只读不执行」
+
+341 个脚本的共同问题（实测）：
+
+- **参数硬编码**：用友NC/齐治堡垒机/360天擎，URL 与路径写死
+- **未审计**：含 BlueKeep 这类会打崩目标的、可能带反连逻辑
+- **依赖不统一**：requests / impacket / java 需编译
+
+→ 正确用法是「查到打法 → agent 用 `http_request`/`run_cmd` 自己复现」，
+既可控又能适配题目实际环境。
+
+### 隔离环境的强制参数
+
+`nscan.py` 硬编码了三组参数，缺一不可：
+
+```
+-duc -disable-update-check    # 否则启动时联网查更新会卡住
+-ni  -no-interactsh           # 隔离网络无外网，OOB 回调必失败（已剔除 39 个依赖模板）
+     -no-stdin                # 否则 nuclei 永久等待 stdin（实测 exit=124）
+```
+
+另外 `templates/` 已彻底剔除 interactsh/oast 依赖（校验：`grep -rl interactsh` 返回 0）。
+
+### 筛选过程（可复现）
+
+```bash
+select_templates.py <vuln-corpus根> <临时输出> critical,high   # 26,999 个
+build_kb.py                                                    # 剔 WordPress + interactsh → 5,751
+build_poc.py                                                   # vuln-corpus → 4,184 条
+```
+
+重建脚本在 `tools/nuclei_kit/`：`select_templates.py` / `build_kb.py` / `build_poc.py`。

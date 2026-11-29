@@ -227,6 +227,94 @@ def ctf_needed_flags(*, flags_needed: int | None = None, flag_count: int | None 
     return 1
 
 
+def flag_closure_block(
+    project: dict | None, graph: dict | None, flags_correct: int = 0,
+    flags_needed: int | None = None,
+) -> str:
+    """已有立足点/高危利用面但 flag 未拿满时，强制进入「收官模式」。
+
+    实测（复测 7 题）：01/08/23 都拿到了 RCE/注入/SSRF，却继续扫描/上传/枚举，
+    没有读 flag。这个 block 的目的就是**打断这种无效探索**。
+
+    触发：图上有 foothold/goal，或 high/critical 的 vuln/credential，且 flag 未拿满。
+    """
+    cfg = (project or {}).get("config") or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    try:
+        needed = ctf_needed_flags(flags_needed=flags_needed, flag_count=cfg.get("flag_count"))
+    except Exception:
+        needed = 1
+    try:
+        got = max(0, int(flags_correct or 0))
+    except (TypeError, ValueError):
+        got = 0
+    if got >= needed:
+        return ""
+    nodes = [n for n in ((graph or {}).get("nodes") or []) if isinstance(n, dict)]
+    has_shell = any(str(n.get("type") or "") in ("foothold", "goal") for n in nodes)
+    high_vuln = any(
+        str(n.get("type") or "") in ("vuln", "credential")
+        and SEVERITY_ORDER.get(str(n.get("severity") or "info"), 0)
+        >= SEVERITY_ORDER.get("high", 3)
+        for n in nodes
+    )
+    if not (has_shell or high_vuln):
+        return ""
+    # P48-1：多 flag 题拿到第一个后**不能停止探索**。
+    # 实测（run-55435）：005/008 只拿第一个 flag，第二个没拿到。
+    # 单 flag 题才强制收官；多 flag 题要继续找剩余 flag。
+    if needed > 1 and got > 0:
+        return (
+            f"【多 flag 深入 · 已拿 {got}/{needed}，继续找剩余】\n"
+            "本题有多个 flag，**不要因为拿到第一个就停止探索**。\n"
+            "已有立足点/利用面：先读当前通道能直接拿到的 flag；\n"
+            "读不到时，**换下一个已知漏洞/另一个服务/另一个通道**继续找，不要回到盲目扫描。\n"
+            "常见第二个 flag 位置：另一个服务、内网 deploy-key、数据库另一张表、管理后台、配置文件。"
+        )
+    return (
+        "【收官模式 · 立即停止扫描/枚举】\n"
+        "图上已有立足点或高危利用面，但 flag 还没拿满。**不要再做目录扫描、端口扫描、内网探测、上传 fuzz**。\n"
+        "本轮只做读 flag：\n"
+        "1) 有 shell/RCE：直接 `cat /flag /flag.txt 2>/dev/null; env; ls -la /; find / -maxdepth 3 -iname '*flag*' 2>/dev/null`；\n"
+        "2) 有 SQL 注入：直接查 `secrets`/`flag`/`flags` 表（先 `information_schema.tables` 再读）；\n"
+        "3) 有 SSRF：读内网已知服务的 deploy-key/配置/元数据；\n"
+        "4) 有任意文件读取：读 `/flag`、应用配置、环境变量文件。\n"
+        "找到后立即 `report_flag`。\n"
+        "**如果第一轮没读到**：不要回到扫描；换下一个已知漏洞/另一个服务/另一个通道继续读。"
+        "图上如果还有其他高危 vuln 或 foothold，优先换那条线。"
+    )
+
+
+def flag_progress_line(project: dict | None, flags_correct: int = 0,
+                       flags_needed: int | None = None) -> str:
+    """多 flag 进度行（P45-6，托管实测：媒体内容平台拿 1/2 就收工，丢了 500 分）。
+
+    只在「评测题且 flag 数已知」时给，格式固定，方便模型当硬指标看。
+    """
+    cfg = (project or {}).get("config") or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    try:
+        needed = ctf_needed_flags(flags_needed=flags_needed, flag_count=cfg.get("flag_count"))
+    except Exception:
+        needed = 0
+    try:
+        got = max(0, int(flags_correct or 0))
+    except (TypeError, ValueError):
+        got = 0
+    if needed <= 1:
+        if got >= 1:
+            return f"【本题 1 个 flag，已拿 {got} → 已满，可收工】"
+        return ""
+    if got >= needed:
+        return f"【本题共 {needed} 个 flag，已拿 {got}/{needed} → 已满，可收工】"
+    left = needed - got
+    hint = ("别在第 1 个之后收工：先把『还差的位置』落进图（flag 常见位置：配置/环境变量/数据库表/"
+            "管理后台/文件系统/另一个服务），再派 flag-hunt") if got >= 1 else "本题是多 flag，别拿一个就停"
+    return (f"【本题共 {needed} 个 flag，已拿 {got}/{needed} → 还差 {left} 个；{hint}】")
+
+
 def ctf_full_score(
     *,
     flags_correct: int = 0,

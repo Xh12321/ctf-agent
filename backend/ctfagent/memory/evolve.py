@@ -67,7 +67,11 @@ def _norm_list(v, *, limit: int = 8) -> list[str]:
 
 
 def _confidence(wins: int, fails: int, uses: int) -> float:
-    base = 0.4 + 0.12 * max(0, int(wins)) - 0.14 * max(0, int(fails))
+    # P34：wins 是「同一条手法被独立复核的次数」，饱和在 6。
+    # 此前线性累加，一旦 lesson_key 退化造成 2656 次合并，直接把置信度
+    # 顶到 _MAX_CONF=0.95，污染后续排序与注入。
+    w = min(max(0, int(wins)), 6)
+    base = 0.45 + 0.08 * w - 0.14 * max(0, int(fails))
     if uses >= 4 and wins == 0:
         base -= 0.1
     return max(_MIN_CONF, min(_MAX_CONF, base))
@@ -172,6 +176,8 @@ def _merge_lesson(old: dict, incoming: dict) -> dict:
     avoid = _norm_list(list(old.get("avoid") or []) + list(incoming.get("avoid") or []))
     chain = str(incoming.get("chain") or old.get("chain") or "")
     wins = int(old.get("wins") or 0) + int(incoming.get("wins") or 0)
+    # P34：合并计数封顶。key 退化时这里曾累出 2656，正常应为个位数。
+    wins = min(wins, 50)
     fails = int(old.get("fails") or 0) + int(incoming.get("fails") or 0)
     uses = int(old.get("uses") or 0)
     src = list(old.get("source_episode_ids") or [])
@@ -373,7 +379,14 @@ async def retrieve_lessons(
 ) -> list[dict]:
     """按当前图上的技术栈/线索/战术取可迁移剧本。CTF 与红队共用，不匹配具体主机或题号。"""
     rows = await db.fetchall(
-        "SELECT * FROM memory WHERE kind='lesson' ORDER BY created_at DESC LIMIT 80",
+        # P34：此前是 LIMIT 80。lesson 从 113 涨到 300+ 后，这个窗口会
+        # 按 created_at DESC 任意截断 —— 大量沉淀直接进不了候选池。
+        # 打分是纯 Python，几百行开销可忽略。
+        # P38：lesson 已到 679（XBOW 一轮 +291），窗口从 400 提到 800，
+        # 否则老经验会被无声挤出候选池（实测已有 279 条落到窗口外）。
+        "SELECT * FROM memory WHERE kind='lesson'"
+        " AND (tags IS NULL OR tags NOT LIKE '%\"retired\"%')"
+        " ORDER BY created_at DESC LIMIT 800",
     )
     if not rows:
         return []
@@ -421,7 +434,25 @@ async def retrieve_lessons(
             continue
         ranked.append((score, item))
     ranked.sort(key=lambda x: x[0], reverse=True)
-    picked = [it for _, it in ranked[: max(1, int(limit))]]
+    cap = max(1, int(limit))
+    picked = [it for _, it in ranked[:cap]]
+    # P34：带 idea 的剧本才写「怎么做」，骨架只写「路线 + 手法标签」。
+    # 骨架的 when 往往命中更多信号（多条 episode 累加），纯按分数排会被它占满，
+    # 196 条沉淀下来的手法反而进不了 prompt。这里保证一半名额给带肉的。
+    def _meat(it: dict) -> bool:
+        return bool(str(it.get("idea") or "").strip())
+
+    need = cap // 2 - sum(1 for it in picked if _meat(it))
+    if need > 0:
+        spare = [it for _, it in ranked[cap:] if _meat(it)]
+        bone = [i for i in range(len(picked) - 1, -1, -1) if not _meat(picked[i])]
+        for slot, cand in zip(bone, spare):
+            if need <= 0:
+                break
+            picked[slot] = cand
+            need -= 1
+        order = {id(it): s for s, it in ranked}
+        picked.sort(key=lambda it: order.get(id(it), 0.0), reverse=True)
     if bump_uses and picked:
         await _bump_uses([p["id"] for p in picked if p.get("id")])
     return picked
@@ -705,8 +736,12 @@ async def ai_refine_playbook(
 async def evolve_after_run(
     *, episode: dict | None, applied_ids: list[str], won: bool, project_id: str | None = None,
 ) -> dict:
-    """跑完一局：仅 flag / 高危严重洞才蒸馏或强化。失败局、中危洞、空猎不改剧本。"""
-    del project_id, won
+    """跑完一局：仅 flag / 高危严重洞才蒸馏或强化。失败局、中危洞、空猎不改剧本。
+
+    P45-1：**失败局也会记 lesson 证据**（注入过但没用 → 负贡献），
+    这是原来缺的反馈环下半环。
+    """
+    del won
     full = episode if isinstance(episode, dict) else None
     if full and full.get("id") and not isinstance(full.get("content"), dict):
         row = await db.fetchone("SELECT * FROM memory WHERE id=?", (full["id"],))
@@ -728,11 +763,197 @@ async def evolve_after_run(
         distilled = await evolve_from_episode_id(str(full["id"]))
     if ok:
         await reinforce_lessons(applied_ids, won=True)
+    # P45-1：无论成败都记「注入 → 结果」。
+    # 之前这里 `del won`，失败局完全不给 lesson 扣分 —— 反馈环缺了一半，
+    # 于是一条被反复注入、反复没用的 lesson 永远保持高 wins。
+    try:
+        from .governance import maybe_curate, record_evidence
+        await record_evidence(applied_ids, project_id=project_id,
+                              run_id=str((full or {}).get("run_id") or ""),
+                              success=bool(ok))
+        await maybe_curate()
+    except Exception:
+        pass
     return {
         "distilled": bool(distilled),
         "reinforced": len(applied_ids or []) if ok else 0,
         "ai_revised": 1 if distilled else 0,
     }
+
+
+async def distill_successes(project: dict | None, graph: dict | None = None, *,
+                           limit: int = 6) -> list[dict]:
+    """把本项目**通关**的成功路径沉淀成可复用教训（2026-11-19 新增，P27）。
+
+    与 `distill_failures` 完全对称：
+    - 数据源从 `intents.failure_fingerprint` 换成 **已验证的攻击图路径 +
+      FINDINGS.md 台账**；
+    - 产物从 `avoid`（别走这条）换成 `chain` + `idea`（这样走通了）。
+
+    动机：P25 那场 40/40 的战役里 78 条台账中 **74 条**是可迁移的成功结论
+    （如「PHP 宽松比较可被 JSON 布尔 true 绕过」「布隆过滤器 mmh3 通用多碰撞」），
+    却没有任何代码路径把它们变成 lesson —— 失败有蒸馏、成功没有。
+
+    **只在本项目确已通关时产 lesson**（有正确提交的 flag 或 goal 节点），
+    否则把"运气"当"手法"。返回写入的 lesson 列表（空=样本不足，不是错误）。
+    """
+    from ..db import db as _db
+    from .successdistill import (
+        build_hint_lesson,
+        build_success_lesson,
+        facts_from_ledger,
+        winning_chain,
+    )
+
+    pid = str((project or {}).get("id") or "").strip()
+    if not pid:
+        return []
+    # 1) 必须先确认「真通了」：正确 flag 或图上有 goal
+    try:
+        row = await _db.fetchone(
+            "SELECT COUNT(*) AS n FROM flags WHERE project_id=? AND correct=1", (pid,)
+        )
+        n_flags = int((row or {}).get("n") or 0) if isinstance(row, dict) else 0
+    except Exception:
+        n_flags = 0
+    chain = ""
+    try:
+        chain = winning_chain(graph or {})
+    except Exception:
+        chain = ""
+    if n_flags <= 0 and not chain:
+        return []      # 没通关不产成功经验
+
+    # 2) 取可迁移事实。
+    # 2026-11-19（P30）：**优先用父台账里「本题贡献」的条目**（有肉）。
+    # P29 复盘发现：纯骨架 lesson（idea 全空）价值远低于台账流动的手法句 ——
+    # 而父台账（sharedledger）正是�����题收尾时抽出来的、已脱敏的手法集合。
+    # 顺序：① 本题台账（第一手）；② 父台账里 source=本题 的条目（已脱敏的手法）。
+    facts: list[str] = []
+    env_notes: list[tuple[str, str]] = []
+    try:
+        import os
+        from ..config import settings as _settings
+        ws = os.path.join(str(_settings.workspaces_dir), pid)
+        fp = os.path.join(ws, "FINDINGS.md")
+        if os.path.isfile(fp):
+            with open(fp, encoding="utf-8", errors="ignore") as f:
+                _ledger_text = f.read()
+            facts = facts_from_ledger(_ledger_text, limit=limit)
+            # P40-2：同一次读文件顺带取「提示 / 人工指令」（ENV 段）
+            try:
+                from .successdistill import facts_from_env_notes as _env_facts
+                env_notes = _env_facts(_ledger_text, limit=6)
+            except Exception:
+                env_notes = []
+    except Exception:
+        facts = []
+    # ② 父台账补肉：本台账抽不满时，从父台账找本题来源的条目
+    if len(facts) < 2:
+        try:
+            import os
+            from ..config import settings as _settings
+            from .sharedledger import read_shared
+            parent_id = str((project or {}).get("parent_id") or "").strip()
+            if parent_id:
+                parent_ws = os.path.join(str(_settings.workspaces_dir), parent_id)
+                for ln in read_shared(parent_ws, limit=200):
+                    # 条目形态：- [SHARED] <事实> | 来源: <题名> | 时刻: HH:MM
+                    if f"来源: {name_hint}" in ln if (name_hint := str((project or {}).get("name") or "")) else False:
+                        body = ln.split("]", 1)[1].split("|")[0].strip()
+                        if body and body not in facts:
+                            facts.append(body)
+                facts = facts[:limit]
+        except Exception:
+            pass
+
+    # P34：一条手法一条 lesson。
+    # 此前把 facts 拼成一条草稿，而 lesson_key 由 when|do|avoid|chain 决定、
+    # 本路径前三者恒空 → key 退化成 chain → 196 条手法塌进同一条 lesson，
+    # 每次 _merge_lesson 用新 idea 覆盖旧 idea（v1 实测只剩 1 条 idea，wins=2656）。
+    drafts: list[dict] = []
+    for _f in facts:
+        try:
+            _d = build_success_lesson(facts=[_f], chain=chain, confidence=0.6)
+        except Exception:
+            _d = None
+        if _d:
+            drafts.append(_d)
+    # P40-2：把「提示 / 人工指令」也做成判据型 lesson（origin=hint/steer）。
+    # 这类知识以前完全不进库：BCTF2026 那轮 5 题用了平台提示、7 题有人工干预，
+    # 知识库里含「steer/人工提示」的 lesson 是 0 条。
+    hint_drafts: list[dict] = []
+    try:
+        from .methodology import graph_methodology_signals as _graph_sig
+        _sig = sorted(_graph_sig(graph or {}))[:8]
+    except Exception:
+        _sig = []
+    for _kind, _fact in (env_notes or []):
+        try:
+            _hd = build_hint_lesson(_kind, _fact, when=_sig)
+        except Exception:
+            _hd = None
+        if _hd:
+            hint_drafts.append(_hd)
+    if not drafts and not hint_drafts:
+        return []
+    # P31-1(A)：台账手法同步回流 deskb 检索层。
+    # 此前 facts 只进 lesson（memory 表），三层检索（route/semroute/cve）
+    # 与 deskb atom 都看不见 —— 同手法下一场仍要重推。facts 已经过
+    # transferable_fact 脱敏（无 IP/flag/路径/密钥），够格进 campaign_atoms。
+    if facts:
+        try:
+            _backfill_deskb_campaign_atoms(facts, project=project)
+        except Exception:
+            pass  # 回写失败绝不能挡收尾
+    out: list[dict] = []
+    for draft in list(drafts) + hint_drafts:
+        try:
+            got = await upsert_lesson(draft)
+        except Exception:
+            continue
+        if got:
+            out.append(got)
+    return out
+
+
+def _backfill_deskb_campaign_atoms(facts: list[str], *, project: dict | None = None) -> dict:
+    """把已脱敏的台账手法追加进 deskb campaign_atoms.json（检索层回流）。
+
+    输入 facts 已经过 successdistill.transferable_fact 脱敏与"有手法"判定。
+    domain 按项目题型（ctf_category）归一；取不到默认 web。
+    返回 deskb.append_campaign_atoms 的统计；任何异常吞掉返回空。
+    """
+    import os
+    import sys
+    try:
+        from ..config import REPO_ROOT as _root
+        tools_dir = os.path.join(str(_root), "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import deskb  # type: ignore
+    except Exception:
+        return {}
+    cat = str(((project or {}).get("config") or {}).get("ctf_category") or "").strip().lower()
+    domain = cat if cat in ("web", "pwn", "reverse", "crypto", "misc") else "web"
+    entries = []
+    for f in facts or []:
+        s = str(f or "").strip()
+        if len(s) < 12:
+            continue
+        entries.append({
+            "atom": s,
+            "condition": "",
+            "domain": domain,
+            "tags": [],
+            "derived_signal": s,
+        })
+    if not entries:
+        return {}
+    try:
+        return deskb.append_campaign_atoms(entries)
+    except Exception:
+        return {}
 
 
 async def distill_failures(project: dict | None, graph: dict | None = None, *,

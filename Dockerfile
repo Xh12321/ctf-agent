@@ -18,7 +18,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_TRUSTED_HOST=mirrors.aliyun.com \
     NPM_CONFIG_REGISTRY=https://registry.npmmirror.com \
     CTF_AGENT_HOSTED=1 \
-    CTF_AGENT_LLM_GATEWAY=1 \
     CTF_AGENT_HOST=0.0.0.0 \
     CTF_AGENT_PORT=2333 \
     CTF_AGENT_PI_BIN=pi \
@@ -29,6 +28,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CTF_AGENT_SUPERVISOR_MODEL=deepseek-flash \
     CTF_AGENT_EVOLVE_MODEL=deepseek-flash \
     CTF_AGENT_REPORT_MODEL=deepseek-flash \
+    CTF_AGENT_BENCHMARK_MAX_CONCURRENCY=4 \
+    CTF_AGENT_PI_PER_PROJECT=3 \
     PI_TELEMETRY=0 \
     PI_SKIP_VERSION_CHECK=1 \
     PI_OFFLINE=1 \
@@ -81,12 +82,20 @@ WORKDIR /opt/ctf-agent/backend
 
 COPY backend/requirements.txt /opt/ctf-agent/backend/requirements.txt
 
+# 解题工具依赖说明：cryptolab/csidh.py 用 sympy、keyforge.py 用 asn1crypto、
+# dotnetmeta.py 用 dnfile/dncil。apt 的 python3-* 装进系统 Python，而 venv 设了
+# include-system-site-packages=false，必须显式装进 venv；fpylll 还需 cysignals 才能导入。
 RUN set -eux; \
     python3 -m venv /opt/ctf-agent/venv; \
     /opt/ctf-agent/venv/bin/pip install --upgrade pip; \
     grep -v -i weasyprint /opt/ctf-agent/backend/requirements.txt > /tmp/req.txt; \
     /opt/ctf-agent/venv/bin/pip install --no-cache-dir -r /tmp/req.txt; \
-    /opt/ctf-agent/venv/bin/pip install --no-cache-dir pwntools pycryptodome gmpy2 z3-solver ropper capstone pyelftools fpylll numpy; \
+    /opt/ctf-agent/venv/bin/pip install --no-cache-dir pwntools pycryptodome gmpy2 z3-solver ropper capstone pyelftools fpylll numpy cysignals; \
+    /opt/ctf-agent/venv/bin/pip install --no-cache-dir sympy asn1crypto dnfile dncil; \
+    for p in PyJWT pymysql psycopg2-binary redis ldap3 ecdsa Pillow impacket volatility3; do \
+      /opt/ctf-agent/venv/bin/pip install --no-cache-dir "$p" || echo "[pip] skip $p"; \
+    done; \
+    /opt/ctf-agent/venv/bin/python -c "import sympy, asn1crypto, dnfile, dncil, fpylll, pwn, z3, gmpy2, jwt, pymysql, psycopg2, redis, ldap3, ecdsa, PIL, impacket; print('[build] 解题库自检通过')"; \
     npm install -g @earendil-works/pi-coding-agent; \
     npm cache clean --force; \
     rm -rf /root/.npm /tmp/req.txt; \
@@ -97,14 +106,54 @@ RUN set -eux; \
     command -v pi >/dev/null; \
     pi --version || true
 
+# 实战补充工具（放在重量级层之后，避免改动使 apt/pip/npm 层失效）：
+#   ncurses-term  —— 没有它 gdb/tmux/vim 在里面会报 setupterm 错
+#   patchelf/qemu-user-static —— pwn 题改 ld、跑 ARM/MIPS 二进制
+#   tcpdump —— 协议题抓包；radare2/upx Debian 源里没有（见 HOSTED.md 已知缺失）
+# 2026-11-28 审计补齐：sqlite3 CLI、JDK（javap/JNDI/ysoserial 类）、ldap-utils、
+#   APK 反编译（apktool/aapt）、取证（sleuthkit/testdisk/pngcheck）、条码/二维码
+# P42 内网渗透：ssh 客户端（隧道/跳板/密钥）、sshpass、SNMP、NetBIOS、Kerberos、NFS、telnet
+ENV TERM=xterm-256color
+RUN set -eux; \
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources; \
+    fi; \
+    apt-get update; \
+    for p in ncurses-term patchelf upx-ucl qemu-user-static tcpdump net-tools \
+             python3-pip libseccomp2 locales-all \
+             sqlite3 openjdk-17-jdk-headless ldap-utils zbar-tools qrencode \
+             pngcheck sleuthkit testdisk apktool libc6-arm64-cross \
+             exfatprogs dosfstools \
+             openssh-client sshpass snmp nbtscan onesixtyone proxychains4 \
+             krb5-user nfs-common inetutils-telnet smbmap arp-scan; do \
+      apt-get install -y --no-install-recommends "$p" || echo "[docker] skip $p"; \
+    done; \
+    apt-get clean; rm -rf /var/lib/apt/lists/*; \
+    ! command -v patchelf >/dev/null || patchelf --version; \
+    ! command -v sqlite3 >/dev/null || sqlite3 --version; \
+    ! command -v java >/dev/null || java -version 2>&1 | head -1; \
+    command -v ssh && command -v sshpass && command -v snmpwalk && command -v nbtscan
+
 COPY backend/ctfagent /opt/ctf-agent/backend/ctfagent
-COPY skills /opt/ctf-agent/skills
 COPY pi/extensions /opt/ctf-agent/pi/extensions
 COPY tools /opt/ctf-agent/tools
 COPY scripts/docker-entrypoint.sh /opt/ctf-agent/docker-entrypoint.sh
+# P35-1 的 curl 观测垫片：http_trace.ensure_shim() 从 REPO_ROOT/scripts 取，
+# 不打包的话托管容器里看不到任何 curl 流量（缓存/去重/重复提示全部失效）。
+COPY scripts/curl-trace.sh /opt/ctf-agent/scripts/curl-trace.sh
+# 跨场经验种子库（只含 memory: 786 lesson / 607 episode，无历史战况）。
+# 入口脚本在 data/ctfagent.db 不存在时自动落位；已存在则不覆盖。
+COPY deploy/hosted-seed/ctfagent.db /opt/ctf-agent/seed/ctfagent.db
+# 运行时必需：tools/route.py 读 SOP.md + playbooks/cards/ 做开题路由；
+# app_version.py 读 VERSION。缺任何一个都会让路由闸门失效。
+COPY playbooks /opt/ctf-agent/playbooks
+COPY SOP.md /opt/ctf-agent/SOP.md
+COPY VERSION /opt/ctf-agent/VERSION
 
 RUN chmod 0755 /opt/ctf-agent/docker-entrypoint.sh \
-    && find /opt/ctf-agent/backend/ctfagent -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+    && chmod 0755 /opt/ctf-agent/tools/bin/fscan 2>/dev/null || true; \
+    test -x /opt/ctf-agent/tools/bin/fscan && echo "[build] fscan 就位" || echo "[build] 警告: fscan 缺失"; \
+    find /opt/ctf-agent/backend/ctfagent -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 
 EXPOSE 2333
 

@@ -41,13 +41,45 @@ _SPECIALIZED_RE = re.compile(
 _TRANSFERABLE_PREFIX = re.compile(r"^(手法 |线索：|避免：|entry )")
 
 _CUE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("error_reflects_input", ("traceback", "jinja", "undefined", "ssti", "templateerror")),
-    ("debug_endpoint", ("debug", "werkzeug", "console", "phpinfo")),
-    ("auth_surface", ("login", "admin", "jwt", "session", "oauth")),
-    ("file_read_surface", ("lfi", "include", "path traversal", "file_read")),
-    ("inject_surface", ("sqli", "union select", "ssti", "ognl", "spel")),
-    ("upload_surface", ("upload", "multipart")),
-    ("deserialize_surface", ("deserialize", "pickle", "ysoserial")),
+    # 2026-11-25（P34）：关键词补齐中文语体。
+    # 此前全是英文关键词（login/jwt/pickle…），而战役台账与题面标题几乎全是
+    # 中文 —— 实测 196 条原子手法里只有 27% 能算出任何 cue，剩下的即使沉淀
+    # 成 lesson 也永远匹配不上攻击图信号，等于没沉淀。
+    ("error_reflects_input", (
+        "traceback", "jinja", "undefined", "ssti", "templateerror",
+        "回显", "报错", "异常栈", "模板错误",
+    )),
+    ("debug_endpoint", (
+        "debug", "werkzeug", "console", "phpinfo", "调试", "控制台",
+    )),
+    ("auth_surface", (
+        "login", "admin", "jwt", "session", "oauth",
+        "越权", "鉴权", "认证", "登录", "会话", "令牌", "权限", "未授权", "后台",
+    )),
+    ("file_read_surface", (
+        "lfi", "include", "path traversal", "file_read",
+        "文件读取", "任意读", "路径遍历", "文件包含", "源码泄露",
+    )),
+    ("inject_surface", (
+        "sqli", "union select", "ssti", "ognl", "spel",
+        "注入", "模板注入", "命令注入",
+    )),
+    ("upload_surface", ("upload", "multipart", "上传")),
+    ("deserialize_surface", (
+        "deserialize", "pickle", "ysoserial", "反序列化", "沙箱逃逸",
+    )),
+    # P34 新增三个形状：中文台账里最常见、但此前压根没有 cue 可挂的类别。
+    # 新增 cue 必须同步登记进 methodology.CUE_TOKENS，否则 scrub 时被丢。
+    ("crypto_oracle", (
+        "oracle", "线性化", "长度扩展", "同态", "密钥恢复", "明文恢复",
+        "碰撞", "wiener", "cbc-mac", "格基",
+    )),
+    ("source_leak", (
+        "源码", "docker-compose", "secret_key", "配置泄露", "密钥泄露", "凭证泄露",
+    )),
+    ("rce_surface", (
+        "命令执行", "代码执行", "rce", "任意执行", "提权",
+    )),
 )
 # 夺旗位置模板不进跨目标记忆，不学 grep flag{
 _FLAG_HUNT_NOISE = re.compile(

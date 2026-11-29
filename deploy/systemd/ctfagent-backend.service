@@ -17,7 +17,7 @@ Environment=CTF_AGENT_FORCE_HTTPS=true
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin
 EnvironmentFile=-__REPO__/backend/data/ctfagent-claude.env
 ExecStartPre=/bin/mkdir -p __REPO__/backend/data/logs
-ExecStart=/usr/bin/python3 -m ctfagent.main
+ExecStart=/bin/bash __REPO__/scripts/run-backend.sh
 Restart=always
 RestartSec=3
 TimeoutStopSec=40

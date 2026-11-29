@@ -10,11 +10,19 @@ from ..config import REPO_ROOT
 
 # 写入从者/子智能体提示的短指针：清单在 skill 里，禁止把目录塞进系统提示。
 KIT_SKILL_HINT = (
-    "需要仓库里已有的工具路径时，调用 skill `pentest-kit`。"
+    # 2026-11-19（P29）：明确告知 skill 已随本回合加载 —— 本场实测模型
+    # 花 28 条 thought 去 `find /` 全盘搜 skill 路径（它以为要去磁盘找）。
+    "需要仓库里已有的工具路径时，看 skill `pentest-kit`"
+    "（**它已随本回合自动加载进你的上下文，不要去找文件、不要 find/ls 搜路径**）。"
     "该环境不一定是某一发行版。禁止假设 /usr/bin 或 /usr/share 下有扫描器或词表，禁止去读这些路径。"
     "未在该 skill 列出的文件当不存在。禁止 which / command -v / type / ls 词表目录 / 猜包名。"
-    "利用 payload 被 WAF 或 403/406 拦截页拦住时，调用 skill `waf-bypass-methodology`；"
-    "路径级 401/403 先走该 skill 里的 bypass-403。"
+    # 2026-11-19（P29）：静态 skill `waf-bypass-methodology` 在 P14 架构收敛时已删除
+    # （内容迁进 deskb 专题笔记）。旧文案让模型去调一个不存在的 skill，
+    # 本场实测 28 条 thought 在 find / 全盘搜 skill 路径。改成真实存在的 deskb。
+    "利用 payload 被 WAF 或 403/406 拦截页拦住时，读 deskb 专题笔记："
+    "`python3 {repo}/tools/deskb.py doc WAF编码绕过payload`（另有两篇："
+    "`doc WAF协议层绕过`、`doc WAF参数层绕过`）；"
+    "路径级 401/403 先走下面的 bypass-403。"
 )
 
 KIT_RULES = """# 本机工具纪律
@@ -23,7 +31,8 @@ KIT_RULES = """# 本机工具纪律
 - 未列出的文件当不存在。不要编造系统路径，也不要因为读不到词表就改去猜别的目录。
 - HTTP 优先 `http_request`。没有词表文件时不要开目录爆破。
 - CTF 与红队一律禁止超过 10 万行的词表：端口全表、账号密码、子目录、子域名、host 碰撞、哈希碰撞都算。禁止 rockyou（~1400 万）与 dirbuster medium（220560）。目录最大用中档 87664；子域/host 只用 dnsmap（17576）；口令最大 metasploit password.lst（88406）。
-- 开局策略见 skill `recon-fanout` / `recon-spiral`。本 skill 只给仓库内真实路径。
+- 开局策略见系统提示的「执行纪律」与 `python3 {repo}/tools/deskb.py doc CTF实战配方`。
+  本 skill 只给仓库内真实路径。
 """
 
 
@@ -54,7 +63,8 @@ def kit_web(repo_root: str) -> str:
     bypass = f"{repo_root}/tools/bypass-403/bypass-403.sh"
     return f"""# 仓库内工具
 - JS 接口：`python3 {jsfinder} -u <url> -ou js_urls.txt -os js_subs.txt`
-- 路径级 401/403：已确认后 `bash {bypass} http://<host> <path>`。载荷被 WAF/拦截页拦住时读 skill `waf-bypass-methodology`。
+- 路径级 401/403：已确认后 `bash {bypass} http://<host> <path>`。载荷被 WAF/拦截页拦住时
+  读 `python3 {repo_root}/tools/deskb.py doc WAF编码绕过payload`。
 - HTTP：用 `http_request`。不要写死 curl、nmap、ffuf、sqlmap、nuclei 的系统路径。本仓库没有这些二进制，也没有系统词表。
 - 经开放代理或 SSRF 打内层登录：先读表单 action，把同一方法与 body 转发到认证处理接口。外层打在代理外壳或站点根路径上，不等于内层收到账密。
 """
@@ -185,8 +195,8 @@ description: >
   you need a listed file for an unknown surface. Encoding, crypto,
   protocol, or a hinted path is local python3 / openssl / http_request,
   not this skill. Never which / ls wordlists.
-  Shared by CTF and red team. Not recon policy — that is recon-fanout /
-  recon-spiral.
+  Shared by CTF and red team. Not recon policy — that lives in the system
+  prompt discipline and `tools/deskb.py doc CTF实战配方`.
 ---
 """
 
@@ -195,10 +205,22 @@ def commander_kit(repo_root: str | None = None, *, objective: str | None = None)
     """清单正文（无 YAML）。objective 忽略：目录对 CTF/红队共用，策略在 recon skill。"""
     del objective
     root = repo_root if repo_root is not None else str(REPO_ROOT)
-    parts = [KIT_RULES, kit_web(root), kit_dirsearch(root), kit_wordlists(root),
-             kit_secrets(root), kit_cloud(root), KIT_EXTRA_WEB, KIT_EXTRA_LATERAL,
-             KIT_TUNNEL, KIT_BIN]
+    # 2026-11-19（P29）：把 {repo} 渲染成真实绝对路径 —— 留占位符会让模型去猜路径
+    # （本场实测 28 条 thought 在 find / 搜 skill，部分就是被未渲染的占位符带偏）。
+    def _r(t: str) -> str:
+        return t.replace("{repo}", str(root))
+
+    rules = _r(KIT_RULES)
+    parts = [rules, kit_web(root), kit_dirsearch(root), kit_wordlists(root),
+             kit_secrets(root), kit_cloud(root), _r(KIT_EXTRA_WEB),
+             _r(KIT_EXTRA_LATERAL), _r(KIT_TUNNEL), _r(KIT_BIN)]
     return "\n".join(p for p in parts if p).strip() + "\n"
+
+
+def kit_skill_hint(repo_root: str | None = None) -> str:
+    """KIT_SKILL_HINT 带 {repo} 渲染版（提示词里用这个，别用裸常量）。"""
+    root = repo_root if repo_root is not None else str(REPO_ROOT)
+    return KIT_SKILL_HINT.replace("{repo}", str(root))
 
 
 def skill_markdown(repo_root: str | None = None) -> str:

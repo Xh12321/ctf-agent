@@ -74,3 +74,30 @@ tools/blobfit.py --file <path> --top 5
 - dump 出的结构先 hexdump 人工确认边界,再写解析(obs 只给观测
   不给假设);
 - 解完 retro:technique 回填本册,新家族进 radar.md。
+
+## 6. 客户端包（APK / Electron asar / 桌面）——v3
+
+**第一动作不是反汇编，是收素材**：客户端加密的全部输入都在包里。
+
+```bash
+tools/keyforge.py apk <app.apk> --prefix 'flag{'
+tools/keyforge.py asar <app.asar>      # Electron：先解包再搜
+tools/keyforge.py dir <解开的目录>
+```
+
+- 素材包括：`res/raw`/`assets` 高熵文件、DEX `fill-array-data` 数组、Base64 常量、
+  短 ASCII 串、数字/hex 常量、签名证书（**只取单张 DER**）及其 sha256/sha1/md5/b64；
+- 变换自动枚举：循环 XOR、单字节 XOR、逐字节循环移位 XOR、加减、RC4、AES-ECB/CBC；
+- 组合自动枚举：单素材/变体、两素材异或（seed⊕证书摘要型）、字符串+数字拼接；
+- 明文判据：flag 形态优先，其次长可打印；命中打印 recipe 并可回环复算。
+
+**密钥在 JS 里运行时拼出来**：`tools/jseval.py sweep main.js` → `func --name derive*`；
+**原生 .so 硬编码密钥 + 自定义帧**：`tools/nativeproto.py scan` → `replay --auto-role`
+（响应 HMAC 自证角色，不需要真机/hook）。
+
+**坑**（全是真实误判源）：
+1. 证书哈希算成整段 PKCS#7 —— 必须只哈希单张证书 DER；
+2. Base64 缺 `=` 填充（43/44 字符常量）；
+3. 两层密钥只用了其中一层；
+4. 多 dex：密文不在 `classes.dex`；
+5. 对二进制密钥做 rot13 会造出"看起来像 flag"的假明文。

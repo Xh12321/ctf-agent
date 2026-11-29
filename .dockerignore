@@ -43,3 +43,14 @@ Dockerfile
 scripts/export-hosted-image.sh
 # 技能说明必须进镜像；其它 md 仍排除
 !/skills/**/*.md
+# 开题路由闸门运行时必需：tools/route.py 读 SOP.md + playbooks/cards/*.md
+!/SOP.md
+!/playbooks
+!/playbooks/**
+!/VERSION
+# 知识库检索层：deskb 的 docs / writeups / 能力清单都是 .md，被上面 `*.md` 排掉了
+!/tools/CAPABILITIES.md
+!/tools/deskb_data/**
+# 托管镜像的知识种子库（只含 memory，无历史战况）
+!/deploy/hosted-seed
+!/deploy/hosted-seed/*.db

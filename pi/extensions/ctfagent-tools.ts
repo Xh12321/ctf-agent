@@ -1,10 +1,48 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 
 const BLOCKED = new Set(["bash", "powershell", "edit", "write", "grep", "find", "ls"]);
+
+// P35-4（2026-11-25）：加载期容错。
+// 此前这里是一次裸 fetch —— 后端一忙/网络一抖就 `fetch failed`，
+// Pi 进程直接起不来，那一整轮该工人缺席。实测 36 条 error 打在 12 道题上
+// （a-03/a-07/a-13/g-02/g-04/g-05/g-12/g-16/g-18/g-20/g-21），
+// a-07 的 thought 里模型甚至开始自行诊断这个错。
+const LOAD_TIMEOUT_MS = 5000;
+const LOAD_ATTEMPTS = 4;
+
+function toolsCachePath(pid: string): string {
+  const explicit = (process.env.CTF_AGENT_TOOLS_CACHE || "").trim();
+  if (explicit) return explicit;
+  const tmp = (process.env.TMPDIR || "/tmp").replace(/\/+$/, "");
+  return `${tmp}/ctfagent-tools-${pid}.json`;
+}
+
+async function fetchJsonWithRetry(
+  url: string,
+  init: RequestInit,
+  attempts = LOAD_ATTEMPTS,
+): Promise<any> {
+  let last: unknown;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      const r = await fetch(url, { ...init, signal: AbortSignal.timeout(LOAD_TIMEOUT_MS) });
+      if (r.ok) return await r.json();
+      // 5xx / 429 值得重试；4xx 是配置问题，重试没意义
+      if (!(r.status >= 500 || r.status === 429)) throw new Error(`HTTP ${r.status}`);
+      last = new Error(`HTTP ${r.status}`);
+    } catch (e) {
+      last = e;
+    }
+    if (i < attempts - 1) {
+      await new Promise((r) => setTimeout(r, 200 * 3 ** i)); // 200 / 600 / 1800ms
+    }
+  }
+  throw last instanceof Error ? last : new Error(String(last));
+}
 
 function underSkillsDir(cwd: string, rawPath: string): boolean {
   const skillsRoot = resolve(cwd, ".agents", "skills");
@@ -79,12 +117,39 @@ export default async function (pi: ExtensionAPI) {
 
   if (!pid) return;
 
-  const res = await fetch(`${base}/api/projects/${pid}/agent-tools`, { headers });
-  if (!res.ok) {
-    throw new Error(`ctfagent tools list HTTP ${res.status}`);
+  let tools: any[] = [];
+  try {
+    const body = await fetchJsonWithRetry(`${base}/api/projects/${pid}/agent-tools`, { headers });
+    tools = Array.isArray(body?.tools) ? body.tools : [];
+    if (tools.length) {
+      try {
+        writeFileSync(
+          toolsCachePath(pid),
+          JSON.stringify({ tools, base, saved_at: Date.now() }),
+        );
+      } catch {
+        /* 缓存写失败不影响启动 */
+      }
+    }
+  } catch (e) {
+    // 拉不到清单时用上次成功的缓存启动 —— 工具调用本身仍走 HTTP，
+    // 后端恢复后本进程就能正常干活，比整轮缺席强得多。
+    try {
+      const cached = JSON.parse(readFileSync(toolsCachePath(pid), "utf8"));
+      if (Array.isArray(cached?.tools) && cached.tools.length) {
+        tools = cached.tools;
+        console.error(
+          `[ctfagent-tools] 工具清单拉取失败（${String(e)}），`
+          + `已改用本地缓存 ${tools.length} 个工具（saved_at=${cached.saved_at}）`,
+        );
+      }
+    } catch {
+      /* 没缓存 */
+    }
+    if (!tools.length) {
+      throw new Error(`ctfagent tools list 拉取失败且无可用缓存：${String(e)}`);
+    }
   }
-  const body = await res.json();
-  const tools = body.tools || [];
   for (const t of tools) {
     const name = String(t.name || "");
     if (!name) continue;

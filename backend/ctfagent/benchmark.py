@@ -751,6 +751,18 @@ async def _bind_container(sub_project: dict, addrs: list) -> dict:
             h = str(focus).split(":")[0].strip()
             if h:
                 target = h
+            # P37-5：焦点入口（真正要打的那个）常常比 web 起得慢，而上面那次
+            # wait_addrs_ready 是「任一地址通就返回」。这里单独再等焦点入口一次，
+            # 避免首回合就对着未就绪的端口刷 Connection refused。
+            # 实测那轮全会话 173 次连接失败，集中在几道刚起容器的题上。
+            try:
+                if ready_to > 0:
+                    await wait_addrs_ready(
+                        [str(focus)], timeout_sec=min(float(ready_to), 20.0),
+                        interval_sec=1.0,
+                    )
+            except Exception:
+                pass
     if surfaces:
         cfg["benchmark"]["entry_surface"] = surfaces
     new_h = str(target or "").split(":")[0].strip().lower()
@@ -767,6 +779,10 @@ async def _bind_container(sub_project: dict, addrs: list) -> dict:
     return {"addrs": addrs, "target": target, "scope": scope}
 
 
+# 平台返回的"容器确实在跑"状态。除此之外（available/stopped/pending/空）都要重启。
+_CONTAINER_RUNNING_STATES = frozenset({"running", "started", "up", "healthy"})
+
+
 async def reuse_open_container(sub_project: dict) -> dict | None:
     """平台上该题容器仍开着则复用（不新开、不烧 attempt）。"""
     client, uc = await _client_for_sub(sub_project)
@@ -779,8 +795,11 @@ async def reuse_open_container(sub_project: dict) -> dict | None:
     ch = next((c for c in (challenges or []) if str(c.get("unique_code") or "") == str(uc)), None)
     if not ch:
         return None
-    st = str(ch.get("container_status") or "stopped")
-    if st == "stopped":
+    st = str(ch.get("container_status") or "stopped").strip().lower()
+    # 只有明确"在跑"的平台状态才允许复用。2026-11-09 实测：平台会返回
+    # `available`（已注册但进程没起来），旧逻辑把它当成 open → 复用 → 一直 502，
+    # HELM 因此空转 26 分钟才发现要 close+start。把"未知/未在跑"一律当需要启动。
+    if st not in _CONTAINER_RUNNING_STATES:
         return None
     addrs = ch.get("container_addr") or []
     if not addrs:

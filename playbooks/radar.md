@@ -74,6 +74,28 @@ tools/fingerprint.py --explain <规则>
 命中 0 条时退出码为 1，可直接接 `|| tools/kbfind.py --any <关键词>` 兜底。
 本表只用于工具没覆盖到的新特征。
 
+
+## 7. 客户端/协议/新栈特征（v3）
+
+| 特征 | 攻击族 | 工具/入口 |
+|---|---|---|
+| APK 里 `res/raw`/`assets` 有 16~512B 高熵文件 | 客户端密钥素材组合（证书 DER 摘要⊕Base64 常量） | `keyforge.py apk` |
+| DEX 里 `fill-array-data` 字节数组 + 邻近 `const-string` | 硬编码密文 + 循环 XOR 密钥 | `keyforge.py`（自动解析 fill-array） |
+| `lib*.so` 命中 `expand 32-byte k` + 二进制帧 | 硬编码 ChaCha20/HMAC 重放 | `nativeproto.py scan/replay` |
+| Electron `app.asar` / main.js 里密钥"运行时拼" | JS 常量/派生函数求值 | `jseval.py sweep/func` |
+| 登录前返回 `difficulty`/`0000` 挑战 | PoW 求解（难度语义先行） | `pow.py solve` |
+| 数量/金额接近 `2^31`/`2^32` 行为异常 | int64 校验 vs int32 结算回绕 | `wrapcalc.py plan` |
+| 端点回 `_links`/`actuator`/`jolokia` | Tomcat MBean 写文件 → JSP | `actuator.py exploit` |
+| `_next/static` + `Next-Action` 请求 | RSC Flight 反序列化 | `rsc.py discover/exec` |
+| `/@vite/client`、`sourcesContent`、`/src/*.tsx` | dev server 源码收割 + 未注册路由 | `srcmap.py vite/routes` |
+| JSON 带 `parent_ref`/`expand=members` | 引用图遍历 / 能力引用越权 | `refwalk.py` |
+| `sign`/`authorization` 可复用、公开证书 | 材料当 key + 作用域仅 Host | `sigaudit.py mac/scope` |
+| JWT + `ldap(s)://` + 允许列表 | alg=none / ldaps / 十进制 IP | `jwtkit --alg none` + `routebypass url` |
+| 应用允许填 `base_url`/模型地址 | 伪造模型响应驱动 MCP 工具 | `templates/llm_agent_hijack.py` |
+| 8545/8301 JSON-RPC 无鉴权 | 调试 RPC 直接改状态 | `evmrpc.py auto` |
+| `path=`/`file=` 读资源接口 | 根目录边界用错 → 任意文件读 | `fileparam.py probe` |
+| 搜索参数 + WAF（字面/UTF-8） | SQLi 编码通道 + 盲注 | `sqlchain.py waf/extract` |
+
 ## 纪律
 - radar 命中 ≠ 跳过验证:每族入场仍要写**可证伪预期**;
 - 命中旧战役原型时 retro 记 `--lineage carried`,吃旧账要自知;

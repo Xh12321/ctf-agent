@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import sqlite3
 import time
 from collections import defaultdict
 from typing import Any
@@ -92,13 +93,31 @@ async def upsert_node(project_id: str, node: NodeIn, run_id: str | None = None) 
     else:
         created = True
         nid = new_id("n_")
-        await db.execute(
-            """INSERT INTO nodes(id, project_id, key, type, title, detail, severity,
-                   is_rce, risk_score, tags, status, created_at, updated_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (nid, project_id, node.key, node.type, node.title, detail, node.severity,
-             int(node.is_rce), score, tags, node.status, ts, ts),
-        )
+        try:
+            await db.execute(
+                """INSERT INTO nodes(id, project_id, key, type, title, detail, severity,
+                       is_rce, risk_score, tags, status, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (nid, project_id, node.key, node.type, node.title, detail, node.severity,
+                 int(node.is_rce), score, tags, node.status, ts, ts),
+            )
+        except sqlite3.IntegrityError:
+            # 并发工人同时 add_node 同一个 key：check-then-insert 之间被另一会话抢先。
+            # 不重试 INSERT，直接转成 UPDATE（与已存在分支同语义），避免工具调用报错。
+            created = False
+            existing = await db.fetchone(
+                "SELECT id FROM nodes WHERE project_id=? AND key=?", (project_id, node.key)
+            )
+            if not existing:
+                raise
+            nid = existing["id"]
+            await db.execute(
+                """UPDATE nodes SET type=?, title=?, detail=?, severity=?, is_rce=?,
+                       risk_score=?, tags=?, status=?, updated_at=?
+                   WHERE project_id=? AND key=?""",
+                (node.type, node.title, detail, node.severity, int(node.is_rce),
+                 score, tags, node.status, ts, project_id, node.key),
+            )
     row = await db.fetchone("SELECT * FROM nodes WHERE id=?", (nid,))
     await emit(project_id, "node", _serialize_node(row), run_id=run_id)
     if orig_key and orig_key != node.key:
@@ -858,7 +877,7 @@ def _vuln_pivot_tags(tags: list | None) -> bool:
 
 
 def _should_promote_intranet_host(host: str, tags: list | None, primary: str) -> bool:
-    """跳板发现的内网地址升成 target；入口、邻题、同机 vhost、纯线索不升。"""
+    """跳板发现的内网地址升成 target；���口、邻题���同机 vhost、纯线索不升。"""
     host = (host or "").strip().lower().split(":")[0].rstrip(".")
     if not host:
         return False
@@ -2766,19 +2785,72 @@ async def _open_strategy_keys(project_id: str) -> set[str]:
     return {r["strategy_key"] for r in rows if r.get("strategy_key")}
 
 
+_INTENT_LAST_WALL: dict[str, float] = {}
+# P40-1：单次刷新最多给多少个节点派生意图（首次全量时才用得上）
+_INTENT_NODE_CAP = 60
+# P40-1：长时间没人动的 open 意图自动搁置（秒）与保底保留条数
+_INTENT_STALE_SEC = 1800
+_INTENT_KEEP_TOP = 20
+
+
+async def expire_stale_intents(
+    project_id: str, *, stale_sec: float | None = None, keep_top: int | None = None,
+) -> int:
+    """把长期没人执行的 open 意图搁置（P40-1）。
+
+    BCTF2026 实测：全局生成 2824 条意图，open 1690（60%），而 `attempt_count`
+    合计只有 120（4.2%）—— 意图池无界增长，把一个 37 题的任务撑成几千条待办，
+    既稀释 top-N 排序，也让「局面备忘」失去信息量。
+    """
+    sec = float(_INTENT_STALE_SEC if stale_sec is None else stale_sec)
+    keep = int(_INTENT_KEEP_TOP if keep_top is None else keep_top)
+    if sec <= 0:
+        return 0
+    cutoff = now() - sec
+    try:
+        rows = await db.fetchall(
+            "SELECT id FROM intents WHERE project_id=? AND status='open' AND attempt_count=0"
+            " AND updated_at<? AND id NOT IN ("
+            "   SELECT id FROM intents WHERE project_id=? AND status='open'"
+            "   ORDER BY priority DESC, updated_at DESC LIMIT ?)",
+            (project_id, cutoff, project_id, keep),
+        )
+    except Exception:
+        return 0
+    n = 0
+    for r in rows or []:
+        try:
+            await set_intent_status(
+                project_id, r["id"], "deferred",
+                result_summary="长时间未被执行，自动搁置（意图池治理）",
+            )
+            n += 1
+        except Exception:
+            continue
+    if n:
+        invalidate_graph_cache(project_id)
+    return n
+
+
 async def refresh_derived_intents(project_id: str, run_id: str | None = None, *, force: bool = False) -> dict:
     """按当前 hypothesize 规则补派生，并搁置过时 tactic。
 
     规则升级后旧图不会自动长出 secret_mount，也不会自行丢掉 SSRF 上的 weaponize。
     每个 run 开头跑一次即可。短 TTL 避免热路径每轮全量刷新。
+
+    P40-1：**增量派生** —— 首次全量（受 `_INTENT_NODE_CAP` 限制），之后只给
+    `updated_at` 变过的节点派生。此前每次刷新都遍历全图，节点数 × 战术数
+    直接把意图池撑爆（实测单题 629 条，尝试率 2%）。
     """
     now_m = time.monotonic()
     if not force and (now_m - _INTENT_AT.get(project_id, 0.0)) < _INTENT_TTL_SEC:
-        return {"opened": 0, "stale_deferred": 0, "skipped": True}
+        return {"opened": 0, "stale_deferred": 0, "expired": 0, "skipped": True}
     _INTENT_AT[project_id] = now_m
     from .hypothesize import stale_tactics_for_node
     from .model import FindingIn
 
+    wall = now()
+    prev_wall = _INTENT_LAST_WALL.get(project_id)
     nodes = await db.fetchall("SELECT * FROM nodes WHERE project_id=?", (project_id,))
     before = await _open_strategy_keys(project_id)
     stale_deferred = 0
@@ -2786,8 +2858,18 @@ async def refresh_derived_intents(project_id: str, run_id: str | None = None, *,
     serialized = [_serialize_node(raw) for raw in nodes]
     node_by_key = {n["key"]: n for n in serialized}
     brief = await _project_brief_text(project_id)
-    for node in serialized:
+    # 增量：只给上次刷新之后变过的节点派生
+    if prev_wall:
+        targets = [n for n in serialized if float(n.get("updated_at") or 0) > prev_wall]
+    else:
+        targets = list(serialized)
+    if len(targets) > _INTENT_NODE_CAP:
+        targets.sort(key=lambda n: -float(n.get("updated_at") or 0))
+        targets = targets[:_INTENT_NODE_CAP]
+    for node in targets:
         await derive_intents_for_node(project_id, node, run_id=run_id)
+    # 过时 tactic 的搁置要在全图上做（只改状态，不新增）
+    for node in serialized:
         for tac in stale_tactics_for_node(node, brief=brief):
             if await _defer_intent_tactic(project_id, node.get("key") or "", tac, reason, run_id=run_id):
                 stale_deferred += 1
@@ -2812,8 +2894,15 @@ async def refresh_derived_intents(project_id: str, run_id: str | None = None, *,
         stale_deferred += await defer_ineligible_hop_auth(project_id, run_id=run_id)
     except Exception:
         pass
+    expired = 0
+    try:
+        expired = await expire_stale_intents(project_id)
+    except Exception:
+        expired = 0
+    _INTENT_LAST_WALL[project_id] = wall
     after = await _open_strategy_keys(project_id)
-    return {"opened": max(0, len(after - before)), "stale_deferred": stale_deferred}
+    return {"opened": max(0, len(after - before)), "stale_deferred": stale_deferred,
+            "expired": expired}
 
 
 async def derive_intents_for_finding(
@@ -2861,27 +2950,63 @@ async def _intent_deps_ready(project_id: str, item: dict) -> bool:
     return True
 
 
+async def reap_stale_active_intents(project_id: str, *, stale_sec: float = 1800) -> int:
+    """把卡在 `active` 的僵尸意图放回 `open`（P45-2 状态机卫生）。
+
+    一个意图被分配给某轮，如果那轮异常退出/被停跑，它会永远停在 active，
+    既占着"frontier 首位"，又不会被重新挑选。实测 active 270 条里有相当比例是这种。
+    """
+    if stale_sec <= 0:
+        return 0
+    try:
+        cutoff = now() - stale_sec
+        rows = await db.fetchall(
+            "SELECT id FROM intents WHERE project_id=? AND status='active'"
+            " AND IFNULL(attempt_count,0)=0 AND COALESCE(updated_at, created_at)<?",
+            (project_id, cutoff),
+        )
+        for r in rows or []:
+            await db.execute(
+                "UPDATE intents SET status='open', updated_at=? WHERE id=?", (now(), r["id"]))
+        if rows:
+            invalidate_graph_cache(project_id)
+        return len(rows or [])
+    except Exception:
+        return 0
+
+
 async def list_open_intents(project_id: str, limit: int = 20) -> list[dict]:
+    from .intentsched import rank_intents
+
+    await reap_stale_active_intents(project_id)
+    # P45-2：排序改由调度分负责（est_success 实测无区分度），SQL 只负责粗筛。
     rows = await db.fetchall(
         """SELECT * FROM intents
            WHERE project_id=? AND status IN ('open','deferred','active')
              AND IFNULL(paused,0)=0
-           ORDER BY
-             CASE status WHEN 'active' THEN 0 WHEN 'open' THEN 1 ELSE 2 END,
-             COALESCE(priority, est_success) DESC,
-             created_at ASC
+           ORDER BY COALESCE(updated_at, created_at) DESC
            LIMIT ?""",
-        (project_id, max(limit * 4, limit)),
+        (project_id, max(limit * 8, 80)),
     )
-    out: list[dict] = []
+    items: list[dict] = []
     for row in rows:
         item = _serialize_intent(row)
-        if not await _intent_deps_ready(project_id, item):
-            continue
-        out.append(item)
-        if len(out) >= limit:
-            break
-    return out
+        item["_blocked"] = not await _intent_deps_ready(project_id, item)
+        items.append(item)
+    # 战术先验需要"全项目"的 verified/disproved 分布（不只看候选窗口）
+    try:
+        all_rows = await db.fetchall(
+            "SELECT * FROM intents WHERE project_id=? AND status IN ('verified','disproved')"
+            " AND COALESCE(updated_at, created_at)>?",
+            (project_id, now() - 7 * 86400),
+        )
+        history = [_serialize_intent(r) for r in all_rows or []]
+    except Exception:
+        history = []
+    ranked = rank_intents(items, all_intents=items + history, now=now())
+    # 依赖未就绪的**不进调度列表**（保持"list_open_intents = 可执行前沿"的语义，
+    # 否则别的派发路径会把它们当真去执行）。`_blocked` 仅用于排序时压后。
+    return [r for r in ranked if not r.get("_blocked")][:limit]
 
 
 async def list_disproved_intents(project_id: str, limit: int = 12) -> list[dict]:
@@ -3676,6 +3801,115 @@ async def _rce_path_from_marks(project_id: str) -> dict:
     return {"path": best, "paths": paths,
             "likelihood": round(best_like, 4) if len(best) > 1 else 0.0,
             "frontier_mode": False}
+
+
+async def rewrite_host_in_graph(project_id: str, old_ip: str, new_ip: str) -> dict:
+    """入口 IP 变化时，把图里的旧地址整体迁移到新地址（P43-2）。
+
+    ## 为什么必须做
+
+    托管环境每次 attempt 都会重新分配容器地址。实测（TSecBench 那轮 com-1-005）：
+    `10.0.177.1:8080` → `10.0.177.2:8080`。图的节点 key 里带 IP
+    （`svc:8080@10.0.177.1`、`vuln:ssrf@10.0.177.1`、`target:10.0.177.1`），
+    不迁移就会留下**一堆指向已消失主机的僵尸节点**：既误导模型，
+    又让新的入口地址在图上"没有历史"，重复探索。
+
+    迁移范围：节点 key / title / detail（JSON 字符串替换）、边的 from/to。
+    """
+    old_ip = str(old_ip or "").strip()
+    new_ip = str(new_ip or "").strip()
+    if not old_ip or not new_ip or old_ip == new_ip:
+        return {"nodes": 0, "edges": 0, "skipped": True}
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", old_ip) or not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", new_ip):
+        return {"nodes": 0, "edges": 0, "skipped": True}
+    moved_nodes = 0
+    moved_edges = 0
+    try:
+        rows = await db.fetchall(
+            "SELECT id, key, title, detail FROM nodes WHERE project_id=?"
+            " AND (key LIKE ? OR detail LIKE ? OR title LIKE ?)",
+            (project_id, f"%{old_ip}%", f"%{old_ip}%", f"%{old_ip}%"),
+        )
+    except Exception:
+        return {"nodes": 0, "edges": 0, "error": "query_failed"}
+    for r in rows or []:
+        old_key = str(r.get("key") or "")
+        new_key = old_key.replace(old_ip, new_ip)
+        detail = r.get("detail")
+        if isinstance(detail, str):
+            detail = detail.replace(old_ip, new_ip)
+        title = str(r.get("title") or "").replace(old_ip, new_ip)
+        try:
+            if new_key != old_key:
+                # key 可能撞车（新旧地址的节点都存在）→ 删旧的，保留新
+                clash = await db.fetchone(
+                    "SELECT id FROM nodes WHERE project_id=? AND key=?", (project_id, new_key))
+                if clash:
+                    await db.execute("DELETE FROM nodes WHERE id=?", (r["id"],))
+                    moved_nodes += 1
+                    continue
+            await db.execute(
+                "UPDATE nodes SET key=?, title=?, detail=?, updated_at=? WHERE id=?",
+                (new_key, title, detail, now(), r["id"]),
+            )
+            moved_nodes += 1
+        except Exception:
+            continue
+    try:
+        erows = await db.fetchall(
+            "SELECT id, src, dst FROM edges WHERE project_id=?"
+            " AND (src LIKE ? OR dst LIKE ?)",
+            (project_id, f"%{old_ip}%", f"%{old_ip}%"),
+        )
+    except Exception:
+        erows = []
+    for e in erows or []:
+        try:
+            await db.execute(
+                "UPDATE edges SET src=?, dst=? WHERE id=?",
+                (str(e.get("src") or "").replace(old_ip, new_ip),
+                 str(e.get("dst") or "").replace(old_ip, new_ip), e["id"]),
+            )
+            moved_edges += 1
+        except Exception:
+            continue
+    if moved_nodes or moved_edges:
+        invalidate_graph_cache(project_id)
+    return {"nodes": moved_nodes, "edges": moved_edges}
+
+
+async def set_node_channel(project_id: str, node_key: str, channel: dict) -> bool:
+    """把「传输通道」登记到节点 detail.channel（P42-4）。
+
+    通道 = "这条腿能做什么"：模板、支持协议、有无回显、能否出网。
+    嵌套 SSRF 这类题必须靠它：第二个 SSRF 是从第一个通道里打出去的。
+    """
+    if not node_key or not isinstance(channel, dict):
+        return False
+    try:
+        row = await db.fetchone(
+            "SELECT detail FROM nodes WHERE project_id=? AND key=?", (project_id, node_key))
+    except Exception:
+        return False
+    if not row:
+        return False
+    raw = (row or {}).get("detail") if isinstance(row, dict) else None
+    try:
+        detail = json.loads(raw or "{}") if isinstance(raw, str) else (raw or {})
+    except Exception:
+        detail = {}
+    if not isinstance(detail, dict):
+        detail = {}
+    detail["channel"] = channel
+    try:
+        await db.execute(
+            "UPDATE nodes SET detail=?, updated_at=? WHERE project_id=? AND key=?",
+            (json.dumps(detail, ensure_ascii=False), now(), project_id, node_key),
+        )
+    except Exception:
+        return False
+    invalidate_graph_cache(project_id)
+    return True
 
 
 async def get_graph(project_id: str, *, heal: bool = False) -> dict:

@@ -68,3 +68,15 @@ work/
 # 本地安装产物与校验和（OCR 依赖、快照校验）
 *.deb
 agent.tar.gz.sha256
+
+# 密钥备份：与 `.env` 同内容，含 DEEPSEEK_API_KEY / 平台 token。
+# 2026-11-29 体检：7 份 `.env.bak.*` 既没被 `**/*.env` 覆盖、也没被 ignore，
+# 一条 `git add .` 就会把密钥提交进去。
+.env.bak.*
+.env.bak*.tmp
+
+# 运行时缓存 / 体积型数据资产：不进 git，镜像由构建上下文 COPY（同 tools/nuclei_kit）
+var/
+tools/bin/
+tools/nuclei_kit/
+tools/deskb_data/

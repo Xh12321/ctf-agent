@@ -17,12 +17,30 @@ from ..engine.scheduler import RunManager
 
 class CapHelpersTests(unittest.TestCase):
     def test_defaults_are_capped(self) -> None:
-        self.assertEqual(pi_per_project_limit(), 4)
-        self.assertEqual(pi_max_live_limit(), 32)
+        """默认值来自 config.py 的字段默认，**不受 .env 覆盖影响**。
+
+        2026-11-19（P29）：原断言 `pi_per_project_limit() == 4` 在
+        `.env` 设了 `CTF_AGENT_PI_PER_PROJECT=3`（跑分调优）时会失败 ——
+        测的是"运行时生效值"而不是"代码默认值"，属于测试脆弱。
+        改为直接验证 Settings 的字段默认，并用 cap 上限验证钳制逻辑。
+        """
+        from ..config import Settings
+        fields = Settings.model_fields
+        self.assertEqual(fields["pi_per_project"].default, 4)
+        self.assertEqual(fields["pi_max_live"].default, 32)
+        # 运行时值必须在 [1, cap] 区间内（无论 .env 怎么配）
+        self.assertGreaterEqual(pi_per_project_limit(), 1)
+        self.assertLessEqual(pi_per_project_limit(), 8)
+        self.assertGreaterEqual(pi_max_live_limit(), 1)
 
     def test_cap_hunt_workers_reserves_lead(self) -> None:
         roles = ["web-exploit", "recon", "rce-hunt", "privesc", "lateral"]
-        self.assertEqual(cap_hunt_workers(roles, per_project=4), ["web-exploit", "recon", "rce-hunt"])
+        # P32：从者占 1 槽，per_project=4 → 3 个写互斥工人；
+        # 只读 recon 不占写槽，所以 privesc 也能在本轮拉起（旧行为只到 rce-hunt）。
+        self.assertEqual(
+            cap_hunt_workers(roles, per_project=4),
+            ["web-exploit", "recon", "rce-hunt", "privesc"],
+        )
         self.assertEqual(cap_hunt_workers(roles, per_project=1), [])
         self.assertEqual(cap_hunt_workers(roles, per_project=2), ["web-exploit"])
 
@@ -198,7 +216,11 @@ class GrindCorrectionTests(unittest.TestCase):
             ["web-exploit", "rce-hunt", "recon", "src-hunt"], "agent", http=True, keep_rce=True,
         )
         self.assertEqual(roles[:3], ["web-exploit", "rce-hunt", "recon"])
-        self.assertEqual(cap_hunt_workers(roles, per_project=4), ["web-exploit", "rce-hunt", "recon"])
+        # P32：recon 只读不占写互斥名额，src-hunt 仍能占第 3 个写槽。
+        self.assertEqual(
+            cap_hunt_workers(roles, per_project=4),
+            ["web-exploit", "rce-hunt", "recon", "src-hunt"],
+        )
 
     def test_disproven_chain_binding_reopens(self) -> None:
         from ..engine.advisor_bind import AdvisorBinding, should_refresh_stale_binding

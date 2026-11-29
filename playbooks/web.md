@@ -116,3 +116,45 @@ EL 上下文差异(哪些 resolver、ImportHandler、`new` 支持、变量表)�
   已返回的对象别只看一眼就翻篇。
 - 受限字符集 payload 必须走生成器(`tools/templates/el_inject_gen.py`):
   手拼必错,且本地先过 WAF 断言再发。
+
+## 7. SQL 注入执行链（v3：先校准、再通道、后能力）
+
+- 判据顺序：注入位置（数字/字符串/表达式）→ true/false 校准 → WAF 通道 → 引擎能力。
+- 双编码/非法 UTF-8 只在前置代理与后端**解码次数不同**时有效；每次都带 control。
+- 表达式位置（函数参数/ORDER BY）用 `(`/`||`/`char()`，不依赖空格与引号。
+- 命令：`tools/webprobe/sqlchain.py payloads|waf|extract`；细节见 `cards/CD-167`。
+
+## 8. 网关归一化、vhost、签名作用域（v3）
+
+- `403` 不是结论：`%5c`/`%2f`/`..;/`/`//` 让网关分段与后端归一化出现分歧；
+  只有拿到**新正文**才算绕过（200 空壳不算）。
+- vhost 名先抓指标 labels（vhost/service/upstream），别猜域名；
+  WAF 只拦参数名时对名字做百分号编码，值不动。
+- 签名：key 可能直接是**证书 Base64 正文**（兼容分支历史包袱）；
+  先 `mac` 复算，再 `scope` 测 path/method 是否参与。工具：`routebypass.py`、`sigaudit.py`。
+
+## 9. Java：Actuator/Jolokia → Tomcat MBean（v3）
+
+- `DiagnosticCommand` ≠ 命令执行；写能力在 `MBeanFactory.createStandardContext` +
+  `AccessLogValve`（directory/prefix/suffix/fileDateFormat）。
+- 三步缺一不可：部署 context → 改 Valve 写 JSP → 访问。JSP 需 Jasper，否则改 web.xml。
+- 命令：`tools/webprobe/actuator.py scan|jolokia|exploit`；细节 `cards/CD-171`。
+
+## 10. Node/React：Next.js RSC 反序列化（v3）
+
+- `$1:constructor:constructor` == Function；`_response._prefix` 即函数体；
+  `then=$1:__proto__:then` + `_chunks=$Q2` + 字段 2 `[]` 进异步分支。
+- 回显用 `throw new Error('PWN::'+out)`；Action ID 从目标 bundle 抓。
+- 命令：`tools/webprobe/rsc.py discover|exec`；细节 `cards/CD-172`。
+
+## 11. 前端源码与引用图（v3）
+
+- dev server 的 import 图可枚举；`sourcesContent` 就是源码；未注册组件照样 GET。
+- 引用图：`parent_ref` 爬到 root；`expand=` 常绕过归属；两入口授权不一致取宽松者。
+- 命令：`srcmap.py vite|routes`、`refwalk.py walk|expand|lookup`。
+
+## 12. LLM Agent 端点劫持（v3）
+
+- 能指定模型地址就能伪造 `tool_use`，把 MCP 工具当 RPC；`system` 段常直接带部署 flag。
+- 必须状态机推进；工具名逐字符匹配、`stop_reason=tool_use`。
+- 命令：`tools/templates/llm_agent_hijack.py serve --port 8001`；细节 `cards/CD-177`。

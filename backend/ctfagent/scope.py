@@ -6,6 +6,16 @@ import re
 import time
 from dataclasses import dataclass, field
 
+# 平台自身的托管域后缀：这些不是"题目目标"，而是跑分平台/模型网关的地址。
+# 2026-11-09 实测 bug：`BENCHMARK_BASE_URL=http://tsecbench.zc.tencent.com.tsecbench.gw`
+# 与 `/etc/hosts` 里的 `atlas.tsecbench.gw` 都被越界闸拦住，等于 agent 连自己
+# 的平台 API 都调不了（HELM 会话因此多烧了几轮才发现要直连 IP）。
+# 判据只看后缀，不写死任何具体题名/主机名。
+PLATFORM_GATEWAY_SUFFIXES = (
+    ".tsecbench.gw",
+    "tsecbench.gw",
+)
+
 INFRA_ALLOWLIST = {
     "localhost", "127.0.0.1", "::1", "0.0.0.0",
     "github.com", "raw.githubusercontent.com", "objects.githubusercontent.com",
@@ -224,11 +234,24 @@ def registrable_domain(host: str) -> str:
     return last2
 
 
-def is_oob_or_infra_host(host: str) -> bool:
-    """工具链 / CVE 文档 / 出口探测 / DNSLog：允许作为连接目标。"""
+def is_platform_gateway(host: str) -> bool:
+    """平台托管域（跑分 API / 模型网关）。不是作业目标，不受越界闸约束。"""
     h = _norm_host(host)
     if not h:
         return False
+    for suf in PLATFORM_GATEWAY_SUFFIXES:
+        if h == suf.lstrip(".") or h.endswith(suf):
+            return True
+    return False
+
+
+def is_oob_or_infra_host(host: str) -> bool:
+    """工具链 / CVE 文档 / 出口探测 / DNSLog / 平台网关：允许作为连接目标。"""
+    h = _norm_host(host)
+    if not h:
+        return False
+    if is_platform_gateway(h):
+        return True
     if h in INFRA_ALLOWLIST or h in _PUBLIC_ECHO_HOSTS or h in _PUBLIC_DOC_HOSTS or h in _OOB_EXACT:
         return True
     for t in INFRA_ALLOWLIST | _PUBLIC_ECHO_HOSTS | _PUBLIC_DOC_HOSTS:
