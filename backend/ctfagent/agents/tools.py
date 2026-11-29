@@ -1329,9 +1329,10 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                         pass
                     # P49：裸 curl 的 GET 结果也写进同一份响应缓存，下一次同 URL 直接回放。
                     try:
+                        _rc_ok = res.exit_code is None or int(res.exit_code) == 0
                         if (_curl_cache_key and _http_cache is not None
                                 and _rec.get("url") == _curl_get_url
-                                and int(res.exit_code or 1) == 0
+                                and _rc_ok
                                 and len(res.stdout or "") <= 200_000):
                             _http_cache.put(_curl_cache_key, {
                                 "status": int(_rec.get("status") or 0),

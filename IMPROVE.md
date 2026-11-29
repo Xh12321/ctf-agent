@@ -3382,7 +3382,11 @@ run-55435：005/008 只拿第一个 flag，第二个没拿到。
 - `test_p49_cmdnorm.py` 6 项（cd 剥离、子目录不误伤、cmdcache 解锁、
   curl 白名单/黑名单、curl 与 http_request 同键、run_cmd 接线）
 - `test_p49_workspace_gc.py` 3 项（删目录、非法 pid 拒绝、`_purge` 接线）
-- 回归：`pytest ctfagent` **909 passed**（约 214s）
+- `backend/smoke_p49_curlcache.py` 端到端冒烟（自带本地 HTTP 服务、跑完自清理）：
+  ①首次真打 ②等价命令命中缓存 ③带 `cd` 前缀仍命中 ④缓存键与 http_request 一致。
+  **冒烟抓到一个真 bug**：写入条件写成 `int(res.exit_code or 1) == 0`，
+  exit_code=0 时 `0 or 1` 恒为 1 → 缓存永远写不进去。已改为显式判空。
+- 回归：`pytest ctfagent` **909 passed**（约 247s）
 
 ### 未做（按体检报告的顺序留到后面）
 
