@@ -125,7 +125,9 @@ RUN set -eux; \
              pngcheck sleuthkit testdisk apktool libc6-arm64-cross \
              exfatprogs dosfstools \
              openssh-client sshpass snmp nbtscan onesixtyone proxychains4 \
-             krb5-user nfs-common inetutils-telnet smbmap arp-scan; do \
+             krb5-user nfs-common inetutils-telnet smbmap arp-scan \
+             gdb-multiarch hashcat fcrackzip pdfcrack crunch cewl afflib-tools \
+             imagemagick poppler-utils qpdf unrar-free ripgrep; do \
       apt-get install -y --no-install-recommends "$p" || echo "[docker] skip $p"; \
     done; \
     apt-get clean; rm -rf /var/lib/apt/lists/*; \
@@ -133,6 +135,31 @@ RUN set -eux; \
     ! command -v sqlite3 >/dev/null || sqlite3 --version; \
     ! command -v java >/dev/null || java -version 2>&1 | head -1; \
     command -v ssh && command -v sshpass && command -v snmpwalk && command -v nbtscan
+
+# 2026-11-29 补：常见但此前缺的题型工具
+#   hashcat/fcrackzip/pdfcrack/crunch/cewl —— 口令爆破与密码本
+#   gdb-multiarch —— ARM/MIPS 调试
+#   imagemagick/poppler-utils/qpdf —— 图片隐写与 PDF 文档题
+#   afflib-tools —— E01 取证镜像
+RUN set -eux; \
+    for g in zsteg one_gadget seccomp-tools; do \
+      gem install --no-document --source https://rubygems.org "$g" || echo "[gem] skip $g"; \
+    done; \
+    command -v zsteg || true; command -v one_gadget || true; command -v seccomp-tools || true
+
+# nuclei（模板化漏扫）：GitHub 不可达，用仓库内离线包脚本安装（缺包则跳过）
+COPY scripts /tmp/scripts
+RUN set -eux; \
+    if [ -f /tmp/scripts/nuclei.zip ]; then \
+      unzip -o /tmp/scripts/nuclei.zip -d /usr/local/bin >/dev/null && chmod 0755 /usr/local/bin/nuclei; \
+      /usr/local/bin/nuclei -version 2>&1 | head -2 || true; \
+    else echo "[build] 无 scripts/nuclei.zip，跳过 nuclei"; fi; \
+    rm -rf /tmp/scripts
+
+# 逆向/协议/文档补充 Python 库（angr 较大，失败不阻塞构建）
+RUN set -eux; \
+    /opt/ctf-agent/venv/bin/pip install --no-cache-dir angr scapy oletools || echo "[pip] skip extras"; \
+    (/opt/ctf-agent/venv/bin/python -c "import angr; print('[build] angr 就位')" || echo "[build] angr 缺失")
 
 COPY backend/ctfagent /opt/ctf-agent/backend/ctfagent
 COPY pi/extensions /opt/ctf-agent/pi/extensions

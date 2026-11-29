@@ -26,13 +26,16 @@
 - **运行时**：Python 3.12 venv（pwntools / z3 / gmpy2 / pycryptodome / fpylll / capstone / ropper /
   pyelftools / asn1crypto / dnfile / dncil / PyJWT / pymysql / psycopg2 / redis / ldap3 / ecdsa /
   Pillow / impacket / volatility3 …）、Node 22 + `pi`（`@earendil-works/pi-coding-agent`）
-- **Web**：nmap、sqlmap、ffuf、gobuster、feroxbuster、wfuzz、nikto、hydra、whatweb、wafw00f、dirb
-- **Pwn**：gdb、gdbserver、checksec、ROPgadget、ropper、patchelf、qemu-user-static（ARM/MIPS）、
-  多架构 libc（libc6-arm64-cross）、gcc/g++/make/nasm
+- **Web**：nmap、sqlmap、ffuf、gobuster、wfuzz、hydra、whatweb、wafw00f、dirb、
+  **nuclei 3.11.1**（离线包安装，模板化漏扫）
+- **Pwn**：gdb、**gdb-multiarch**、gdbserver、checksec、ROPgadget、ropper、**one_gadget**、
+  patchelf、qemu-user-static（ARM/MIPS）、多架构 libc（libc6-arm64-cross）、gcc/g++/make/nasm
 - **Reverse**：objdump/readelf、binwalk、**JDK（javap/java/javac）**、**apktool + aapt**（APK）、
-  dnfile/dncil（.NET 元数据）、capstone
-- **取证/Misc**：exiftool、steghide、foremost、pngcheck、zsteg→(见下)、zbarimg、qrencode、
-  sleuthkit(fls/icat)、testdisk/photorec、**volatility3（`vol`）**、tshark、tcpdump
+  dnfile/dncil（.NET 元数据）、capstone、**angr 10.0.7**（符号执行）、**scapy**
+- **取证/Misc**：exiftool、steghide、foremost、pngcheck、**zsteg**、zbarimg、qrencode、
+  sleuthkit(fls/icat)、testdisk/photorec、**volatility3（`vol`）**、tshark、tcpdump、
+  **imagemagick / poppler-utils / qpdf / unrar-free / afflib-tools / ripgrep**
+- **口令/密码**：**hashcat**、john、**fcrackzip**、**pdfcrack**、**crunch**、**cewl**、hydra
 - **AD/网络**：smbclient、**smbmap**、ldapsearch、**kinit**、impacket 全套脚本、rpcclient、
   ncat、socat、net-tools、**arp-scan**、**telnet**
 - **内网渗透（P42）**：**fscan 2.2.2**（`tools/bin/fscan`，静态 8.5MB）、**ssh/scp**、**sshpass**、
@@ -47,14 +50,14 @@
 |---|---|---|
 | `upx` | Debian bookworm 已移除，GitHub 不可达 | `binwalk` 识别 + 手工 dump |
 | `radare2` / `rizin` | Debian 源已移除 | `objdump`/`readelf`/`capstone`/`ropper` |
-| `nuclei` | 只有 GitHub release | `nmap --script` + `nikto` + `ffuf` |
 | `ghidra` | 需下载 1GB+ 发行包 | `objdump`/`capstone`/`ropper` |
 | `jadx` | 只有 GitHub release | **apktool + aapt + JDK**（smali 级分析） |
 | `enum4linux` / `nxc` / `crackmapexec` | Kali 专有包 | `smbclient`/`rpcclient`/`ldapsearch`/`impacket` |
-| `one_gadget` | 需 RubyGems | `ROPgadget --only "execve"` |
 | `dotnet` / `mono` / `ilspycmd` | 需 MS 源 | `dnfile`/`dncil`（元数据级分析） |
 | `aws` / `kubectl` / `gcloud` / `az` / `docker` | 与 CTF 靶场无关 | — |
 | `go` / `rustc` | 体积大（>400MB）且非必需 | `gcc`/`g++` |
+| `seccomp-tools` | Ruby 原生扩展编译失败（gem 层已跳过） | `seccomp-tools` 缺失时用 `gdb` 看 seccomp 过滤器 |
+| `nikto` / `feroxbuster` / `seclists` | Debian 源没有（Kali/Go 发行） | `nuclei` + `ffuf` + `dirb` 词表 |
 
 需要上述任一工具时，可在平台上把容器网络打开后 `pip install` / `apt-get` 现装；
 镜像内置的 `/opt/ctf-agent/venv` 与 apt 源都可用（构建时已用阿里云镜像）。

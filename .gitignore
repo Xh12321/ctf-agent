@@ -80,3 +80,6 @@ var/
 tools/bin/
 tools/nuclei_kit/
 tools/deskb_data/
+
+# 构建用离线包（46MB，本地有即可，不进 git）
+scripts/nuclei.zip
