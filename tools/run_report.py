@@ -85,10 +85,12 @@ def main(argv: list[str]) -> int:
         f"select project_id, sum(awarded) s from flags where project_id in ({ph}) and correct=1"
         " group by project_id", ids)}
     runs = defaultdict(list)
+    _now = time.time()
     for r in c.execute(f"select project_id, started_at, ended_at, status from runs where project_id in ({ph})", ids):
         dur = 0.0
-        if r["ended_at"]:
-            dur = max(0.0, float(r["ended_at"]) - float(r["started_at"]))
+        if r["started_at"]:
+            # 还在跑的 run 没有 ended_at：用当前时间算，现场也能看时长
+            dur = max(0.0, float(r["ended_at"] or _now) - float(r["started_at"]))
         runs[r["project_id"]].append({"dur": dur, "status": r["status"]})
 
     ev = defaultdict(Counter)

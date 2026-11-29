@@ -83,3 +83,11 @@ def test_run_cmd_wiring():
     assert "strip_workspace_cd" in src
     assert "simple_curl_get" in src
     assert "cached_http" in src
+
+
+def test_http_request_marks_cache_hit():
+    """http_request 的缓存命中也要带 cached_http 标记，run_report 才数得到。"""
+    src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
+    seg = src[src.index('"tool": "http_request", "url": url, "status"'):]
+    seg = seg[:seg.index("}, run_id=ctx.run_id)")]
+    assert "cached_http" in seg

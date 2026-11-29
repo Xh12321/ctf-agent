@@ -1451,7 +1451,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         _cached = bool(res.get("cached"))
         await emit(ctx.project_id, "tool_result", {
             "tool": "http_request", "url": url, "status": res.get("status"),
-            "error": res.get("error"),
+            "error": res.get("error"), "cached_http": _cached,
         }, run_id=ctx.run_id)
         if res.get("blocked"):
             return _text(res["error"], is_error=True)
@@ -1597,7 +1597,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         row = await remember_host(ctx.project_id, str(args.get("host") or ""), in_scope=True)
         if not row:
             return _text("没有入库。拒绝名单、空主机，或这不是一台可记录的主机。", is_error=True)
-        return _text(f"已记录 {row.get('kind')} {row.get('identity')}。只授权这一台，根域和同网段未授权。")
+        return _text(f"已记录 {row.get('kind')} {row.get('identity')}。只授权这���台，根域和同网段未授权。")
 
     @tool(
         "search_intent_log",
