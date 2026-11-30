@@ -287,6 +287,68 @@ def flag_closure_block(
     )
 
 
+def coverage_block(project: dict | None, graph: dict | None, flags_correct: int = 0,
+                   turn: int = 0) -> str:
+    """覆盖式分析（P53）：没有领域经验时，靠"把面铺开"推进。
+
+    依据（2026-11-30 三套平台试题集）：
+    - CourseCrack（1 题 9 flag）：首旗 10 分钟，之后 30+ 分钟 0 旗；同场别人 30 分钟 6 旗。
+    - T-Vuls IPTV：首旗 3.6 分钟，第二旗 42 分钟没有（需要换一层：内网）。
+    - hideonbush：2/7，5 题各 40+ 分钟 0 分。
+
+    共同点：命中知识卡就快（同面多旗 27 秒–3 分钟），没有卡片时只会继续扫同一面。
+    这里补的是**方法**而不是知识：
+      多 flag 已拿 ≥1 → 功能清单 × 对象/角色/状态 × 通用不变式，写 COVERAGE.md 逐格覆盖；
+      0 flag 且轮次够深 → 换面：先建模再差分，不要继续扫同一面。
+    """
+    cfg = (project or {}).get("config") or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    objective = normalize_objective(str(cfg.get("objective") or cfg.get("track") or ""))
+    if not objective_allows_flag(objective):
+        return ""
+    try:
+        needed = ctf_needed_flags(flags_needed=None, flag_count=cfg.get("flag_count"))
+    except Exception:
+        needed = 1
+    try:
+        got = max(0, int(flags_correct or 0))
+    except (TypeError, ValueError):
+        got = 0
+    if got >= needed:
+        return ""
+    nodes = [n for n in ((graph or {}).get("nodes") or []) if isinstance(n, dict)]
+    strong = any(
+        str(n.get("type") or "") in ("foothold", "goal")
+        or (str(n.get("type") or "") in ("vuln", "credential")
+            and SEVERITY_ORDER.get(str(n.get("severity") or "info"), 0)
+            >= SEVERITY_ORDER.get("high", 3))
+        for n in nodes
+    )
+    if needed > 1 and got > 0:
+        return (
+            f"【覆盖模式 · 已拿 {got}/{needed}，剩余靠“铺面”而不是再打一次】\n"
+            "把这题当业务系统列**功能清单**（用常识：谁在用、有哪些页面/接口/角色/文件/导出/后台），"
+            "每个功能建三轴格子：对象（id/文件/订单）× 角色（未登录/普通/管理/他人）× 状态（新建/归档/已结课）。\n"
+            "每格按通用不变式测一次，用最小差分（换个对象 id / 换个角色 / 改一个参数）：\n"
+            "授权(IDOR)、身份(会话/令牌可改)、输入(注入/反射/模板/路径)、状态(跳步/重复/改数量价格)、"
+            "文件(上传/下载/路径)、错误(栈/路径泄漏)、隐藏面(JS/API 里没渲染的接口)。\n"
+            "把测过的格子写进 `COVERAGE.md`（已验证/已否证/未测），下一轮**只从“未测”里挑**；"
+            "已否证的格子不要重打。每格证据落图。"
+        )
+    if got == 0 and (turn >= 20 or (turn >= 12 and strong)):
+        return (
+            f"【换面分析 · 已 {turn} 轮仍 0 flag，别继续扫同一面】\n"
+            "先花几分钟建模，再动手：\n"
+            "1) 按业务语义列功能清单（这类系统通常有哪些页面/接口/角色/文件/后台）；\n"
+            "2) 每个功能问三件事：谁能看、能改哪一个对象、状态怎么变；\n"
+            "3) 对每个猜的格子做**最小差分实验**（两个角色 / 两个对象 / 改一个参数），响应不同就先打；\n"
+            "4) 结论写 `COVERAGE.md`（已验证/已否证/未测），下一轮从“未测”出意图。\n"
+            "通用不变式：授权(IDOR)、身份(令牌)、输入(注入/反射/模板/路径)、状态(业务逻辑)、文件、错误泄漏、隐藏面(JS/API)。"
+        )
+    return ""
+
+
 def flag_progress_line(project: dict | None, flags_correct: int = 0,
                        flags_needed: int | None = None) -> str:
     """多 flag 进度行（P45-6，托管实测：媒体内容平台拿 1/2 就收工，丢了 500 分）。

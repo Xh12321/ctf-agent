@@ -479,7 +479,7 @@ SYSTEM_PROMPT_BINARY_TMPL = """你是 ctf-agent 的主智能体（从者），�
 - Python 仅 `z3` / `Crypto` / `sympy` / `PIL` / `capstone` / `pwntools`（绝对路径见 skill `{kit_skill}` 二进制段）。
 - 邻题入口越界。邻题节点上的算法、密钥、flag 候选不是本题手法。
 - 不要打本机控制台、本机网卡和物机网关。
-- 禁止用 unique_code、题名、平台名去公网检������� writeup。
+- 禁止用 unique_code、题名、平台名去公网检��������� writeup。
 {hint_gate_line} 提示是构造指南，禁止 leet 化或把中间 dump 当旗。
 
 # 执行纪律
@@ -680,7 +680,7 @@ _GOAL_TOOL_HINTS = {
     ),
     "flag": (
         "- `report_flag`：拿到 flag 立即上报。未齐正确 flag 继续；齐了立即收工。\n"
-        "- `report_shell`：拿到命���执���时���报，然后继续定位 flag。\n"
+        "- `report_shell`：拿���命���执���时���报，然后继续定位 flag。\n"
         "- `request_hint`：实在卡住才拉评测提示（每次扣分）。开局禁止。已拉取过返回缓存不再扣。"
     ),
     "src": (
@@ -1242,6 +1242,7 @@ TURN_TMPL = """[ctf-agent 编排器 · 第 {turn} 轮]
 {goal_line}
 {flag_progress}
 {flag_closure}
+{coverage}
 
 ## 当前攻击图快照
 {graph_summary}
@@ -1283,6 +1284,7 @@ def build_turn_instruction(
     worker_view: str = "",
     flag_progress: str = "",
     flag_closure: str = "",
+    coverage: str = "",
 ) -> str:
     steer_block = ""
     blob = (steering or "").strip()
@@ -1346,7 +1348,7 @@ def build_turn_instruction(
             )
     elif kind == "filter":
         early = (
-            "- 早期：HTTP 入口返回拦截/过滤页。并行多��� `recon` + `web-exploit`，换方法与通道探测，"
+            "- 早期：HTTP 入口返回拦截/过滤页���并行多��� `recon` + `web-exploit`，换方法与通道探测，"
             "不要结案去枚举目录。\n"
         )
     elif _surface_turn_hints(entry_surface) or "入口 URL：" in (brief or ""):
@@ -1480,6 +1482,7 @@ def build_turn_instruction(
     return TURN_TMPL.format(
         turn=turn, goal_line=goal_line, graph_summary=graph_summary or "（空，尚未开始）",
         flag_progress=(flag_progress or ""), flag_closure=(flag_closure or ""),
+        coverage=(coverage or ""),
         intents=intents or empty_intents,
         steering=steer_block, task_hint=task_hint,
         critic_block=(critic_block or ""),

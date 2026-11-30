@@ -1,0 +1,65 @@
+"""P53 回归：覆盖式分析（无领域经验时的推进方法，2026-11-30）。
+
+平台三套结果：
+- CourseCrack（1 题 9 flag）：首旗 10 分钟，之后 30+ 分钟 0 旗；同场别人 30 分钟 6 旗。
+- T-Vuls IPTV：首旗 3.6 分钟，第二旗 42 分钟没有（要换一层：内网）。
+- hideonbush：2/7，5 题各 40+ 分钟 0 分。
+
+共同点：有知识卡就快（同面多旗 27 秒–3 分钟），没卡片时只会继续扫同一面。
+本块补「方法」：功能清单 × 对象/角色/状态 × 通用不变式 + 最小差分 + COVERAGE.md。
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+
+from backend.ctfagent.objective import coverage_block  # noqa: E402
+
+HOLE = {"nodes": [{"type": "vuln", "severity": "high", "title": "IDOR"}]}
+
+
+def _proj(n: int = 1, objective: str = "flag") -> dict:
+    return {"config": {"objective": objective, "flag_count": n}}
+
+
+def test_multi_flag_coverage_after_first_flag():
+    block = coverage_block(_proj(9), HOLE, 1, 8)
+    assert "覆盖模式" in block
+    assert "功能清单" in block
+    assert "对象" in block and "角色" in block and "状态" in block
+    assert "COVERAGE.md" in block
+    assert "差分" in block
+
+
+def test_multi_flag_none_when_full():
+    assert coverage_block(_proj(2), HOLE, 2, 30) == ""
+
+
+def test_single_flag_no_block_early():
+    assert coverage_block(_proj(1), HOLE, 0, 5) == ""
+
+
+def test_single_flag_switch_face_late():
+    block = coverage_block(_proj(1), HOLE, 0, 25)
+    assert "换面分析" in block
+    assert "COVERAGE.md" in block
+
+
+def test_single_flag_switch_face_with_strong_evidence():
+    block = coverage_block(_proj(1), HOLE, 0, 13)
+    assert "换面分析" in block
+
+
+def test_non_flag_objective_no_block():
+    assert coverage_block(_proj(1, objective="redteam"), HOLE, 0, 30) == ""
+
+
+def test_wiring_in_pipeline():
+    src = (REPO / "backend/ctfagent/agents/prompts.py").read_text(encoding="utf-8")
+    assert "{coverage}" in src
+    loop = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
+    assert "coverage=_coverage(" in loop
+    assert "from ..objective import coverage_block" in loop

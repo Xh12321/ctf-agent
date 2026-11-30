@@ -2911,6 +2911,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 critic_block=critic_block_pending,
                 flag_progress=_flag_progress(project, agent),
                 flag_closure=_flag_closure(project, agent, graph),
+                coverage=_coverage(project, agent, graph, turn),
             )
             # P24-2：Critic 意见是**一次性**注入 —— 本轮没消化就丢弃，
             # 不允许它常驻（否则模型会把它当成永久禁令）。
@@ -3015,6 +3016,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         worker_view="worker",
                         flag_progress=_flag_progress(project, agent),
                         flag_closure=_flag_closure(project, agent, graph),
+                        coverage=_coverage(project, agent, graph, turn),
                     )
                 except Exception:
                     worker_instruction = ""
@@ -3915,6 +3917,16 @@ def _flag_closure(project: dict | None, agent, graph: dict | None) -> str:
         return ""
 
 
+def _coverage(project: dict | None, agent, graph: dict | None, turn: int) -> str:
+    """覆盖式分析（P53）：没有领域经验时靠"铺面"推进。"""
+    try:
+        from ..objective import coverage_block
+        got = int(getattr(getattr(agent, "ctx", None), "flags_correct", 0) or 0)
+        return coverage_block(project, graph, got, int(turn or 0))
+    except Exception:
+        return ""
+
+
 def _flag_progress(project: dict | None, agent) -> str:
     """多 flag 进度（P45-6）：托管实测「媒体内容平台」拿到 1/2 就收工，丢了 500 分。"""
     try:
@@ -3946,7 +3958,7 @@ async def _restore_flag_progress(agent, project_id: str) -> int:
         return 0
 
 
-def _build_instruction(turn, target, graph, open_intents, steering, objective="getshell", assigned=None, brief="", postex_phase="", evolution="", peer_entries=None, entry_kind="", entry_addrs=None, entry_surface=None, lock_intents=False, has_human=False, workspace_dir="", untested_brief="", critic_block="", worker_view="", flag_progress="", flag_closure="") -> str:
+def _build_instruction(turn, target, graph, open_intents, steering, objective="getshell", assigned=None, brief="", postex_phase="", evolution="", peer_entries=None, entry_kind="", entry_addrs=None, entry_surface=None, lock_intents=False, has_human=False, workspace_dir="", untested_brief="", critic_block="", worker_view="", flag_progress="", flag_closure="", coverage="") -> str:
     from ..agents.prompts import build_turn_instruction
     return build_turn_instruction(
         turn=turn, target=target,
@@ -3967,4 +3979,5 @@ def _build_instruction(turn, target, graph, open_intents, steering, objective="g
         worker_view=worker_view or "",
         flag_progress=flag_progress or "",
         flag_closure=flag_closure or "",
+        coverage=coverage or "",
     )
