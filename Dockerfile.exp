@@ -1,0 +1,23 @@
+# 实验镜像（不改源码）：基线镜像 + 覆盖层
+#
+# 用法：
+#   docker tag ctf-agent:hosted ctf-agent:baseline     # 一次性
+#   mkdir -p exp/overlay/backend/ctfagent/agents
+#   cp backend/ctfagent/agents/prompts.py exp/overlay/backend/ctfagent/agents/prompts.py
+#   （在 exp/overlay 里改成实验版）
+#   docker build -f Dockerfile.exp -t ctf-agent:exp .
+#
+# 原则：仓库源码一行不动；实验改动只存在于本地 `exp/overlay/`（已 gitignore）。
+# 判据：同一基线镜像 + 同一批题，跑 exp 与 baseline 对比，好则把 overlay 落回源码，
+#       不好则 `rm -rf exp/overlay/*` 即可，源码从未被修改过。
+ARG BASE=ctf-agent:baseline
+FROM ${BASE}
+
+# 覆盖路径与镜像内路径一一对应：exp/overlay/backend/... → /opt/ctf-agent/backend/...
+COPY exp/overlay/ /opt/ctf-agent/
+
+# 覆盖后清掉 pyc，避免旧字节码被复用
+RUN find /opt/ctf-agent/backend/ctfagent -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+
+# 实验镜像打标记，方便在平台上区分
+ENV CTF_AGENT_BUILD=exp
