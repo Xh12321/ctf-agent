@@ -287,19 +287,91 @@ def flag_closure_block(
     )
 
 
+def deception_block(project: dict | None, graph: dict | None, flags_correct: int = 0,
+                    turn: int = 0) -> str:
+    """反欺骗/主动检测纪律（P54，hideonbush 2/7 的缺口）。
+
+    没有蜜罐判据时，agent 会把“太好打”的入口当真，40 分钟全烧在假面上。
+    这里只给判据与执行纪律，不给具体答案。
+    """
+    cfg = (project or {}).get("config") or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    objective = normalize_objective(str(cfg.get("objective") or cfg.get("track") or ""))
+    if not objective_allows_flag(objective):
+        return ""
+    try:
+        needed = ctf_needed_flags(flags_needed=None, flag_count=cfg.get("flag_count"))
+    except Exception:
+        needed = 1
+    try:
+        got = max(0, int(flags_correct or 0))
+    except (TypeError, ValueError):
+        got = 0
+    if got >= needed or got > 0:
+        return ""
+    if int(turn or 0) < 10:
+        return ""
+    return (
+        "【真实性与检测纪律 · 别把“太好打”当成真的】\n"
+        "每个发现尽量用两条独立通道互证：banner 与实际行为、两种请求方式、"
+        "同一凭据是否在多台机器上都“恰好”可用。\n"
+        "可疑信号：一进来就给 root/管理员、flag 世界可读、报错页模板化、命令回显格式不对、"
+        "缺 /proc /dev、扫描后所有路径同一状态码。\n"
+        "被主动检测的信号：统一 403/超时/响应突然变空/SSH 反复断 → 停扫描、降频，"
+        "改走已打通的 in-band 通道，不要新开列表扫描。\n"
+        "外带前先判出口（DNS/直连外网是否通）；不确定就 in-band 读，不起监听、不传大文件。\n"
+        "疑似假立足点：连续多轮拿不到旗 → 换另一条已验证通道。"
+    )
+
+
+def internal_pivot_block(project: dict | None, graph: dict | None, flags_correct: int = 0,
+                         turn: int = 0) -> str:
+    """立足点后的内网纵深（P54，IPTV 第二旗 42 分钟没出的缺口）。"""
+    cfg = (project or {}).get("config") or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    objective = normalize_objective(str(cfg.get("objective") or cfg.get("track") or ""))
+    if not objective_allows_flag(objective):
+        return ""
+    try:
+        needed = ctf_needed_flags(flags_needed=None, flag_count=cfg.get("flag_count"))
+    except Exception:
+        needed = 1
+    try:
+        got = max(0, int(flags_correct or 0))
+    except (TypeError, ValueError):
+        got = 0
+    if got >= needed:
+        return ""
+    nodes = [n for n in ((graph or {}).get("nodes") or []) if isinstance(n, dict)]
+    if not any(str(n.get("type") or "") in ("foothold", "goal") for n in nodes):
+        return ""
+    return (
+        "【内网纵深 · 有立足点就先把内网铺开】\n"
+        "不要把“一台机器一个洞”当成做完：\n"
+        "1) 出地图：ip a/route、arp -a、/etc/hosts、docker DNS（服务名解析）、ss -lntup、mount、env；\n"
+        "2) 每台内网主机建节点，标可达端口/服务/凭据/可读文件；\n"
+        "3) 逐台找旗：/flag*、/root/.flag*、env、docker secrets、k8s token、数据库表、应用配置、备份；\n"
+        "4) 复用已打通的通道（SSRF 模板/跳板 shell/隧道）打下一台，不要重新找入口；\n"
+        "5) 单台没有旗就换下一台，别在同一台重复扫。"
+    )
+
+
 def coverage_block(project: dict | None, graph: dict | None, flags_correct: int = 0,
                    turn: int = 0) -> str:
-    """覆盖式分析（P53）：没有领域经验时，靠"把面铺开"推进。
+    """无领域经验时的推进方法（P53/P54）——组合三块，按局面触发。
 
     依据（2026-11-30 三套平台试题集）：
     - CourseCrack（1 题 9 flag）：首旗 10 分钟，之后 30+ 分钟 0 旗；同场别人 30 分钟 6 旗。
     - T-Vuls IPTV：首旗 3.6 分钟，第二旗 42 分钟没有（需要换一层：内网）。
     - hideonbush：2/7，5 题各 40+ 分钟 0 分。
 
-    共同点：命中知识卡就快（同面多旗 27 秒–3 分钟），没有卡片时只会继续扫同一面。
-    这里补的是**方法**而不是知识：
-      多 flag 已拿 ≥1 → 功能清单 × 对象/角色/状态 × 通用不变式，写 COVERAGE.md 逐格覆盖；
-      0 flag 且轮次够深 → 换面：先建模再差分，不要继续扫同一面。
+    共同点：命中知识卡就快（同面多旗 27 秒–3 分钟），没卡片时只会继续扫同一面。
+      多 flag 已拿 ≥1        → 覆盖模式（功能清单 × 三轴 × 不变式 + COVERAGE.md）
+      0 flag 且轮次够深      → 换面分析（先建模再差分）
+      0 flag 且轮次 ≥10      → 真实性/检测纪律（防蜜罐/主动检测/外带约束）
+      图上有立足点且未满旗    → 内网纵深（逐台测绘 + 找旗 + 复用通道）
     """
     cfg = (project or {}).get("config") or {}
     if not isinstance(cfg, dict):
@@ -325,8 +397,9 @@ def coverage_block(project: dict | None, graph: dict | None, flags_correct: int 
             >= SEVERITY_ORDER.get("high", 3))
         for n in nodes
     )
+    parts: list[str] = []
     if needed > 1 and got > 0:
-        return (
+        parts.append(
             f"【覆盖模式 · 已拿 {got}/{needed}，剩余靠“铺面”而不是再打一次】\n"
             "把这题当业务系统列**功能清单**（用常识：谁在用、有哪些页面/接口/角色/文件/导出/后台），"
             "每个功能建三轴格子：对象（id/文件/订单）× 角色（未登录/普通/管理/他人）× 状态（新建/归档/已结课）。\n"
@@ -336,8 +409,8 @@ def coverage_block(project: dict | None, graph: dict | None, flags_correct: int 
             "把测过的格子写进 `COVERAGE.md`（已验证/已否证/未测），下一轮**只从“未测”里挑**；"
             "已否证的格子不要重打。每格证据落图。"
         )
-    if got == 0 and (turn >= 20 or (turn >= 12 and strong)):
-        return (
+    elif got == 0 and (turn >= 20 or (turn >= 12 and strong)):
+        parts.append(
             f"【换面分析 · 已 {turn} 轮仍 0 flag，别继续扫同一面】\n"
             "先花几分钟建模，再动手：\n"
             "1) 按业务语义列功能清单（这类系统通常有哪些页面/接口/角色/文件/后台）；\n"
@@ -346,7 +419,14 @@ def coverage_block(project: dict | None, graph: dict | None, flags_correct: int 
             "4) 结论写 `COVERAGE.md`（已验证/已否证/未测），下一轮从“未测”出意图。\n"
             "通用不变式：授权(IDOR)、身份(令牌)、输入(注入/反射/模板/路径)、状态(业务逻辑)、文件、错误泄漏、隐藏面(JS/API)。"
         )
-    return ""
+    for fn in (deception_block, internal_pivot_block):
+        try:
+            text = fn(project, graph, got, turn)
+        except Exception:
+            text = ""
+        if text:
+            parts.append(text)
+    return "\n\n".join(parts)
 
 
 def flag_progress_line(project: dict | None, flags_correct: int = 0,

@@ -63,3 +63,39 @@ def test_wiring_in_pipeline():
     loop = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
     assert "coverage=_coverage(" in loop
     assert "from ..objective import coverage_block" in loop
+
+
+# ---- P54：反欺骗 + 内网纵深 ----
+
+FOOTHOLD = {"nodes": [{"type": "foothold", "severity": "critical"}, {"type": "vuln", "severity": "high"}]}
+
+
+def test_deception_block_on_stuck_zero_flag():
+    block = coverage_block(_proj(1), {"nodes": []}, 0, 12)
+    assert "真实性与检测纪律" in block
+    assert "两条独立通道" in block
+    assert "外带" in block
+
+
+def test_deception_not_before_turn10():
+    assert "真实性与检测纪律" not in coverage_block(_proj(1), {"nodes": []}, 0, 9)
+
+
+def test_deception_off_when_flag_or_flags():
+    assert "真实性与检测纪律" not in coverage_block(_proj(1), {"nodes": []}, 1, 20)
+    assert "真实性与检测纪律" not in coverage_block(_proj(2), {"nodes": []}, 1, 20)
+
+
+def test_internal_pivot_block_with_foothold():
+    block = coverage_block(_proj(2), FOOTHOLD, 1, 10)
+    assert "内网纵深" in block
+    assert "逐台找旗" in block
+    assert "SSRF 模板" in block
+
+
+def test_internal_pivot_needs_foothold():
+    assert "内网纵深" not in coverage_block(_proj(2), {"nodes": [{"type": "service"}]}, 1, 10)
+
+
+def test_internal_pivot_off_when_full():
+    assert coverage_block(_proj(1), FOOTHOLD, 1, 10) == ""
