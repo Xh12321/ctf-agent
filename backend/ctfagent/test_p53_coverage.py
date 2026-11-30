@@ -70,20 +70,22 @@ def test_wiring_in_pipeline():
 FOOTHOLD = {"nodes": [{"type": "foothold", "severity": "critical"}, {"type": "vuln", "severity": "high"}]}
 
 
-def test_deception_block_on_stuck_zero_flag():
-    block = coverage_block(_proj(1), {"nodes": []}, 0, 12)
+def test_deception_block_on_real_stall():
+    """P55：只在“图连续 N 轮没新增”时给，避免活跃探测期被“停扫描”误伤。"""
+    block = coverage_block(_proj(1), {"nodes": []}, 0, 12, 3)
     assert "真实性与检测纪律" in block
     assert "两条独立通道" in block
     assert "外带" in block
 
 
-def test_deception_not_before_turn10():
-    assert "真实性与检测纪律" not in coverage_block(_proj(1), {"nodes": []}, 0, 9)
+def test_deception_not_without_stall():
+    assert "真实性与检测纪律" not in coverage_block(_proj(1), {"nodes": []}, 0, 30, 0)
+    assert "真实性与检测纪律" not in coverage_block(_proj(1), {"nodes": []}, 0, 30, 2)
 
 
 def test_deception_off_when_flag_or_flags():
-    assert "真实性与检测纪律" not in coverage_block(_proj(1), {"nodes": []}, 1, 20)
-    assert "真实性与检测纪律" not in coverage_block(_proj(2), {"nodes": []}, 1, 20)
+    assert "真实性与检测纪律" not in coverage_block(_proj(1), {"nodes": []}, 1, 20, 5)
+    assert "真实性与检测纪律" not in coverage_block(_proj(2), {"nodes": []}, 1, 20, 5)
 
 
 def test_internal_pivot_block_with_foothold():
@@ -93,7 +95,14 @@ def test_internal_pivot_block_with_foothold():
     assert "SSRF 模板" in block
 
 
-def test_internal_pivot_needs_foothold():
+def test_internal_pivot_fires_on_high_vuln_without_foothold():
+    """P55：IPTV 第一旗可能是 SSRF/文件读拿的（没有 shell 节点），也要给内网纵深。"""
+    block = coverage_block(_proj(2), HOLE, 1, 10)
+    assert "内网纵深" in block
+    assert "内网主机" in block
+
+
+def test_internal_pivot_skips_plain_service_nodes():
     assert "内网纵深" not in coverage_block(_proj(2), {"nodes": [{"type": "service"}]}, 1, 10)
 
 

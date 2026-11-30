@@ -3917,14 +3917,45 @@ def _flag_closure(project: dict | None, agent, graph: dict | None) -> str:
         return ""
 
 
+def _analysis_stall(agent, graph: dict | None, turn: int) -> int:
+    """图连续多少轮没有新增节点（同一轮内多次取用只算一次）。"""
+    try:
+        n = len(((graph or {}).get("nodes") or []))
+    except Exception:
+        return 0
+    ctx = getattr(agent, "ctx", None)
+    if ctx is None:
+        return 0
+    t = int(turn or 0)
+    if getattr(ctx, "_stall_turn", None) == t:
+        return int(getattr(ctx, "_stall_turns", 0) or 0)
+    prev = getattr(ctx, "_stall_graph_n", None)
+    if prev is None or n != prev:
+        ctx._stall_turns = 0
+    else:
+        ctx._stall_turns = int(getattr(ctx, "_stall_turns", 0) or 0) + 1
+    ctx._stall_graph_n = n
+    ctx._stall_turn = t
+    return int(getattr(ctx, "_stall_turns", 0) or 0)
+
+
 def _coverage(project: dict | None, agent, graph: dict | None, turn: int) -> str:
-    """覆盖式分析（P53）：没有领域经验时靠"铺面"推进。"""
+    """覆盖式分析（P53/P55）：按局面组合 + 覆盖台账未测格。"""
+    text = ""
     try:
         from ..objective import coverage_block
         got = int(getattr(getattr(agent, "ctx", None), "flags_correct", 0) or 0)
-        return coverage_block(project, graph, got, int(turn or 0))
+        stall = _analysis_stall(agent, graph, turn)
+        text = coverage_block(project, graph, got, int(turn or 0), stall)
     except Exception:
-        return ""
+        text = ""
+    brief = ""
+    try:
+        from ..agents.coverage_ledger import brief as _brief
+        brief = _brief(getattr(agent, "workspace_dir", "") or "")
+    except Exception:
+        brief = ""
+    return "\n\n".join(x for x in (text, brief) if x)
 
 
 def _flag_progress(project: dict | None, agent) -> str:

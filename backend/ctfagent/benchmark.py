@@ -864,12 +864,64 @@ def _hint_text(res: dict | None) -> str:
     return ""
 
 
+_HINT_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _hint_lock(pid: str) -> asyncio.Lock:
+    lock = _HINT_LOCKS.get(pid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _HINT_LOCKS[pid] = lock
+    return lock
+
+
 async def fetch_hint(sub_project: dict) -> dict:
-    """拉取评测平台提示。成功调用会扣分；已拉取过则返回缓存，不再请求。"""
+    """拉取评测平台提示（项目级串行 + 取前重读配置 + 重复查看上限）。
+
+    P55：hideonbush 实测同一题被反复查看提示（镜中人 9 次、蜜罐迷宫 7 次、
+    细管 8 次，且同一秒 5 次并发）——并发 worker 各自读到"未取过"就一起请求平台。
+    这里用项目级 asyncio 锁串行化，并在锁内从库里重读最新配置。
+    """
+    pid = str(sub_project.get("id") or "")
+    if not pid:
+        return await _fetch_hint_inner(sub_project)
+    async with _hint_lock(pid):
+        fresh = None
+        try:
+            from .projects import get_project
+            fresh = await get_project(pid)
+        except Exception:
+            fresh = None
+        if isinstance(fresh, dict) and fresh.get("id"):
+            sub_project = fresh
+        return await _fetch_hint_inner(sub_project)
+
+
+async def _fetch_hint_inner(sub_project: dict) -> dict:
+    """真正取提示：缓存命中返回缓存；同一提示最多返回 2 次，之后拒绝。"""
     cfg = sub_project.get("config") if isinstance(sub_project.get("config"), dict) else {}
     bm_cfg = cfg.get("benchmark") if isinstance(cfg.get("benchmark"), dict) else {}
     cached = str(bm_cfg.get("hint") or "").strip()
     if bm_cfg.get("hint_fetched") and cached:
+        try:
+            views = int(bm_cfg.get("hint_views") or 1)
+        except (TypeError, ValueError):
+            views = 1
+        if views >= 2:
+            return {
+                "hint": None,
+                "error": "hint_repeat",
+                "message": ("本题提示已经给过（已扣分），不再重复返回。"
+                            "把提示内容写进 BRIEF/COVERAGE，按它换方向执行。"),
+            }
+        bm_cfg["hint_views"] = views + 1
+        pid = sub_project.get("id")
+        if pid:
+            try:
+                from .projects import update_config
+                await update_config(pid, cfg)
+            except Exception:
+                pass
         return {
             "hint": cached,
             "cached": True,
@@ -913,6 +965,7 @@ async def fetch_hint(sub_project: dict) -> dict:
         cfg["benchmark"] = bm_cfg
     bm_cfg["hint"] = hint
     bm_cfg["hint_fetched"] = True
+    bm_cfg["hint_views"] = 1
     cfg["hint"] = hint
     pid = sub_project.get("id")
     if pid:

@@ -288,7 +288,7 @@ def flag_closure_block(
 
 
 def deception_block(project: dict | None, graph: dict | None, flags_correct: int = 0,
-                    turn: int = 0) -> str:
+                    turn: int = 0, stall_turns: int = 0) -> str:
     """反欺骗/主动检测纪律（P54，hideonbush 2/7 的缺口）。
 
     没有蜜罐判据时，agent 会把“太好打”的入口当真，40 分钟全烧在假面上。
@@ -310,7 +310,9 @@ def deception_block(project: dict | None, graph: dict | None, flags_correct: int
         got = 0
     if got >= needed or got > 0:
         return ""
-    if int(turn or 0) < 10:
+    # 只在“真停滞”时给：图连续 N 轮没有新增，才可能是在假面上打转。
+    # 活跃探测期（SSRF 链、目录枚举正在出结果）不注入，避免“停扫描/降频”误伤（P54 回归教训）。
+    if int(stall_turns or 0) < 3 or int(turn or 0) < 6:
         return ""
     return (
         "【真实性与检测纪律 · 别把“太好打”当成真的】\n"
@@ -344,11 +346,22 @@ def internal_pivot_block(project: dict | None, graph: dict | None, flags_correct
         got = 0
     if got >= needed:
         return ""
+    # P55：不再要求必须有 foothold —— IPTV 第一旗很可能是 SSRF/文件读拿的，
+    # 没有 shell 节点就整块不触发，第二旗因此一直没方向。
+    if needed <= 1:
+        return ""
     nodes = [n for n in ((graph or {}).get("nodes") or []) if isinstance(n, dict)]
-    if not any(str(n.get("type") or "") in ("foothold", "goal") for n in nodes):
+    strong = any(
+        str(n.get("type") or "") in ("foothold", "goal")
+        or (str(n.get("type") or "") in ("vuln", "credential")
+            and SEVERITY_ORDER.get(str(n.get("severity") or "info"), 0)
+            >= SEVERITY_ORDER.get("high", 3))
+        for n in nodes
+    )
+    if not strong:
         return ""
     return (
-        "【内网纵深 · 有立足点就先把内网铺开】\n"
+        "【内网纵深 · 已有高危利用面就先把内网铺开】\n"
         "不要把“一台机器一个洞”当成做完：\n"
         "1) 出地图：ip a/route、arp -a、/etc/hosts、docker DNS（服务名解析）、ss -lntup、mount、env；\n"
         "2) 每台内网主机建节点，标可达端口/服务/凭据/可读文件；\n"
@@ -359,7 +372,7 @@ def internal_pivot_block(project: dict | None, graph: dict | None, flags_correct
 
 
 def coverage_block(project: dict | None, graph: dict | None, flags_correct: int = 0,
-                   turn: int = 0) -> str:
+                   turn: int = 0, stall_turns: int = 0) -> str:
     """无领域经验时的推进方法（P53/P54）——组合三块，按局面触发。
 
     依据（2026-11-30 三套平台试题集）：
@@ -419,9 +432,9 @@ def coverage_block(project: dict | None, graph: dict | None, flags_correct: int 
             "4) 结论写 `COVERAGE.md`（已验证/已否证/未测），下一轮从“未测”出意图。\n"
             "通用不变式：授权(IDOR)、身份(令牌)、输入(注入/反射/模板/路径)、状态(业务逻辑)、文件、错误泄漏、隐藏面(JS/API)。"
         )
-    for fn in (deception_block, internal_pivot_block):
+    for fn, extra in ((deception_block, (stall_turns,)), (internal_pivot_block, ())):
         try:
-            text = fn(project, graph, got, turn)
+            text = fn(project, graph, got, turn, *extra)
         except Exception:
             text = ""
         if text:

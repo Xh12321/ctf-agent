@@ -2923,6 +2923,41 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         return _text(format_coverage_brief(ledger, objective=ctx.objective))
 
     @tool(
+        "coverage_mark",
+        "覆盖台账：登记「面 × 类」格子的验证状态，跨轮/跨会话复用。"
+        "surface=接口/参数/角色/内网主机；category=授权/身份/输入/状态/文件/错误/隐藏面；"
+        "status=untested/verified/disproved。每测一格记一格；未测格每轮自动注入。",
+        {
+            "type": "object",
+            "properties": {
+                "surface": {"type": "string", "description": "面：接口/参数/角色/内网主机"},
+                "category": {"type": "string",
+                             "description": "类：授权/身份/输入/状态/文件/错误/隐藏面"},
+                "status": {"type": "string", "enum": ["untested", "verified", "disproved"]},
+                "evidence": {"type": "string", "description": "证据：请求/响应差异或命令输出"},
+                "note": {"type": "string"},
+            },
+            "required": ["surface", "category"],
+        },
+    )
+    async def coverage_mark(args: dict) -> dict:
+        from .coverage_ledger import brief as _brief, mark as _mark
+        res = _mark(
+            ctx.workspace_dir,
+            str(args.get("surface") or ""),
+            str(args.get("category") or ""),
+            str(args.get("status") or "untested"),
+            str(args.get("evidence") or ""),
+            str(args.get("note") or ""),
+        )
+        if not res.get("ok"):
+            return _text(f"coverage_mark 失败：{res.get('error')}", is_error=True)
+        return _text(
+            f"已记：{res.get('key')} → {res.get('status')}（台账 {res.get('total')} 格）\n"
+            + _brief(ctx.workspace_dir)
+        )
+
+    @tool(
         "lease_workspace",
         "跨会话工作租约（防对拍）：同一 sink/目标同一时刻只有一个会话在打。"
         "对同一注入点/主机开打前先 claim；rc=被持有 就读 FINDINGS.md 等结论或换正交面，禁止对拍"
@@ -3393,7 +3428,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         read_file, edit_file, write_file,
         # P45-5：交互式会话（gdb / nc / ssh 这类需要来回喂输入的程序）
         interactive_session,
-        note_scan_coverage, lease_workspace,
+        note_scan_coverage, lease_workspace, coverage_mark,
     ]
     # P44：内网工具按局面门控（托管 run-54863 的「媒体内容平台」退化就是被内网工具带偏）
     if _allow["scan"]:
@@ -3548,4 +3583,5 @@ def tool_names(objective: str | None = None, *, project_cfg: dict | None = None,
             names.insert(7, "request_hint")
     names.append("note_scan_coverage")
     names.append("lease_workspace")
+    names.append("coverage_mark")
     return names
