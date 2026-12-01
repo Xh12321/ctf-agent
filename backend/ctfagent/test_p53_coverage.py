@@ -78,9 +78,13 @@ def test_deception_block_on_real_stall():
     assert "外带" in block
 
 
-def test_deception_not_without_stall():
-    assert "真实性与检测纪律" not in coverage_block(_proj(1), {"nodes": []}, 0, 30, 0)
-    assert "真实性与检测纪律" not in coverage_block(_proj(1), {"nodes": []}, 0, 30, 2)
+def test_deception_base_without_stall():
+    """P56：验证纪律常驻（轮次 ≥10、0 旗），但“停扫描/降频”只在真停滞时追加。"""
+    base = coverage_block(_proj(1), {"nodes": []}, 0, 30, 0)
+    assert "真实性与检测纪律" in base
+    assert "停扫描" not in base
+    stall = coverage_block(_proj(1), {"nodes": []}, 0, 30, 3)
+    assert "停扫描" in stall
 
 
 def test_deception_off_when_flag_or_flags():
@@ -92,14 +96,15 @@ def test_internal_pivot_block_with_foothold():
     block = coverage_block(_proj(2), FOOTHOLD, 1, 10)
     assert "内网纵深" in block
     assert "逐台找旗" in block
-    assert "SSRF 模板" in block
+    assert "proxychains" in block
+    assert "诊断类接口" in block
 
 
 def test_internal_pivot_fires_on_high_vuln_without_foothold():
     """P55：IPTV 第一旗可能是 SSRF/文件读拿的（没有 shell 节点），也要给内网纵深。"""
     block = coverage_block(_proj(2), HOLE, 1, 10)
     assert "内网纵深" in block
-    assert "内网主机" in block
+    assert "运维网横向套路" in block
 
 
 def test_internal_pivot_skips_plain_service_nodes():
@@ -108,3 +113,11 @@ def test_internal_pivot_skips_plain_service_nodes():
 
 def test_internal_pivot_off_when_full():
     assert coverage_block(_proj(1), FOOTHOLD, 1, 10) == ""
+
+
+def test_coverage_bootstrap_wired():
+    """多旗题开局要强制建覆盖格子（CourseCrack 5 旗后卡住的修法）。"""
+    src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
+    assert "def _coverage_bootstrap(" in src
+    assert "覆盖 bootstrap" in src
+    assert "coverage_mark(surface" in src

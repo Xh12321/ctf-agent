@@ -3939,6 +3939,37 @@ def _analysis_stall(agent, graph: dict | None, turn: int) -> int:
     return int(getattr(ctx, "_stall_turns", 0) or 0)
 
 
+def _coverage_bootstrap(project: dict | None, agent, turn: int) -> str:
+    """多旗题开局强制建覆盖格子（P56）。
+
+    CourseCrack 实测：覆盖法把 1 旗提到 5 旗，但模型从不主动调用 coverage_mark，
+    台账为空 → 后续"未测格"注入也无从谈起。所以在开局 1–3 轮、且台账为空时强制引导。
+    """
+    try:
+        from ..objective import ctf_needed_flags, normalize_objective, objective_allows_flag
+        cfg = (project or {}).get("config") or {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        obj = normalize_objective(str(cfg.get("objective") or cfg.get("track") or ""))
+        if not objective_allows_flag(obj):
+            return ""
+        needed = int(ctf_needed_flags(flags_needed=None, flag_count=cfg.get("flag_count")) or 1)
+        if needed < 3 or int(turn or 0) > 3:
+            return ""
+        from ..agents.coverage_ledger import counts
+        ws = getattr(agent, "workspace_dir", "") or ""
+        if int(counts(ws).get("total") or 0) > 0:
+            return ""
+    except Exception:
+        return ""
+    return (
+        f"【覆盖 bootstrap · 本题 {needed} 个 flag，先把格子建出来】\n"
+        "先花两分钟列功能清单（谁在用：普通/管理/他人；页面/接口/角色/文件/导出/后台），"
+        "用 `coverage_mark(surface, category, status='untested')` 建 6–10 个格子；"
+        "之后每测一格记 verified/disproved，未测格每轮会自动提示。不要凭记忆打。"
+    )
+
+
 def _coverage(project: dict | None, agent, graph: dict | None, turn: int) -> str:
     """覆盖式分析（P53/P55）：按局面组合 + 覆盖台账未测格。"""
     text = ""
@@ -3955,7 +3986,8 @@ def _coverage(project: dict | None, agent, graph: dict | None, turn: int) -> str
         brief = _brief(getattr(agent, "workspace_dir", "") or "")
     except Exception:
         brief = ""
-    return "\n\n".join(x for x in (text, brief) if x)
+    boot = _coverage_bootstrap(project, agent, turn)
+    return "\n\n".join(x for x in (boot, text, brief) if x)
 
 
 def _flag_progress(project: dict | None, agent) -> str:

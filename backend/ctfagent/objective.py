@@ -289,10 +289,12 @@ def flag_closure_block(
 
 def deception_block(project: dict | None, graph: dict | None, flags_correct: int = 0,
                     turn: int = 0, stall_turns: int = 0) -> str:
-    """反欺骗/主动检测纪律（P54，hideonbush 2/7 的缺口）。
+    """反欺骗/主动检测纪律（P54/P56）。
 
-    没有蜜罐判据时，agent 会把“太好打”的入口当真，40 分钟全烧在假面上。
-    这里只给判据与执行纪律，不给具体答案。
+    P55 曾把它整体改成"真停滞"触发，结果蜜罐题（假节点让图一直增长）永远不触发，
+    hideonbush 从 2/7 掉到 0/7。P56 拆两段：
+      - 验证纪律（两条通道互证 + 可疑信号 + 外带判据）：0 旗且轮次 ≥10 就注入；
+      - "停扫描/降频/换通道"：只在真停滞（≥3 轮无新节点）时追加。
     """
     cfg = (project or {}).get("config") or {}
     if not isinstance(cfg, dict):
@@ -310,21 +312,22 @@ def deception_block(project: dict | None, graph: dict | None, flags_correct: int
         got = 0
     if got >= needed or got > 0:
         return ""
-    # 只在“真停滞”时给：图连续 N 轮没有新增，才可能是在假面上打转。
-    # 活跃探测期（SSRF 链、目录枚举正在出结果）不注入，避免“停扫描/降频”误伤（P54 回归教训）。
-    if int(stall_turns or 0) < 3 or int(turn or 0) < 6:
+    if int(turn or 0) < 10:
         return ""
-    return (
+    text = (
         "【真实性与检测纪律 · 别把“太好打”当成真的】\n"
         "每个发现尽量用两条独立通道互证：banner 与实际行为、两种请求方式、"
         "同一凭据是否在多台机器上都“恰好”可用。\n"
         "可疑信号：一进来就给 root/管理员、flag 世界可读、报错页模板化、命令回显格式不对、"
         "缺 /proc /dev、扫描后所有路径同一状态码。\n"
-        "被主动检测的信号：统一 403/超时/响应突然变空/SSH 反复断 → 停扫描、降频，"
-        "改走已打通的 in-band 通道，不要新开列表扫描。\n"
-        "外带前先判出口（DNS/直连外网是否通）；不确定就 in-band 读，不起监听、不传大文件。\n"
-        "疑似假立足点：连续多轮拿不到旗 → 换另一条已验证通道。"
+        "外带前先判出口（DNS/直连外网是否通）；不确定就 in-band 读，不起监听、不传大文件。"
     )
+    if int(stall_turns or 0) >= 3:
+        text += (
+            "\n已连续多轮没有新观察 → 可能是在假面上打转：停扫描、降频，"
+            "改走已打通的 in-band 通道；疑似假立足点（连续多轮拿不到旗）就换另一条已验证通道。"
+        )
+    return text
 
 
 def internal_pivot_block(project: dict | None, graph: dict | None, flags_correct: int = 0,
@@ -361,13 +364,17 @@ def internal_pivot_block(project: dict | None, graph: dict | None, flags_correct
     if not strong:
         return ""
     return (
-        "【内网纵深 · 已有高危利用面就先把内网铺开】\n"
-        "不要把“一台机器一个洞”当成做完：\n"
-        "1) 出地图：ip a/route、arp -a、/etc/hosts、docker DNS（服务名解析）、ss -lntup、mount、env；\n"
-        "2) 每台内网主机建节点，标可达端口/服务/凭据/可读文件；\n"
-        "3) 逐台找旗：/flag*、/root/.flag*、env、docker secrets、k8s token、数据库表、应用配置、备份；\n"
-        "4) 复用已打通的通道（SSRF 模板/跳板 shell/隧道）打下一台，不要重新找入口；\n"
-        "5) 单台没有旗就换下一台，别在同一台重复扫。"
+        "【内网纵深 · 运维网横向套路】（长链题：一台机器一个洞不算做完）\n"
+        "1) 出图：ip a / route -n / arp -n / /etc/hosts / ss -lntup / mount / env；"
+        "每个网段都是独立战场，别只盯当前段；\n"
+        "2) 入口面板高频点：诊断类接口（ping/traceroute/端口检测）先试命令注入；"
+        "配置导出/备份接口；初始口令与厂商默认口令；\n"
+        "3) 凭证收割：db/ini/conf/env、运维脚本、crontab、bash_history、"
+        "机顶盒/网管配置里的硬编码密钥与明文密码；\n"
+        "4) 内网软肋：redis 未授权/弱口令、mysql 弱口令（常存其他业务账号）、NFS、rsync、docker API；\n"
+        "5) 逐台找旗：/flag*、env、secrets、数据库表、部署目录、堡垒机/跳板机上的高权账号；\n"
+        "6) 通道：ssh -D 1080 + proxychains、chisel（镜像已装）、socat、sshpass 复用；"
+        "打通一段就往下推，别回头重扫。"
     )
 
 

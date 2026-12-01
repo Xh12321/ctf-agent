@@ -161,6 +161,24 @@ RUN set -eux; \
     /opt/ctf-agent/venv/bin/pip install --no-cache-dir angr scapy oletools || echo "[pip] skip extras"; \
     (/opt/ctf-agent/venv/bin/python -c "import angr; print('[build] angr 就位')" || echo "[build] angr 缺失")
 
+# GitHub 可达时补装（2026-12-01）：chisel（SOCKS pivot）、jadx（APK 反编译）、upx（脱壳）
+RUN set -eux; \
+    curl -fsSL -o /tmp/chisel.gz https://github.com/jpillora/chisel/releases/download/v1.9.1/chisel_1.9.1_linux_amd64.gz \
+      && gunzip -f /tmp/chisel.gz && install -m 0755 /tmp/chisel /usr/local/bin/chisel \
+      || echo "[gh] skip chisel"; \
+    curl -fsSL -o /tmp/jadx.zip https://github.com/skylot/jadx/releases/download/v1.5.0/jadx-1.5.0.zip \
+      && mkdir -p /opt/jadx && unzip -q -o /tmp/jadx.zip -d /opt/jadx \
+      && ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx \
+      || echo "[gh] skip jadx"; \
+    curl -fsSL -o /tmp/upx.tar.xz https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-amd64_linux.tar.xz \
+      && tar -xJf /tmp/upx.tar.xz -C /tmp \
+      && install -m 0755 /tmp/upx-4.2.4-amd64_linux/upx /usr/local/bin/upx \
+      || echo "[gh] skip upx"; \
+    rm -rf /tmp/chisel.gz /tmp/jadx.zip /tmp/upx.tar.xz /tmp/upx-4.2.4-amd64_linux; \
+    (chisel --version 2>/dev/null | head -1 || echo "[gh] chisel 缺失"); \
+    (jadx --version 2>&1 | head -1 || echo "[gh] jadx 缺失"); \
+    (upx --version 2>/dev/null | head -1 || echo "[gh] upx 缺失")
+
 COPY backend/ctfagent /opt/ctf-agent/backend/ctfagent
 COPY pi/extensions /opt/ctf-agent/pi/extensions
 COPY tools /opt/ctf-agent/tools

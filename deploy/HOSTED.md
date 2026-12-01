@@ -31,15 +31,16 @@
 - **Pwn**：gdb、**gdb-multiarch**、gdbserver、checksec、ROPgadget、ropper、**one_gadget**、
   patchelf、qemu-user-static（ARM/MIPS）、多架构 libc（libc6-arm64-cross）、gcc/g++/make/nasm
 - **Reverse**：objdump/readelf、binwalk、**JDK（javap/java/javac）**、**apktool + aapt**（APK）、
-  dnfile/dncil（.NET 元数据）、capstone、**angr 10.0.7**（符号执行）、**scapy**
+  **jadx**（APK→Java）、**upx**（脱壳）、dnfile/dncil（.NET 元数据）、capstone、
+  **angr 10.0.7**（符号执行）、**scapy**
 - **取证/Misc**：exiftool、steghide、foremost、pngcheck、**zsteg**、zbarimg、qrencode、
   sleuthkit(fls/icat)、testdisk/photorec、**volatility3（`vol`）**、tshark、tcpdump、
   **imagemagick / poppler-utils / qpdf / unrar-free / afflib-tools / ripgrep**
 - **口令/密码**：**hashcat**、john、**fcrackzip**、**pdfcrack**、**crunch**、**cewl**、hydra
 - **AD/网络**：smbclient、**smbmap**、ldapsearch、**kinit**、impacket 全套脚本、rpcclient、
   ncat、socat、net-tools、**arp-scan**、**telnet**
-- **内网渗透（P42）**：**fscan 2.2.2**（`tools/bin/fscan`，静态 8.5MB）、**ssh/scp**、**sshpass**、
-  **snmpwalk**、**nbtscan**、**onesixtyone**、**proxychains4**、**nfs** 客户端
+- **内网渗透（P42）**：**fscan 2.2.2**（`tools/bin/fscan`，静态 8.5MB）、**chisel 1.9.1**（SOCKS pivot）、
+  **ssh/scp**、**sshpass**、**socat**、**snmpwalk**、**nbtscan**、**onesixtyone**、**proxychains4**、**nfs** 客户端
 - **数据库**：mysql / redis-cli / psql / **sqlite3**
 - **知识种子库**：`990` 条跨场 lesson（含 3 条「平台提示/人工指令」判据型 lesson）+ `752` 条 episode。
   只有经验，**不含历史战况**（projects/runs/events/nodes 全空），所以启动即干净开打
@@ -48,10 +49,8 @@
 
 | 工具 | 原因 | 替代方案 |
 |---|---|---|
-| `upx` | Debian bookworm 已移除，GitHub 不可达 | `binwalk` 识别 + 手工 dump |
 | `radare2` / `rizin` | Debian 源已移除 | `objdump`/`readelf`/`capstone`/`ropper` |
 | `ghidra` | 需下载 1GB+ 发行包 | `objdump`/`capstone`/`ropper` |
-| `jadx` | 只有 GitHub release | **apktool + aapt + JDK**（smali 级分析） |
 | `enum4linux` / `nxc` / `crackmapexec` | Kali 专有包 | `smbclient`/`rpcclient`/`ldapsearch`/`impacket` |
 | `dotnet` / `mono` / `ilspycmd` | 需 MS 源 | `dnfile`/`dncil`（元数据级分析） |
 | `aws` / `kubectl` / `gcloud` / `az` / `docker` | 与 CTF 靶场无关 | — |
