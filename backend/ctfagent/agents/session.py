@@ -944,6 +944,12 @@ class ProjectAgent:
                     self._sessions.remove(sess)
                 except ValueError:
                     pass
+            try:
+                from .pi_runtime import role_route
+
+                _role_provider, _role_model = role_route(role)
+            except Exception:
+                _role_provider, _role_model = "", ""
             sess = PiSession(
                 cwd=self.workspace_dir,
                 system_prompt=system_prompt,
@@ -953,7 +959,8 @@ class ProjectAgent:
                 emit=emit,
                 run_id=self.ctx.run_id,
                 on_activity=self.ctx.mark_activity,
-                model=self.model,
+                model=_role_model or self.model,
+                provider=_role_provider,
                 skill_paths=skill_abs_paths(self.workspace_dir, self._project_skill_names),
             )
             await sess.start()

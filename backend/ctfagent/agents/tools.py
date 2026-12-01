@@ -2335,6 +2335,12 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 "两次至少间隔 5 秒，禁止并行同秒双交；稍后重交这一条。",
                 is_error=True,
             )
+        if await _flag_already_rejected(ctx.project_id, flag):
+            return _text(
+                "该值平台已判定错误（本局提交过），不要重复提交同一个值；"
+                "换一条证据/换解码结果，或先回查这个 flag 是怎么来的。",
+                is_error=True,
+            )
         ctx._last_flag_submit_at = _now
         idx = args.get("flag_index")
         submitted = correct = False

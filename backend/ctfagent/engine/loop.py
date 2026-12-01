@@ -2970,6 +2970,14 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         subs, objective, http=bool(bind_flags.get("has_http_service")),
                         keep_rce=graph_needs_rce_hunter(graph),
                     )
+                    # 纯附件题（无靶机）：不派 web-exploit/recon/protocol-model
+                    try:
+                        _pcfg = (project or {}).get("config") or {}
+                        if _pcfg.get("no_scene"):
+                            from ..agents.prompts import attachment_fanout_roles
+                            subs = attachment_fanout_roles(subs)
+                    except Exception:
+                        pass
                     # P46-4：已有立足点时，扫描工人只会拖慢收官。
                     # P48-1：多 flag 题拿到第一个后仍要保留侦察工人，继续找剩余 flag。
                     _fc = int(((project or {}).get("config") or {}).get("flag_count") or 1)

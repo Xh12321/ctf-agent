@@ -985,6 +985,23 @@ def binary_fanout_roles(objective: str = "getshell") -> list[str]:
     return ["reverse", "protocol-model"]
 
 
+ATTACHMENT_ROLES = ("reverse", "flag-hunt", "src-hunt")
+
+
+def attachment_fanout_roles(roles: list[str]) -> list[str]:
+    """纯附件题（无靶机）只留逆向/收旗类角色。
+
+    web-exploit / protocol-model / recon / lateral 这些是给活靶标准备的，
+    附件题上派出去只会白烧调用（实测 198 次 protocol-model 调用对附件题无收益）。
+    """
+    out = [str(r).strip() for r in roles or [] if str(r).strip() in ATTACHMENT_ROLES]
+    if not out:
+        out = ["reverse"]
+    if "flag-hunt" in out:
+        out = ["flag-hunt", *[r for r in out if r != "flag-hunt"]]
+    return out
+
+
 def ensure_live_page_reader(
     roles: list[str], objective: str | None, *, http: bool, keep_rce: bool = False,
 ) -> list[str]:

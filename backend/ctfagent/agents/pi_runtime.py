@@ -944,6 +944,21 @@ def role_model(*candidates: str | None) -> str:
     return chosen
 
 
+def role_route(role: str) -> tuple[str, str]:
+    """按角色返回 (provider, model)；未配置返回 ("", "")。"""
+    raw = str(getattr(settings, "pi_role_models", "") or "").strip()
+    if not raw:
+        return "", ""
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return "", ""
+    item = data.get(str(role or "").strip().lower()) if isinstance(data, dict) else None
+    if isinstance(item, dict):
+        return str(item.get("provider") or "").strip(), str(item.get("model") or "").strip()
+    return "", ""
+
+
 def ensure_pi_agent_dir(*, hosted: bool | None = None) -> Path:
     """保证 ~/.pi/agent 有 models.json / settings.json。托管时改写网关 baseUrl。"""
     from ..llm_gateway import GATEWAY_SUFFIX, hosted_enabled, rewrite_llm_url_for_gateway
@@ -990,9 +1005,6 @@ def ensure_pi_agent_dir(*, hosted: bool | None = None) -> Path:
         deepseek = providers.get("deepseek") if isinstance(providers.get("deepseek"), dict) else None
         if deepseek is not None:
             deepseek["baseUrl"] = override
-        for _name, _prov in (providers or {}).items():
-            if isinstance(_prov, dict):
-                _prov["baseUrl"] = override
     elif use_gw:
         base = rewrite_llm_url_for_gateway("https://api.deepseek.com")
         if GATEWAY_SUFFIX not in base:
@@ -1067,6 +1079,7 @@ class PiSession:
         run_id: str | None = None,
         on_activity: Callable[[], None] | None = None,
         model: str = "",
+        provider: str = "",
         skill_paths: list[str] | None = None,
     ) -> None:
         self.cwd = cwd
@@ -1075,6 +1088,7 @@ class PiSession:
         self.role = role
         self.tools = tools
         self.model = (model or "").strip()
+        self.provider = (provider or "").strip()
         self.skill_paths = [
             str(Path(p).expanduser())
             for p in (skill_paths or [])
@@ -1110,7 +1124,7 @@ class PiSession:
             "--mode", "rpc",
             "--no-session",
             "--offline",
-            "--provider", pi_provider(),
+            "--provider", self.provider or pi_provider(),
             "--model", self.model or pi_model(),
             "--system-prompt", "ctf-agent",
             "--append-system-prompt", prompt_path,
@@ -1570,7 +1584,8 @@ async def query_text(
         system_prompt=system_prompt,
         tools=tools,
         role=(role or "oneshot").strip() or "oneshot",
-        model=(model or "").strip(),
+        model=(model or role_route(role)[1] or "").strip(),
+        provider=(role_route(role)[0] or "").strip(),
         project_id=project_id or "",
         emit=emit,
     )

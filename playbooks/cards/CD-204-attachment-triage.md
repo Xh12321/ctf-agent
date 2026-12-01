@@ -26,3 +26,10 @@
   - 附件里可能套娃（zip 里 zip、图片里藏 zip）→ 解压后继续 `file` 递归；
   - 大文件先看头部（`xxd | head`），不要整文件 strings；
   - 附件题不占靶机额度，**优先并行做**，往往是高分来源。
+
+- **前端/网页附件（SPA、小程序 webview）**
+  - 先渲染：`python tools/render.py <url> --json`（拿渲染后文本/标题）；
+  - 看前端变量：`python tools/render.py <url> --eval "document.cookie"`，也可 eval
+    `localStorage`、`window.__INITIAL_STATE__`、`JSON.stringify(window.__NUXT__)`；
+  - 有登录/搜索框：`python tools/render.py <url> --form "#user,admin" --form "#pass,123456" --click "text=登录" --wait 2000 --eval "document.body.innerText"`；
+  - 截图留证：`--shot /tmp/x.png`（渲染后整页）。

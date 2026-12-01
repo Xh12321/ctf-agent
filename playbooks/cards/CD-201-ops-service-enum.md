@@ -31,3 +31,8 @@
   - SNMP 社区名先试 `public`/`private`/设备名，别再猜 10 个；
   - 每台主机**只打一个最可能的入口**，通了再横向，不要 20 个服务同时炸。
 - **预算**：一轮 fscan ≤3 次（换网段/端口）；单主机深挖 ≤20 发；弱口令尝试 ≤30 组。
+
+- **JS 渲染/表单交互**：页面是 SPA 或前端算签名时，先
+  `python tools/render.py <url> --json` 看渲染结果；
+  需要读 token/cookie 用 `--eval "document.cookie"`；
+  需要登录/点按钮用 `--form "#user,admin" --click "text=登录"`。

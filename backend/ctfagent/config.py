@@ -232,6 +232,8 @@ class Settings(BaseSettings):
     benchmark_attach_slots: int = 4
     # 自定义大模型网关 baseUrl（如比赛网关 http://host/path）；空则用默认/托管改写
     pi_base_url: str = ""
+    # 按角色路由 provider/model（JSON，如 {"recon":{"provider":"kimi","model":"kimi-k3.1-pro-highspeed"}}）
+    pi_role_models: str = ""
     # slab-match 平台（另一套协议，鉴权头 X-Agent-AccessKey）。
     # base 填平台根地址（如 https://pro.dasctf.com），API 前缀由客户端自己拼。
     benchmark_slab_base_url: str = ""

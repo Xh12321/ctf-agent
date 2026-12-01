@@ -24,6 +24,8 @@ mkdir -p /opt/ctf-agent/backend/data/workspaces \
          /opt/ctf-agent/backend/data/reports \
          /opt/ctf-agent/backend/data/logs
 if [[ ! -f /opt/ctf-agent/backend/data/ctfagent.db && -f /opt/ctf-agent/seed/ctfagent.db ]]; then
+  # 旧库残留的 -wal/-shm 必须一起清掉，否则新库配旧 shm 会 "database disk image is malformed"
+  rm -f /opt/ctf-agent/backend/data/ctfagent.db-wal /opt/ctf-agent/backend/data/ctfagent.db-shm
   cp /opt/ctf-agent/seed/ctfagent.db /opt/ctf-agent/backend/data/ctfagent.db
   echo "[entrypoint] 已载入知识种子库（跨场 lesson/episode，无历史战况）"
 fi
