@@ -227,6 +227,14 @@ async def create_cluster_project(name: str, assets: list[str], config: dict | No
     return await get_project(pid)
 
 
+def _benchmark_platform_default() -> str:
+    try:
+        from .config import settings
+        return str(getattr(settings, "benchmark_platform", "") or "tsecbench").strip().lower()
+    except Exception:
+        return "tsecbench"
+
+
 async def create_benchmark_project(
     name: str, base_url: str, token: str, config: dict | None = None
 ) -> dict:
@@ -241,7 +249,11 @@ async def create_benchmark_project(
         **incoming,
         "objective": "agent" if is_agent else "flag",
         "track": "agent" if is_agent else incoming.get("track") or "ctf",
-        "benchmark": {"base_url": (base_url or "").rstrip("/"), "token": token or ""},
+        "benchmark": {
+            "base_url": (base_url or "").rstrip("/"),
+            "token": token or "",
+            "platform": str(incoming.get("benchmark_platform") or _benchmark_platform_default()),
+        },
         "autopilot": False if is_agent else (
             True if incoming.get("autopilot") is None else bool(incoming.get("autopilot"))
         ),

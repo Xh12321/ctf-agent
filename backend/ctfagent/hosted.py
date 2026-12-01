@@ -13,7 +13,11 @@ def hosted_focus_codes() -> list[str]:
 
 
 def hosted_parent_extra() -> dict:
-    extra = {"autopilot": True, "track": "ctf", "objective": "flag"}
+    from .config import settings
+    extra = {
+        "autopilot": True, "track": "ctf", "objective": "flag",
+        "benchmark_platform": str(getattr(settings, "benchmark_platform", "") or "tsecbench"),
+    }
     focus = hosted_focus_codes()
     if focus:
         extra["focus_codes"] = focus

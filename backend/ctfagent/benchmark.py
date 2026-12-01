@@ -376,7 +376,7 @@ def _bm_cfg(project: dict) -> dict:
 
 # 平台标识 → 客户端工厂。默认 "tsecbench" 走 BenchmarkClient；
 # "slab" 走 SlabClient（slab-match 协议，鉴权头与路径都不同）。
-BENCHMARK_PLATFORMS = ("tsecbench", "slab")
+BENCHMARK_PLATFORMS = ("tsecbench", "slab", "ai_race")
 
 
 def _platform_of(cfg: dict) -> str:
@@ -394,6 +394,9 @@ def _make_client(platform: str, base: str, token: str, timeout: int = 30):
     if platform == "slab":
         from .benchmark_slab import SlabClient
         return SlabClient(base, token, timeout=timeout)
+    if platform == "ai_race":
+        from .race_client import AiRaceClient
+        return AiRaceClient(base, token, timeout=timeout)
     return BenchmarkClient(base, token, timeout=timeout)
 
 

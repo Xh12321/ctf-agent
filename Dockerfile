@@ -176,6 +176,26 @@ RUN set -eux; \
     (chisel --version 2>/dev/null | head -1 || echo "[gh] chisel 缺失"); \
     (upx --version 2>/dev/null | head -1 || echo "[gh] upx 缺失")
 
+# 比赛包（2026-12-01）：移动抓包/逆向、工控协议、协议 fuzz、AD 工具、VPN 客户端
+#   openvpn  —— 若平台要求容器内拨 VPN
+#   adb      —— 手机/模拟器联调；配合 frida 做动态分析
+#   afl++    —— 协议/解析器轻量 fuzz
+#   mitmproxy—— HTTPS 抓包（移动 APP/小程序接口）
+#   pymodbus / python-snap7 / pyshark / boofuzz —— Modbus / S7 / 抓包 / 协议 fuzz
+#   netexec / certipy-ad —— AD 横向 / ADCS 滥用
+RUN set -eux; \
+    apt-get update; \
+    for p in openvpn adb afl++; do apt-get install -y --no-install-recommends "$p" || echo "[cmp] skip $p"; done; \
+    apt-get clean; rm -rf /var/lib/apt/lists/*; \
+    /opt/ctf-agent/venv/bin/pip install --no-cache-dir mitmproxy pymodbus pyshark boofuzz python-snap7 \
+      || echo "[cmp] pip proto skip"; \
+    /opt/ctf-agent/venv/bin/pip install --no-cache-dir frida-tools || echo "[cmp] frida skip"; \
+    /opt/ctf-agent/venv/bin/pip install --no-cache-dir netexec certipy-ad || echo "[cmp] AD skip"; \
+    (afl-fuzz -V 2>/dev/null | head -1 || true); \
+    (mitmdump --version 2>/dev/null | head -1 || true); \
+    (adb version 2>/dev/null | head -1 || true); \
+    /opt/ctf-agent/venv/bin/python -c "import pymodbus, pyshark, boofuzz, snap7; print('[cmp] 工控库 OK')" || echo "[cmp] 工控库 部分缺失"
+
 COPY backend/ctfagent /opt/ctf-agent/backend/ctfagent
 COPY pi/extensions /opt/ctf-agent/pi/extensions
 COPY tools /opt/ctf-agent/tools

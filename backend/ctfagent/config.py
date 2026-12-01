@@ -225,6 +225,8 @@ class Settings(BaseSettings):
 
     benchmark_base_url: str = ""
     benchmark_token: str = ""
+    # 挑战平台类型：tsecbench | slab | ai_race（比赛用 ai_race）
+    benchmark_platform: str = "tsecbench"
     # slab-match 平台（另一套协议，鉴权头 X-Agent-AccessKey）。
     # base 填平台根地址（如 https://pro.dasctf.com），API 前缀由客户端自己拼。
     benchmark_slab_base_url: str = ""
