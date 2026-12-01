@@ -54,6 +54,7 @@
 | `enum4linux` / `nxc` / `crackmapexec` | Kali 专有包 | `smbclient`/`rpcclient`/`ldapsearch`/`impacket` |
 | `dotnet` / `mono` / `ilspycmd` | 需 MS 源 | `dnfile`/`dncil`（元数据级分析） |
 | `aws` / `kubectl` / `gcloud` / `az` / `docker` | 与 CTF 靶场无关 | — |
+| `jadx` | GitHub 包经代理下载会损坏 | **apktool + aapt + JDK**（smali 级分析） |
 | `go` / `rustc` | 体积大（>400MB）且非必需 | `gcc`/`g++` |
 | `seccomp-tools` | Ruby 原生扩展编译失败（gem 层已跳过） | `seccomp-tools` 缺失时用 `gdb` 看 seccomp 过滤器 |
 | `nikto` / `feroxbuster` / `seclists` | Debian 源没有（Kali/Go 发行） | `nuclei` + `ffuf` + `dirb` 词表 |

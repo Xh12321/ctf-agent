@@ -161,22 +161,19 @@ RUN set -eux; \
     /opt/ctf-agent/venv/bin/pip install --no-cache-dir angr scapy oletools || echo "[pip] skip extras"; \
     (/opt/ctf-agent/venv/bin/python -c "import angr; print('[build] angr 就位')" || echo "[build] angr 缺失")
 
-# GitHub 可达时补装（2026-12-01）：chisel（SOCKS pivot）、jadx（APK 反编译）、upx（脱壳）
+# GitHub 工具（2026-12-01）：优先用本地预下载 scripts/gh/*（Chisel=SOCKS pivot、UPX=脱壳）
+# jadx 的 GitHub 包经代理下载会损坏（zip bomb / overlapped），先不装，APK 走 apktool+aapt。
+COPY scripts/gh /tmp/gh
 RUN set -eux; \
-    curl -fsSL -o /tmp/chisel.gz https://github.com/jpillora/chisel/releases/download/v1.9.1/chisel_1.9.1_linux_amd64.gz \
-      && gunzip -f /tmp/chisel.gz && install -m 0755 /tmp/chisel /usr/local/bin/chisel \
-      || echo "[gh] skip chisel"; \
-    curl -fsSL -o /tmp/jadx.zip https://github.com/skylot/jadx/releases/download/v1.5.0/jadx-1.5.0.zip \
-      && mkdir -p /opt/jadx && unzip -q -o /tmp/jadx.zip -d /opt/jadx \
-      && ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx \
-      || echo "[gh] skip jadx"; \
-    curl -fsSL -o /tmp/upx.tar.xz https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-amd64_linux.tar.xz \
-      && tar -xJf /tmp/upx.tar.xz -C /tmp \
-      && install -m 0755 /tmp/upx-4.2.4-amd64_linux/upx /usr/local/bin/upx \
-      || echo "[gh] skip upx"; \
-    rm -rf /tmp/chisel.gz /tmp/jadx.zip /tmp/upx.tar.xz /tmp/upx-4.2.4-amd64_linux; \
+    cd /tmp/gh; \
+    [ -f chisel.gz ] || curl -fsSL --retry 3 --retry-all-errors --max-time 180 \
+      -o chisel.gz "https://ghfast.top/https://github.com/jpillora/chisel/releases/download/v1.9.1/chisel_1.9.1_linux_amd64.gz" || true; \
+    if [ -s chisel.gz ]; then gunzip -f chisel.gz && install -m 0755 chisel /usr/local/bin/chisel || echo "[gh] chisel 安装失败"; fi; \
+    [ -f upx.tar.xz ] || curl -fsSL --retry 3 --retry-all-errors --max-time 180 \
+      -o upx.tar.xz "https://ghfast.top/https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-amd64_linux.tar.xz" || true; \
+    if [ -s upx.tar.xz ]; then tar -xJf upx.tar.xz && install -m 0755 upx-4.2.4-amd64_linux/upx /usr/local/bin/upx || echo "[gh] upx 安装失败"; fi; \
+    cd /; rm -rf /tmp/gh; \
     (chisel --version 2>/dev/null | head -1 || echo "[gh] chisel 缺失"); \
-    (jadx --version 2>&1 | head -1 || echo "[gh] jadx 缺失"); \
     (upx --version 2>/dev/null | head -1 || echo "[gh] upx 缺失")
 
 COPY backend/ctfagent /opt/ctf-agent/backend/ctfagent
