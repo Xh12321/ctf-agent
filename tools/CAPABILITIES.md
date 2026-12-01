@@ -3,7 +3,7 @@
 > 由 `backend/ctfagent/agents/capability_index.py` 生成，请勿手改。
 > 触发词是**响应特征**，不是题名/题号：同一形状跨题复用。
 
-共 237 条路由（工具文件均已校验存在）。
+共 242 条路由（工具文件均已校验存在）。
 
 | 看到的形状 | 命令 | 为什么/判据 |
 |---|---|---|
@@ -11,6 +11,9 @@
 | 校验用 64 位、结算/装配落 32 位；数量放大后金额变 0/负数/极小 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/wrapcalc.py plan --unit-price <price> --threshold <n>` | 回绕是静默取模不是报错；先算 q 让总和 mod 2^32 落到目标区间 |
 | 登录/注册前先给 challenge，要求 sha256 前缀 0 个数 / hashcash | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/pow.py solve --challenge-url <url> --post 'nonce=<n>'` | 难点是拼接顺序/进制/难度语义，不是算力 |
 | 同一 nonce/token/券可并发复用；余额入账与去重是两步 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/webprobe/race.py run --url <url> --n 32` | 竞态窗口在「校验」与「入账」之间，单发永远测不出 |
+| 页面是 SPA/JS 渲染，curl 只拿到骨架；或前端算签名/校验码 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/render.py <url> --json` | 先渲染再 --eval document.cookie；要登录用 --form + --click |
+| 附件是加密 zip，且有已知明文（说明.txt/PNG 头/已知内容） | `bash /home/kali/Desktop/ctfer/bak/ctf-agent/tools/zipcrack.sh <zip> <plain>` | ZipCrypto 明文攻击（bkcrack）：已知明文 ≥12 字节，偏移要对 |
+| 附件是 APK/HAP，需要 Java 源码级分析 | `bash /home/kali/Desktop/ctfer/bak/ctf-agent/tools/apk-decompile.sh <apk>` | 优先 jadx，缺省 apktool；先看 assets/ 与 res/raw 里的硬编码 |
 | 根路径 404/空，但 /actuator、/actuator/health、/manage 有响应 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/webprobe/actuator.py scan --url <url>` | Actuator 全开 → jolokia → Tomcat MBean 挂 context + AccessLogValve 写 JSP，三步缺一不可 |
 | Next.js App Router：页面有 _next/static / self.__next_f，POST / 带 Next-Action | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/webprobe/rsc.py discover --url <url>` | Flight 反序列化 $1:constructor:constructor 取 Function，_prefix 当函数体执行；discover 会同时挖页面内联 script（id 常写成 8 位短 hex 放在 fetch 头里） |
 | rsc.py 打通了 RCE 但读 token/flag 时返回 request rejected（原始字节黑名单） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/webprobe/rsc.py exec --url <url> --action <values> --cmd 'id' --unicode-escape` | 服务端按原始字节查 DENY：_prefix 整段转 \uXXXX 后不含敏感子串，JSON 解码后仍是完整 JS |
@@ -56,6 +59,8 @@
 | 疑似校验与实现不一致（源码给了 but 行为不同） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/checkdiff.py <src>` | CD-01..CD-10 差异清单，比盲猜快一个数量级 |
 | Python eval/exec 受限 shell、白名单 charset | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/jailbreak/pyjail.py --popen 'cat /flag*'` | 双层 eval 第二行无过滤；f-string 可生成任意字符 |
 | 自定义 Unpickler，find_class 只挡带点前缀 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/jailbreak/picklejail.py --probe-class builtins getattr` | GLOBAL(module,'__dict__') + SETITEM 注入别名再取属性 |
+| 自定义 Unpickler 连 __setattr__/__getattribute__ 都换了、禁 REDUCE；保护代码自己用属性链拿内建（如 object.mgk.nested.__import__） | `cat /home/kali/Desktop/ctfer/bak/ctf-agent/playbooks/cards/CD-178-pickle-jail-mgk-chain.md` | 判据：读**保护函数的实现**而非黑名单——它靠哪条属性链拿内建，那条链就在 find_class 允许范围内；沿它逐段 GLOBAL 取中间对象，再用 BUILD/SETITEM/SETATTRS 达成等价调用（不需要 REDUCE） |
+| 输入被限制到极小字符集（约 { } = ( ) " : * > + 空格），字母数字下划线全禁，eval/exec 求值、可能套两层 | `cat /home/kali/Desktop/ctfer/bak/ctf-agent/playbooks/cards/CD-179-fstring-narrow-charset.md` | 判据：确认 True/False 可用（{}=={}）且 f"{65:c}" 能出字符 → 图灵完备。布尔累加造数字、:c 造字符、相邻 f-string 自动拼接，不需要找漏网关键词 |
 | 有 printf(buf) 且 buf 可控 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/fmtstr.py plan --target <off> --value <value>` | 栈上现成指针当 %n 目标；差低 16 位就单发 %hn |
 | 准备手搓之前（G0 闸门，强制） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/route.py record --task <code> --observe '<shape>'` | 命中就必须先跑现成工具；rc=3 才允许手搓并记理由 |
 | 同一假设连续失败 / 想知道该不该换题或买 hint | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/budget.py status` | 按「无进展计数」而非计时；rc=3 止损，rc=4 该买 hint |
@@ -131,7 +136,7 @@
 | 一个假设已被否证过一次，要防死磕 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/thrash.py log --task <code> --hypothesis <shape>` | 同族连续 2 次失败报 BLOCK 立即换族；定性结论不算证据 |
 | 有长采样/爆破要后台跑，前台不能占死 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/scheduler.py --help` | 三线并行 + 后台作业 + 断点续跑 |
 | 开了多题并行，要决定下一小时投在哪 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/board.py --selftest` | 分值 × 时间 × 熔断合流成一条「接下来做哪题」的决策 |
-| 想复盘本局量化画像（分数区间耗时/���������通关损失/浪费率） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/metrics.py <values>` | 事件 CSV → 战役量化画像 + 自动诊断；复盘先看这个 |
+| 想复盘本局量化画像（分数区间耗时/�����������������通关损失/浪费率） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/metrics.py <values>` | 事件 CSV → 战役量化画像 + 自动诊断；复盘先看这个 |
 | 新环境第一件事（缺件、词表、依赖） | `bash /home/kali/Desktop/ctfer/bak/ctf-agent/tools/preflight.sh` | 环境缺件清单（PEP 668 感知；无 root 时给精确安装命令） |
 | 全量工具自检（修完工具/收工前） | `bash /home/kali/Desktop/ctfer/bak/ctf-agent/tools/selftest_all.sh --fast` | 开局快检跳过 7 个慢工具（~2min/100 工具） |
 | v2 能力层要验收（合成实例 + 随机化泛化扫描） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/accept_v2.py` | 逐个引擎跑自测（子进程计时），防止「只写了没做」 |
@@ -245,9 +250,12 @@
 | 数据是带大量小数的浮点数组（如日志、模型激活值、坐标） | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/deskb.py card t054-float-precision-stego` | 检查小数位数是否恒定异常（如全部 7 位） → 取末位数字序列，映射到字符（常见 0-9 → 数字/字母） |
 | 有任意写 + 能重启进程（或 CGI），或 disable_functions 需要绕过 | `python3 /home/kali/Desktop/ctfer/bak/ctf-agent/tools/deskb.py card t112-ld-preload-hijack` | 编译一个 .so，覆盖目标函数（如 getuid / system） → 用构造函数 __attribute__((constructor)) 在加载时执行代码 |
 
-## 未收录路由的工具（313 个，需补触发形状）
+## 未收录路由的工具（321 个，需补触发形状）
 
+- `tools/backfill_hints.py`
 - `tools/capindex.py`
+- `tools/curate_lessons.py`
+- `tools/dedupe_lessons.py`
 - `tools/deskb.py`
 - `tools/deskb_build/check_quality.py`
 - `tools/deskb_build/import_all.py`
@@ -479,6 +487,7 @@
 - `tools/dirsearch/tests/report/__init__.py`
 - `tools/dirsearch/tests/utils/__init__.py`
 - `tools/gen_idx.py`
+- `tools/make_hosted_seed.py`
 - `tools/migrate_skill_refs.py`
 - `tools/nuclei_kit/build_kb.py`
 - `tools/nuclei_kit/build_poc.py`
@@ -552,6 +561,8 @@
 - `tools/protocol/calib.py`
 - `tools/protocol/protolib.py`
 - `tools/protocol/query.py`
+- `tools/rebuild_lessons_from_atoms.py`
+- `tools/recon/lanrecon.py`
 - `tools/regress_cases/blind_jail.py`
 - `tools/regress_cases/checker_binary.py`
 - `tools/regress_cases/grid_encoding.py`
@@ -559,4 +570,6 @@
 - `tools/regress_cases/payload_constraints.py`
 - `tools/regress_cases/separable_cipher.py`
 - `tools/regress_cases/spn_full.py`
+- `tools/rekick_errors.py`
+- `tools/run_report.py`
 - `tools/wordlists/make_corporate_weak.py`

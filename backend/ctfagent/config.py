@@ -234,6 +234,9 @@ class Settings(BaseSettings):
     pi_base_url: str = ""
     # 按角色路由 provider/model（JSON，如 {"recon":{"provider":"kimi","model":"kimi-k3.1-pro-highspeed"}}）
     pi_role_models: str = ""
+    # 第二遍起整条塔切模型（如第 1 遍 DeepSeek 快扫、第 2 遍 Kimi 硬啃）
+    pi_pass2_provider: str = ""
+    pi_pass2_model: str = ""
     # slab-match 平台（另一套协议，鉴权头 X-Agent-AccessKey）。
     # base 填平台根地址（如 https://pro.dasctf.com），API 前缀由客户端自己拼。
     benchmark_slab_base_url: str = ""

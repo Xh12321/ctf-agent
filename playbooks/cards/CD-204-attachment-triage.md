@@ -5,6 +5,7 @@
   - 已生成 `challenge/TRIAGE.txt`（文件类型/大小/解压结果），或附件是 zip/tar/apk/elf/pcap 等。
 
 - **判据（先分类，再动手，不要一上来就 strings 一整天）**
+  0. **第一步永远先 `cat challenge/TRIAGE.txt`**（文件类型/大小/解压结果已生成），再决定用哪条命令。
   1. **看 TRIAGE.txt**：类型、大小、是否已解压；先 `file` 复核一遍。
   2. 按类型分流：
      - **可执行/固件**（ELF/PE/MachO/UPX）→ 逆向流程（见 CD-205）；

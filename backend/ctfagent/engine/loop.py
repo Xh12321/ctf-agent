@@ -2911,7 +2911,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 critic_block=critic_block_pending,
                 flag_progress=_flag_progress(project, agent),
                 flag_closure=_flag_closure(project, agent, graph),
-                coverage=_coverage(project, agent, graph, turn),
+                coverage=_coverage(project, agent, graph, turn) + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else ""),
             )
             # P24-2：Critic 意见是**一次性**注入 —— 本轮没消化就丢弃，
             # 不允许它常驻（否则模型会把它当成永久禁令）。
@@ -3024,7 +3024,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         worker_view="worker",
                         flag_progress=_flag_progress(project, agent),
                         flag_closure=_flag_closure(project, agent, graph),
-                        coverage=_coverage(project, agent, graph, turn),
+                        coverage=_coverage(project, agent, graph, turn) + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else ""),
                     )
                 except Exception:
                     worker_instruction = ""
@@ -3945,6 +3945,57 @@ def _analysis_stall(agent, graph: dict | None, turn: int) -> int:
     ctx._stall_graph_n = n
     ctx._stall_turn = t
     return int(getattr(ctx, "_stall_turns", 0) or 0)
+
+
+async def _flag_candidate_note(project: dict | None, agent) -> str:
+    """工具输出里已经有 flag 候选但还没交：直接提醒，别等总结。
+
+    实测（2026-12-01）：reverse 工人已把 flag 还原出来，但从者没来得及应用/提交，
+    题就被让槽了。这里在回合指令里点名候选，降低"算出来没交"的浪费。
+    """
+    try:
+        from ..objective import normalize_objective, objective_allows_flag
+
+        cfg = (project or {}).get("config") or {}
+        obj = normalize_objective(str(cfg.get("objective") or cfg.get("track") or ""))
+        if not objective_allows_flag(obj):
+            return ""
+        pid = str((project or {}).get("id") or "")
+        if not pid:
+            return ""
+        rows = await db.fetchall(
+            "SELECT payload FROM events WHERE project_id=? AND type IN ('tool_result','thought') "
+            "ORDER BY id DESC LIMIT 40",
+            (pid,),
+        )
+        accepted = {
+            str(f.get("value") or "").strip()
+            for f in (getattr(getattr(agent, "ctx", None), "flags_captured", None) or [])
+        }
+        seen = set(getattr(agent, "_flag_cand_seen", set()) or set())
+        pat = re.compile(r"(?:flag|FLAG|HTB|SEKAI)\{[^}\s]{4,120}\}")
+        cands: list[str] = []
+        for r in rows or []:
+            try:
+                pl = json.loads(r["payload"] or "{}")
+            except Exception:
+                continue
+            blob = json.dumps(pl, ensure_ascii=False)
+            for m in pat.findall(blob):
+                if m in accepted or m in seen or m in cands:
+                    continue
+                cands.append(m)
+        if not cands:
+            return ""
+        agent._flag_cand_seen = seen | set(cands)
+        head = "、".join(cands[:3])
+        return (
+            "【疑似 flag 已出现但未提交】最近工具输出里有：" + head + "。\n"
+            "若能独立验证（跑通/还原校验/直接读取），立刻 `report_flag`，不要只写在总结或 note 里；"
+            "不确定来源就先补一条证据再交，禁止换皮重复交。"
+        )
+    except Exception:
+        return ""
 
 
 def _coverage_bootstrap(project: dict | None, agent, turn: int) -> str:

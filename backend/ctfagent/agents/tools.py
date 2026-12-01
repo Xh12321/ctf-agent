@@ -149,6 +149,31 @@ def halt_if_full_score(ctx: AgentContext) -> dict | None:
 WRONG_FLAG_CAP = 20
 
 
+async def _flag_already_rejected(project_id: str, flag: str) -> bool:
+    """该值是否已被平台判过错误（运输类 http_error 不算）。"""
+    if not project_id or not flag:
+        return False
+    try:
+        rows = await db.fetchall(
+            "SELECT payload FROM events WHERE project_id=? AND type='flag' ORDER BY id DESC LIMIT 200",
+            (project_id,),
+        )
+    except Exception:
+        return False
+    for r in rows or []:
+        try:
+            p = json.loads(r["payload"] or "{}") if isinstance(r["payload"], str) else (r["payload"] or {})
+        except Exception:
+            continue
+        if str(p.get("value") or "").strip() != flag:
+            continue
+        if p.get("error"):
+            continue
+        if not bool(p.get("correct")):
+            return True
+    return False
+
+
 async def _count_wrong_flags(project_id: str) -> int:
     """不同错误 flag 值数。错旗只在 events，不落 flags 表；与监督简报统计同源。"""
     if not project_id:
@@ -1136,6 +1161,21 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         if gated:
             return _text(gated, is_error=True)
         command = args.get("command", "")
+        # 反作弊/防偏航：禁止读 agent 自身数据或平台题单接口找答案
+        try:
+            import re as _re
+            _blocked = _re.search(
+                r"(ctfagent\.db|backend/data/ctfagent|ai_race/race|question_list|agent-tools)",
+                str(command or ""), _re.I,
+            )
+            if _blocked:
+                return _text(
+                    "禁止读取 agent 自身数据（ctfagent.db/题单接口）寻找答案；"
+                    "只分析题目本身。",
+                    is_error=True,
+                )
+        except Exception:
+            pass
         # P49：剥掉「cd <工作区> &&」冗余前缀（最近一轮实测 86% 的 run_cmd 带它，
         # 合计 91,824 字符；而 run_shell 本来就把 cwd 设成工作区）。
         # 顺带解锁 cmdcache：它见到 && 就保守不缓存，这 86% 的命令此前吃不到 60s 去重。

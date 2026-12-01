@@ -98,6 +98,9 @@ class ProjectAgent:
         self._write_brief()
         self._project_skill_names = self._write_skills()
         self.model = project_model(cfg.get("model"))
+        # 第二遍起重路由：在首次建会话时按「已完成的 run 数」判定（attempts 在 run 启动时就被 +1，不可靠）
+        self._pass_provider = None
+        self._pass_model = None
         self._roles = build_subagents(self.objective)
         # 2026-11-18：保留含能力索引占位符的原始模板，供运行时按局面重渲染
         try:
@@ -950,6 +953,33 @@ class ProjectAgent:
                 _role_provider, _role_model = role_route(role)
             except Exception:
                 _role_provider, _role_model = "", ""
+            # 第二遍起重路由：按「此前已结束的 run 数」判定（>=1 即已跑过一遍）
+            if self._pass_provider is None:
+                self._pass_provider, self._pass_model = "", ""
+                try:
+                    from ..config import settings as _st
+                    from ..db import db as _db
+
+                    _p2p = str(getattr(_st, "pi_pass2_provider", "") or "").strip()
+                    _p2m = str(getattr(_st, "pi_pass2_model", "") or "").strip()
+                    if _p2p or _p2m:
+                        rows = await _db.fetchall(
+                            "SELECT count(*) AS c FROM runs WHERE project_id=? AND id<>?",
+                            (self.project_id, self.ctx.run_id or ""),
+                        )
+                        prior = int(rows[0]["c"] or 0) if rows else 0
+                        if prior >= 1:
+                            self._pass_provider, self._pass_model = _p2p, _p2m
+                        else:
+                            self._pass_provider = "deepseek"
+                            self._pass_model = str(getattr(_st, "pi_model", "") or "deepseek-flash").strip()
+                        print(f"[route] {self.project_id} prior_runs={prior} "
+                              f"provider={self._pass_provider} model={self._pass_model}", flush=True)
+                except Exception:
+                    pass
+            if self._pass_provider or self._pass_model:
+                _role_provider = self._pass_provider or _role_provider
+                _role_model = self._pass_model or _role_model
             sess = PiSession(
                 cwd=self.workspace_dir,
                 system_prompt=system_prompt,
@@ -963,11 +993,47 @@ class ProjectAgent:
                 provider=_role_provider,
                 skill_paths=skill_abs_paths(self.workspace_dir, self._project_skill_names),
             )
-            await sess.start()
+            try:
+                await sess.start()
+            except Exception as e:
+                if self._fallback_to_deepseek(f"start: {e}"):
+                    sess = PiSession(
+                        cwd=self.workspace_dir,
+                        system_prompt=system_prompt,
+                        project_id=self.project_id,
+                        role=role,
+                        tools=True,
+                        emit=emit,
+                        run_id=self.ctx.run_id,
+                        on_activity=self.ctx.mark_activity,
+                        model=(self._pass_model or self.model),
+                        provider=self._pass_provider,
+                        skill_paths=skill_abs_paths(self.workspace_dir, self._project_skill_names),
+                    )
+                    await sess.start()
+                else:
+                    raise
             self._pi_pool[role] = sess
             if sess not in self._sessions:
                 self._sessions.append(sess)
             return sess
+
+    def _fallback_to_deepseek(self, why: str) -> bool:
+        """Kimi/其它 provider 启动或调用失败时，把后续会话切回 DeepSeek Flash。"""
+        try:
+            cur = (self._pass_provider or "").strip().lower()
+        except Exception:
+            cur = ""
+        if cur in ("", "deepseek"):
+            return False
+        try:
+            from ..config import settings as _st
+            self._pass_provider = "deepseek"
+            self._pass_model = str(getattr(_st, "pi_model", "") or "deepseek-flash").strip()
+            print(f"[route] {self.project_id} 回退 deepseek（{why[:120]}）", flush=True)
+            return True
+        except Exception:
+            return False
 
     async def _run_one(self, role: str, system_prompt: str, instruction: str, *, job_id: str = "") -> dict:
         sess = await self._acquire_pi(role, system_prompt)
@@ -985,6 +1051,7 @@ class ProjectAgent:
             text = await sess.prompt(instruction, timeout=0)
             return {"text": text, "tool_uses": int(sess.tool_uses or 0), "role": role}
         except Exception as e:
+            self._fallback_to_deepseek(f"prompt: {e}")
             if is_dead_cli_error(e):
                 self._connected = False
             try:

@@ -56,6 +56,22 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/webprobe/race.py run --url {U} --n 32",
      "竞态窗口在「校验」与「入账」之间，单发永远测不出"),
 
+    # ---- 渲染 / 附件 / 逆向（2026-12-01 实战补充） ----
+    ("页面是 SPA/JS 渲染，curl 只拿到骨架；或前端算签名/校验码",
+     "tools/render.py",
+     "python3 {T}/tools/render.py {URL} --json",
+     "先渲染再 --eval document.cookie；要登录用 --form + --click"),
+
+    ("附件是加密 zip，且有已知明文（说明.txt/PNG 头/已知内容）",
+     "tools/zipcrack.sh",
+     "bash {T}/tools/zipcrack.sh {ZIP} {PLAIN}",
+     "ZipCrypto 明文攻击（bkcrack）：已知明文 ≥12 字节，偏移要对"),
+
+    ("附件是 APK/HAP，需要 Java 源码级分析",
+     "tools/apk-decompile.sh",
+     "bash {T}/tools/apk-decompile.sh {APK}",
+     "优先 jadx，缺省 apktool；先看 assets/ 与 res/raw 里的硬编码"),
+
     # ---- Java / 框架级 ----
     ("根路径 404/空，但 /actuator、/actuator/health、/manage 有响应",
      "tools/webprobe/actuator.py",
@@ -1046,7 +1062,7 @@ _SUBST = {
     "LANG": "php", "DB": "<db>", "ENG": "<engine>", "VAL": "<value>",
     "OFF": "<off>", "CODE": "<code>", "SHAPE": "<shape>", "SRC_DIR": "<src>",
     "SRC_HTML": "<src.html>", "OK": "<ok-path>", "JSON": "<json>",
-    "FLAG": "<flag>",
+    "FLAG": "<flag>", "URL": "<url>", "ZIP": "<zip>", "PLAIN": "<plain>",
 }
 
 
