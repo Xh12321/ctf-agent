@@ -25,9 +25,17 @@ def hosted_parent_extra() -> dict:
 
 
 async def _apply_focus_to_parent(parent_id: str) -> None:
-    """复用已有父项目时，把当前环境变量里的 focus 写进 config。"""
+    """复用已有父项目时，把当前环境变量里的 focus 写进 config；环境里没设就清掉旧的。"""
     focus = hosted_focus_codes()
     if not focus:
+        from .projects import get_project, update_config
+
+        parent = await get_project(parent_id)
+        cfg = dict((parent or {}).get("config") or {})
+        if parent and cfg.get("focus_codes"):
+            cfg.pop("focus_codes", None)
+            await update_config(parent_id, cfg)
+            print("[startup] hosted：已清除旧的限题列表（环境里未设置 focus）")
         return
     from .projects import get_project, update_config
 
@@ -46,6 +54,25 @@ def parse_focus_equal(current, wanted: list[str]) -> bool:
     from .benchmark import parse_focus_codes
 
     return parse_focus_codes(current) == list(wanted or [])
+
+
+async def _maybe_platform_self_check(parent_id: str) -> None:
+    import os
+
+    flag = str(os.environ.get("CTF_AGENT_PLATFORM_SELFTEST") or "").strip().lower()
+    if flag not in ("1", "true", "yes", "on"):
+        return
+    try:
+        from .benchmark import platform_self_check
+        from .projects import get_project
+
+        parent = await get_project(parent_id)
+        res = await platform_self_check(parent or {})
+        print(f"[selftest] 平台接入自检: {res}")
+        if not res.get("ok"):
+            print("[selftest] 自检失败：交旗/详情路径可能不对，先修再接题")
+    except Exception as e:
+        print(f"[selftest] 自检异常: {e}")
 
 
 async def ensure_hosted_benchmark() -> dict | None:
@@ -71,6 +98,7 @@ async def ensure_hosted_benchmark() -> dict | None:
         except Exception as e:
             print(f"[startup] hosted：写入 focus_codes 失败：{e}")
         print(f"[startup] hosted：复用评测项目 {pid}")
+        await _maybe_platform_self_check(pid)
         return None
     extra = hosted_parent_extra()
     proj = await create_benchmark_project(
@@ -80,6 +108,7 @@ async def ensure_hosted_benchmark() -> dict | None:
         extra,
     )
     focus = extra.get("focus_codes") or []
+    await _maybe_platform_self_check(str(proj.get("id") or ""))
     if focus:
         print(
             f"[startup] hosted：已创建评测项目 {proj['id']}，"

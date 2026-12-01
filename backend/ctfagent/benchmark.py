@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 
 import httpx
@@ -632,6 +633,11 @@ async def _create_challenge_subproject(parent_id: str, ch: dict, base: str, pare
         "difficulty": ch.get("difficulty"),
         "description": ch.get("description"),
     }
+    if ch.get("has_scene") is False:
+        cfg["no_scene"] = True
+        desc = str(cfg.get("description") or "").strip()
+        cfg["description"] = (desc + "\n\n【本题无远程靶场】附件已下载到 workspace/challenge/，"
+                              "直接在本地分析（逆向/取证/密码/代码审计），不要等靶场、不要扫端口。").strip()
     hint = ch.get("hint") or ch.get("tip") or ch.get("prompt")
     if hint:
         cfg["hint"] = hint
@@ -658,6 +664,9 @@ async def start_challenge(sub_project: dict, *, retries: int = 5) -> dict | None
     client, uc = await _client_for_sub(sub_project)
     if not uc:
         return None
+    if (sub_project.get("config") or {}).get("no_scene"):
+        names = await _download_no_scene_attachments(sub_project, client, uc)
+        return {"container_addr": [], "no_scene": True, "attachments": names}
     parent_id = sub_project.get("parent_id")
     res = None
     last_err: BenchmarkError | None = None
@@ -687,6 +696,113 @@ async def start_challenge(sub_project: dict, *, retries: int = 5) -> dict | None
     bound = await _bind_container(sub_project, addrs)
     bound["reused"] = False
     return bound
+
+
+def _write_triage(dest, names: list[str]) -> None:
+    """附件题快速分诊：类型/大小/可解压性，写进 TRIAGE.txt 供首轮参考。"""
+    import zipfile
+
+    lines = ["# 附件分诊（自动生成）", ""]
+    for n in names:
+        p = dest / n
+        if not p.is_file():
+            continue
+        try:
+            size = p.stat().st_size
+        except Exception:
+            continue
+        kind = ""
+        try:
+            with open(p, "rb") as f:
+                head = f.read(64)
+            if head[:4] == b"PK\x03\x04":
+                kind = "zip"
+            elif head[:2] == b"\x1f\x8b":
+                kind = "gzip"
+            elif head[:4] == b"\x7fELF":
+                kind = "ELF"
+            elif head[:2] == b"MZ":
+                kind = "PE"
+            elif head[:4] == b"\xcf\xfa\xed\xfe" or head[:4] == b"\xca\xfe\xba\xbe":
+                kind = "Macho"
+        except Exception:
+            pass
+        lines.append(f"- {n} ({size} bytes, {kind or 'binary/text'})")
+        if kind == "zip":
+            target = dest / (n + "_extracted")
+            try:
+                with zipfile.ZipFile(p) as z:
+                    members = z.namelist()
+                    for m in z.infolist():
+                        name_m = m.filename
+                        if name_m.startswith("/") or ".." in name_m.split("/"):
+                            continue
+                        target.mkdir(parents=True, exist_ok=True)
+                        z.extract(m, target)
+                    lines.append(f"  - 已解压到 {n}_extracted/（{len(members)} 项，前 10: {members[:10]}）")
+            except Exception as e:
+                lines.append(f"  - 解压失败: {e}")
+    try:
+        (dest / "TRIAGE.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+async def _download_no_scene_attachments(sub_project: dict, client, uc: str) -> list:
+    """无场景题：把平台附件下载进 workspace/challenge/，返回文件名列表。"""
+    from .challenge_files import challenge_dir, safe_challenge_name
+
+    names: list[str] = []
+    pid = str(sub_project.get("id") or "")
+    if not pid:
+        return names
+    fetch = getattr(client, "fetch_attachments", None)
+    if not callable(fetch):
+        return names
+    try:
+        dest = challenge_dir(pid)
+        dest.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return names
+    try:
+        items = await fetch(uc)
+    except Exception:
+        items = []
+    for raw_name, data in items or []:
+        try:
+            name = safe_challenge_name(str(raw_name))
+        except ValueError:
+            name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(str(raw_name) or "attachment.bin"))[:120]
+            name = name.strip("._") or "attachment.bin"
+        path = dest / name
+        n = 2
+        while path.exists():
+            stem, dot, ext = name.rpartition(".")
+            path = dest / (f"{stem}_{n}.{ext}" if dot else f"{name}_{n}")
+            n += 1
+        try:
+            path.write_bytes(data)
+            names.append(path.name)
+        except Exception:
+            continue
+    if names:
+        try:
+            _write_triage(dest, names)
+        except Exception:
+            pass
+        try:
+            from .projects import get_project, update_config
+            proj = await get_project(pid)
+            if proj:
+                cfg = dict(proj.get("config") or {})
+                cfg["attachments"] = names
+                d = str(cfg.get("description") or "")
+                if "TRIAGE.txt" not in d:
+                    cfg["description"] = (d + " 已生成 TRIAGE.txt（文件类型/大小/解压结果），先看它再动手。").strip()
+                await update_config(pid, cfg)
+        except Exception:
+            pass
+    return names
 
 
 async def _bind_container(sub_project: dict, addrs: list) -> dict:
@@ -1484,6 +1600,49 @@ async def _running_elapsed_sec(project_ids: list[str]) -> dict[str, float]:
     return out
 
 
+async def platform_self_check(parent: dict) -> dict:
+    """接入自检：list / info / submit 三条路径与鉴权（不启动场景、不占额度）。
+
+    新平台接入最容易错的是提交路径（我们踩过：/submit_flag vs /question/submit_flag），
+    一错就是所有已解出的旗全丢，所以启动时用必错值打一次，只要业务码正常即可判定通路 OK。
+    """
+    platform, base, token = _parent_client_args((parent or {}).get("config") or {})
+    client = _make_client(platform, base, token)
+    out: dict = {"platform": platform, "ok": False}
+    try:
+        chs = await client.list_challenges()
+        out["list"] = len(chs or [])
+        if not chs:
+            out["error"] = "题目列表为空"
+            return out
+        # 优先用附件题做提交探针（不占场景额度、不要求先 start）
+        probe = next((c for c in chs if c.get("has_scene") is False), chs[0])
+        uc = str(probe.get("unique_code") or "")
+        out["first"] = uc
+        out["probe_no_scene"] = probe.get("has_scene") is False
+        try:
+            info = await client.question_info(uc) if hasattr(client, "question_info") else {}
+            out["info_ok"] = bool(info)
+        except Exception as e:
+            out["info_error"] = str(e)[:140]
+        try:
+            res = await client.submit(uc, "ctf-agent-selftest-not-a-flag")
+            out["submit_ok"] = True
+            out["submit_res"] = {k: res.get(k) for k in ("correct", "duplicate", "error") if k in res}
+        except Exception as e:
+            msg = str(e)
+            # AD-161004 = 题目未开始：说明提交路径/鉴权都对，只是缺前置状态
+            if "AD-161004" in msg:
+                out["submit_ok"] = True
+                out["submit_note"] = "路径正确（题目未开始，业务码 AD-161004）"
+            else:
+                out["submit_error"] = msg[:200]
+        out["ok"] = bool(out.get("submit_ok")) and bool(out.get("info_ok"))
+    except Exception as e:
+        out["error"] = str(e)[:200]
+    return out
+
+
 async def autopilot_tick(parent_id: str) -> dict:
     """把评测并发槽填满：按题号顺序做，每题至少开一轮，不按易/难跳过。
 
@@ -1496,6 +1655,12 @@ async def autopilot_tick(parent_id: str) -> dict:
     时按该遍墙钟轮转（第 2 遍 120 分钟、第 3 遍 180 分钟、之后每次 +60）；
     能塞进并发槽后打到正确 flag 数齐或该遍硬上限。
     """
+    # 防御：容器重启/外部脚本偶发把连接关掉时，tick 自己探活重连，别让填槽停摆
+    try:
+        if await db.ensure_alive():
+            print("[autopilot] 数据库连接已重建")
+    except Exception as e:
+        print(f"[autopilot] db 重连失败: {e}")
     from .engine.scheduler import manager
     from .engine.hunt_clock import (
         autopilot_env_gate_action,
@@ -1729,7 +1894,9 @@ async def autopilot_tick(parent_id: str) -> dict:
     cand_meta = [{
         "id": s["id"],
         "unique_code": _uc(s),
-        "focus_rank": focus_index.get(focus_code_key(_uc(s)), 10_000),
+        # 场景车道（占平台额度，通常只有 2 个）优先；附件车道随后
+        "focus_rank": (0 if not _cfg(s).get("no_scene") else 1) * 10_000
+                      + focus_index.get(focus_code_key(_uc(s)), 10_000),
         "total_score": _score_of(s),
     } for s in candidates]
     by_id = {s["id"]: s for s in candidates}
@@ -1820,6 +1987,11 @@ async def autopilot_tick(parent_id: str) -> dict:
 
     started: list[str] = []
     picked_mf = 0
+    lane_scene_cap = int(getattr(settings, "benchmark_scene_slots", 2) or 0)
+    lane_attach_cap = int(getattr(settings, "benchmark_attach_slots", 4) or 0)
+    running_scene = sum(1 for s in running if not _cfg(s).get("no_scene"))
+    running_attach = sum(1 for s in running if _cfg(s).get("no_scene"))
+    started_scene = started_attach = 0
     att_map = {s["id"]: _att(s) for s in candidates}
     real_att_map = {s["id"]: _real(s) for s in candidates}
     score_map = {s["id"]: _score_of(s) for s in candidates}
@@ -1841,12 +2013,22 @@ async def autopilot_tick(parent_id: str) -> dict:
             continue
         if _is_mf(s) and (running_mf + picked_mf) >= max_mf:
             continue
+        if _cfg(s).get("no_scene"):
+            if lane_attach_cap and running_attach + started_attach >= lane_attach_cap:
+                continue
+        else:
+            if lane_scene_cap and running_scene + started_scene >= lane_scene_cap:
+                continue
         try:
             manager.start(sid, hard_restart=False)
         except Exception as e:
             print(f"[autopilot] start {sid} 失败: {e}")
             continue
         started.append(sid)
+        if _cfg(s).get("no_scene"):
+            started_attach += 1
+        else:
+            started_scene += 1
         if _is_mf(s):
             picked_mf += 1
 

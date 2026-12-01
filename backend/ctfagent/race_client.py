@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import time
+from urllib.parse import urlparse
 
 import httpx
 
@@ -148,6 +150,7 @@ class AiRaceClient:
                 desc = (desc + "\n\n附件下载地址（无需 token）：\n" + "\n".join(links)).strip()
             out.append({
                 "unique_code": qid,
+                "has_scene": bool(q.get("has_scene")),
                 "name": q.get("name") or qid,
                 "description": desc,
                 "flag_count": q.get("total_flag_num") or info.get("total_flag_num"),
@@ -157,7 +160,34 @@ class AiRaceClient:
                 "direction": q.get("direction"),
                 "scene_status": q.get("scene_status"),
                 "scene_addresses": q.get("scene_addresses") or [],
+                "attachment_urls": links,
             })
+        # 有场景的题先跑：平台场景槽位通常只有 1 个
+        out.sort(key=lambda x: 0 if x.get("has_scene") else 1)
+        return out
+
+    async def fetch_attachments(self, unique_code: str) -> list:
+        """下载本题附件（文档：附件下载无需认证）。返回 [(文件名, bytes)]。"""
+        try:
+            info = await self.question_info(unique_code)
+        except BenchmarkError:
+            return []
+        out: list[tuple[str, bytes]] = []
+        for a in info.get("attachment") or []:
+            if not isinstance(a, dict):
+                continue
+            url = str(a.get("url") or "").strip()
+            if not url:
+                continue
+            name = str(a.get("name") or "").strip() or os.path.basename(urlparse(url).path)
+            name = name or "attachment.bin"
+            try:
+                async with httpx.AsyncClient(timeout=60, verify=False) as cli:
+                    r = await cli.get(url)
+                if r.status_code == 200 and r.content:
+                    out.append((name, r.content))
+            except Exception:
+                continue
         return out
 
     # ---- 场景 ----
@@ -196,7 +226,7 @@ class AiRaceClient:
 
     # ---- 交旗 ----
     async def submit(self, unique_code: str, flag: str) -> dict:
-        data = await self._call("POST", "/checkpoints/robot/submit_flag",
+        data = await self._call("POST", "/checkpoints/robot/question/submit_flag",
                                 json={"question_id": unique_code, "flag": flag})
         data = data if isinstance(data, dict) else {}
         out = {

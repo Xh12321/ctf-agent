@@ -468,6 +468,27 @@ class Database:
                 "INSERT OR REPLACE INTO schema_kv(k, v) VALUES('playbook_reset', 'claude_v1')"
             )
 
+    async def ensure_alive(self) -> bool:
+        """连接被外部因素关闭/失效时自动重建；返回是否发生了重建。
+
+        aiosqlite 的 conn 可能对象还在但底层已关闭（Cannot operate on a closed
+        database），所以用 SELECT 1 探活，不能只看 _conn is None。
+        """
+        conn = self._conn
+        if conn is None:
+            await self.connect()
+            return True
+        try:
+            await conn.execute("SELECT 1")
+            return False
+        except Exception:
+            try:
+                await self.close()
+            except Exception:
+                pass
+            await self.connect()
+            return True
+
     async def close(self) -> None:
         if self._conn:
             await self._conn.close()

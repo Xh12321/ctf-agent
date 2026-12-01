@@ -978,7 +978,22 @@ def ensure_pi_agent_dir(*, hosted: bool | None = None) -> Path:
 
     use_gw = hosted if hosted is not None else hosted_enabled()
     models = json.loads(json.dumps(load_pi_models()))
-    if use_gw:
+    # 比赛/自建网关：显式 CTF_AGENT_PI_BASE_URL 优先于托管改写
+    override = ""
+    try:
+        from ..config import settings as _st
+        override = str(getattr(_st, "pi_base_url", "") or "").strip()
+    except Exception:
+        override = ""
+    if override:
+        providers = models.get("providers") if isinstance(models.get("providers"), dict) else {}
+        deepseek = providers.get("deepseek") if isinstance(providers.get("deepseek"), dict) else None
+        if deepseek is not None:
+            deepseek["baseUrl"] = override
+        for _name, _prov in (providers or {}).items():
+            if isinstance(_prov, dict):
+                _prov["baseUrl"] = override
+    elif use_gw:
         base = rewrite_llm_url_for_gateway("https://api.deepseek.com")
         if GATEWAY_SUFFIX not in base:
             base = "http://api.deepseek.com.tsecbench.gw"

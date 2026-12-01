@@ -31,8 +31,7 @@
 - **Pwn**：gdb、**gdb-multiarch**、gdbserver、checksec、ROPgadget、ropper、**one_gadget**、
   patchelf、qemu-user-static（ARM/MIPS）、多架构 libc（libc6-arm64-cross）、gcc/g++/make/nasm
 - **Reverse**：objdump/readelf、binwalk、**JDK（javap/java/javac）**、**apktool + aapt**（APK）、
-  **jadx**（APK→Java）、**upx**（脱壳）、dnfile/dncil（.NET 元数据）、capstone、
-  **angr 10.0.7**（符号执行）、**scapy**
+  **upx**（脱壳）、dnfile/dncil（.NET 元数据）、capstone、**angr 10.0.7**（符号执行）、**scapy**
 - **取证/Misc**：exiftool、steghide、foremost、pngcheck、**zsteg**、zbarimg、qrencode、
   sleuthkit(fls/icat)、testdisk/photorec、**volatility3（`vol`）**、tshark、tcpdump、
   **imagemagick / poppler-utils / qpdf / unrar-free / afflib-tools / ripgrep**
@@ -41,6 +40,8 @@
   ncat、socat、net-tools、**arp-scan**、**telnet**
 - **内网渗透（P42）**：**fscan 2.2.2**（`tools/bin/fscan`，静态 8.5MB）、**chisel 1.9.1**（SOCKS pivot）、
   **ssh/scp**、**sshpass**、**socat**、**snmpwalk**、**nbtscan**、**onesixtyone**、**proxychains4**、**nfs** 客户端
+- **比赛增强（P61）**：**chromium 156**（无头渲染，`tools/render.py`）、**docker CLI 26.1.4**、**kubectl 1.30**、
+  **adb + frida-tools + mitmproxy**（移动）、**pymodbus + python-snap7 + pyshark + boofuzz + afl++**（工控/协议）、**openvpn**
 - **数据库**：mysql / redis-cli / psql / **sqlite3**
 - **知识种子库**：`990` 条跨场 lesson（含 3 条「平台提示/人工指令」判据型 lesson）+ `752` 条 episode。
   只有经验，**不含历史战况**（projects/runs/events/nodes 全空），所以启动即干净开打

@@ -227,6 +227,11 @@ class Settings(BaseSettings):
     benchmark_token: str = ""
     # 挑战平台类型：tsecbench | slab | ai_race（比赛用 ai_race）
     benchmark_platform: str = "tsecbench"
+    # 双车道：场景题（占平台靶机额度）与附件题（不占额度）各自并发上限
+    benchmark_scene_slots: int = 2
+    benchmark_attach_slots: int = 4
+    # 自定义大模型网关 baseUrl（如比赛网关 http://host/path）；空则用默认/托管改写
+    pi_base_url: str = ""
     # slab-match 平台（另一套协议，鉴权头 X-Agent-AccessKey）。
     # base 填平台根地址（如 https://pro.dasctf.com），API 前缀由客户端自己拼。
     benchmark_slab_base_url: str = ""

@@ -49,6 +49,8 @@ async def _benchmark_autopilot_loop():
             parents = await _db.fetchall("SELECT id FROM projects WHERE kind='benchmark'")
             for p in parents or []:
                 try:
+                    from .db import db as _db
+                    await _db.ensure_alive()
                     await bmk.autopilot_tick(p["id"])
                 except Exception as e:
                     print(f"[autopilot] {p.get('id')}: {e}")

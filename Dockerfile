@@ -196,6 +196,21 @@ RUN set -eux; \
     (adb version 2>/dev/null | head -1 || true); \
     /opt/ctf-agent/venv/bin/python -c "import pymodbus, pyshark, boofuzz, snap7; print('[cmp] 工控库 OK')" || echo "[cmp] 工控库 部分缺失"
 
+# 比赛增强（2026-12-01）：无头浏览器（apt chromium，避开 playwright CDN 慢）+ docker/kubectl
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends chromium chromium-driver fonts-dejavu-core \
+      || echo "[p61] chromium skip"; \
+    apt-get clean; rm -rf /var/lib/apt/lists/*; \
+    curl -fsSL --max-time 300 -o /tmp/docker.tgz https://download.docker.com/linux/static/stable/x86_64/docker-26.1.4.tgz \
+      && tar -xzf /tmp/docker.tgz -C /tmp && install -m 0755 /tmp/docker/docker /usr/local/bin/docker \
+      || echo "[p61] docker cli skip"; \
+    curl -fsSL --max-time 300 -o /usr/local/bin/kubectl https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl \
+      && chmod 0755 /usr/local/bin/kubectl || echo "[p61] kubectl skip"; \
+    rm -rf /tmp/docker.tgz /tmp/docker; \
+    (chromium --version || echo "[p61] chromium 缺失"); \
+    (docker --version || true); (kubectl version --client 2>/dev/null | head -1 || true)
+
 COPY backend/ctfagent /opt/ctf-agent/backend/ctfagent
 COPY pi/extensions /opt/ctf-agent/pi/extensions
 COPY tools /opt/ctf-agent/tools
