@@ -2912,6 +2912,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 flag_progress=_flag_progress(project, agent),
                 flag_closure=_flag_closure(project, agent, graph),
                 coverage=(_coverage(project, agent, graph, turn)
+                         + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
                          + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")),
             )
@@ -3027,6 +3028,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         flag_progress=_flag_progress(project, agent),
                         flag_closure=_flag_closure(project, agent, graph),
                         coverage=(_coverage(project, agent, graph, turn)
+                         + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
                          + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")),
                     )
@@ -3949,6 +3951,29 @@ def _analysis_stall(agent, graph: dict | None, turn: int) -> int:
     ctx._stall_graph_n = n
     ctx._stall_turn = t
     return int(getattr(ctx, "_stall_turns", 0) or 0)
+
+
+def _blackboard_note(agent) -> str:
+    """黑板情报增量注入（P67-M2）：主手每轮看到副手新回报的结论+证据。"""
+    try:
+        from ..blackboard import brief as _bb_brief
+
+        ws = str(getattr(agent, "workspace_dir", "") or "")
+        if not ws:
+            return ""
+        since = float(getattr(agent, "_bb_seen_ts", 0.0) or 0.0)
+        text = _bb_brief(ws, limit=8, since_ts=since)
+        if not text:
+            return ""
+        try:
+            from ..blackboard import last_ts as _bb_last
+
+            agent._bb_seen_ts = _bb_last(ws)
+        except Exception:
+            pass
+        return text
+    except Exception:
+        return ""
 
 
 async def _unsubmitted_flag_note(project: dict | None, agent) -> str:

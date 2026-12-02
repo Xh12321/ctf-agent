@@ -149,6 +149,16 @@ def halt_if_full_score(ctx: AgentContext) -> dict | None:
 WRONG_FLAG_CAP = 20
 
 
+def _caller_role() -> str:
+    """取当前工具调用方角色（lead/工人角色名），用于黑板条目溯源。"""
+    try:
+        from ..engine.intent_gate import tool_caller_role
+
+        return str(tool_caller_role.get() or "")
+    except Exception:
+        return ""
+
+
 async def _note_flag_candidate(ctx, flag: str, source: str = "") -> None:
     """记一条"已捕获待提交"的候选旗（P67-M7）。
 
@@ -3032,6 +3042,65 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         return _text(format_coverage_brief(ledger, objective=ctx.objective))
 
     @tool(
+        "intel_share",
+        "把一条侦察/分析结论写进**黑板**（情报总线），主智能体下一轮就能看到。"
+        "副手（信息收集角色）用它回传：结论 + 证据（命令/关键输出）+ 置信度。"
+        "缺证据会被拒收——没有证据的结论不进黑板。",
+        {
+            "type": "object",
+            "properties": {
+                "claim": {"type": "string", "description": "结论一句话（≤200 字）"},
+                "evidence": {"type": "string", "description": "可复核证据：命令 + 关键输出片段"},
+                "confidence": {"type": "string", "enum": ["verified", "hypothesis"],
+                               "description": "verified=你已亲自复现过；hypothesis=只是线索"},
+                "topic": {"type": "string", "description": "主题标签（可选，如 dir/port/fingerprint/kb）"},
+            },
+            "required": ["claim", "evidence"],
+        },
+    )
+    async def intel_share(args: dict) -> dict:
+        from ..blackboard import add_intel as _add_intel
+
+        res = _add_intel(
+            ctx.workspace_dir,
+            str(args.get("claim") or ""),
+            str(args.get("evidence") or ""),
+            source=_caller_role(),
+            confidence=str(args.get("confidence") or "hypothesis"),
+            topic=str(args.get("topic") or ""),
+        )
+        if not res.get("ok"):
+            return _text(f"intel_share 失败：{res.get('error')}", is_error=True)
+        return _text(f"已写入黑板（共 {res.get('total')} 条）。主智能体会看到，但请自己复核后再当事实。")
+
+    @tool(
+        "intel_read",
+        "读黑板上的情报（副手回报的结论 + 证据）。只读。",
+        {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "description": "按主题过滤（可选）"},
+                "limit": {"type": "integer", "description": "最多几条，默认 10"},
+            },
+        },
+    )
+    async def intel_read(args: dict) -> dict:
+        from ..blackboard import list_intel as _list_intel
+
+        items = _list_intel(ctx.workspace_dir, limit=int(args.get("limit") or 10),
+                            topic=str(args.get("topic") or ""))
+        if not items:
+            return _text("黑板暂无情报。")
+        out = []
+        for it in items:
+            out.append(
+                f"- [{it.get('source') or '副手'}]"
+                f"({'已验证' if it.get('confidence') == 'verified' else '待复核'}) {it.get('claim')}\n"
+                f"  证据: {str(it.get('evidence') or '')[:200]}"
+            )
+        return _text("\n".join(out))
+
+    @tool(
         "coverage_mark",
         "覆盖台账：登记「面 × 类」格子的验证状态，跨轮/跨会话复用。"
         "surface=接口/参数/角色/内网主机；category=授权/身份/输入/状态/文件/错误/隐藏面；"
@@ -3693,4 +3762,7 @@ def tool_names(objective: str | None = None, *, project_cfg: dict | None = None,
     names.append("note_scan_coverage")
     names.append("lease_workspace")
     names.append("coverage_mark")
+    # P67-M2：黑板情报总线
+    names.append("intel_share")
+    names.append("intel_read")
     return names

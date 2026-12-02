@@ -1608,6 +1608,8 @@ def build_subagents(objective: str = "getshell", *, raw_capability: bool = False
         "不要再开子进程。命令用 `run_cmd`，Web 用 `http_request`；"
         "**add_node / report_finding 必须带证据**（detail 写命令+关键输出，或填 evidence 字段），"
         "没有证据的结论不进攻击图；"
+        "侦察类结论用 `intel_share` 回传黑板（claim + evidence + confidence），"
+        "主智能体下一轮就能看到——但那是**线索**，主手会自己复核；"
         "**手搓之前先过下面这份能力索引**：形态命中就先跑那条命令，全不命中才自己写。"
         "\n\n" + _WORKER_CAP_BLOCK_MARKER + "\n"
         "已识别产品/版本时用 WebSearch 查 CVE/N-day，公告页用 http_request 拉取（公网文档不越界）。"
