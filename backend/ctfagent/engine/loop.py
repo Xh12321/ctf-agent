@@ -3976,7 +3976,13 @@ def _analysis_stall(agent, graph: dict | None, turn: int) -> int:
 
 
 def _blackboard_note(agent) -> str:
-    """黑板情报增量注入（P67-M2）：主手每轮看到副手新回报的结论+证据。"""
+    """黑板情报注入（P67-M2/M-E2）。
+
+    两层：
+    1) 本题黑板增量（副手刚回报的结论+证据）；
+    2) 跨题黑板里**同族**的已验证打法（sapper 的"一题破全族杀"），
+       按聚类键（附件族名/漏洞类型）取，只给前几条，别灌爆上下文。
+    """
     try:
         from ..blackboard import brief as _bb_brief
 
@@ -3985,12 +3991,21 @@ def _blackboard_note(agent) -> str:
             return ""
         since = float(getattr(agent, "_bb_seen_ts", 0.0) or 0.0)
         text = _bb_brief(ws, limit=8, since_ts=since)
-        if not text:
-            return ""
         try:
             from ..blackboard import last_ts as _bb_last
 
             agent._bb_seen_ts = _bb_last(ws)
+        except Exception:
+            pass
+        # 跨题同族打法
+        try:
+            from ..blackboard import global_brief as _g_brief, infer_cluster
+
+            _cluster = infer_cluster(ws)
+            if _cluster:
+                _gtext = _g_brief(limit=4, cluster=_cluster)
+                if _gtext:
+                    text = (text + "\n\n【同族已验证打法 · 其它同族题打出来的】\n" + _gtext).strip()
         except Exception:
             pass
         return text

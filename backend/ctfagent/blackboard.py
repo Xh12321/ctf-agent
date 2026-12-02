@@ -22,10 +22,23 @@ from pathlib import Path
 
 MAX_ENTRIES = 120
 MIN_EVIDENCE_LEN = 8
+GLOBAL_MAX = 400
 
 
 def blackboard_path(workspace: str) -> Path:
     return Path(workspace or ".") / "blackboard.json"
+
+
+def global_blackboard_path() -> Path:
+    """跨题共享的黑板（P67-E2）：同族题的已验证打法在这里汇聚。
+
+    sapper 的最大杠杆是"同族迁移：一道题破，全族杀"。我们比赛平台的题号是随机
+    hash，没有题号前缀可用，所以靠**聚类键**（漏洞类型 / 附件指纹 / 产品版本）
+    把同族题关联起来：任一题确认的打法，其他同族题直接取用。
+    """
+    from .config import settings
+
+    return Path(str(settings.data_dir)) / "blackboard-global.json"
 
 
 def _load(workspace: str) -> list[dict]:
@@ -46,6 +59,120 @@ def _save(workspace: str, items: list[dict]) -> None:
         p.write_text(json.dumps(items[-MAX_ENTRIES:], ensure_ascii=False, indent=1), encoding="utf-8")
     except Exception:
         pass
+
+
+def _gload() -> list[dict]:
+    p = global_blackboard_path()
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8") or "[]")
+    except Exception:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _gsave(items: list[dict]) -> None:
+    p = global_blackboard_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(items[-GLOBAL_MAX:], ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def add_global_intel(
+    claim: str,
+    evidence: str = "",
+    source: str = "",
+    confidence: str = "hypothesis",
+    topic: str = "",
+    cluster: str = "",
+) -> dict:
+    """写一条**跨题**情报（按聚类键共享）。缺证据拒收。"""
+    c = str(claim or "").strip()
+    ev = str(evidence or "").strip()
+    if not c:
+        return {"ok": False, "error": "结论为空"}
+    if len(ev) < MIN_EVIDENCE_LEN:
+        return {"ok": False, "error": "缺证据（≥8 字：命令 + 关键输出片段）"}
+    conf = str(confidence or "hypothesis").strip().lower()
+    if conf not in ("verified", "hypothesis"):
+        conf = "hypothesis"
+    item = {
+        "claim": c[:300],
+        "evidence": ev[:400],
+        "source": str(source or "")[:80],
+        "confidence": conf,
+        "topic": str(topic or "")[:60],
+        "cluster": str(cluster or "").strip().lower()[:60],
+        "ts": time.time(),
+    }
+    items = _gload()
+    for i, it in enumerate(items):
+        if it.get("claim") == item["claim"]:
+            items[i] = item
+            _gsave(items)
+            return {"ok": True, "total": len(items), "updated": True}
+    items.append(item)
+    _gsave(items)
+    return {"ok": True, "total": len(items), "updated": False}
+
+
+def list_global_intel(limit: int = 12, cluster: str = "", topic: str = "") -> list[dict]:
+    items = _gload()
+    cl = str(cluster or "").strip().lower()
+    tp = str(topic or "").strip().lower()
+    if cl:
+        items = [i for i in items if str(i.get("cluster") or "").lower() == cl]
+    if tp:
+        items = [i for i in items if tp in str(i.get("topic") or "").lower()
+                 or tp in str(i.get("claim") or "").lower()]
+    return items[-int(limit or 12):]
+
+
+def global_brief(limit: int = 6, cluster: str = "") -> str:
+    """跨题情报摘要：按聚类键取同族已验证打法。"""
+    items = list_global_intel(limit=limit * 3, cluster=cluster)
+    if not items:
+        return ""
+    items = items[-limit:]
+    lines = []
+    for it in items:
+        tag = "已验证" if it.get("confidence") == "verified" else "待复核"
+        cl = f"[{it.get('cluster')}]" if it.get("cluster") else ""
+        lines.append(f"- {cl}({tag}) {it.get('claim')}")
+        lines.append(f"  证据: {str(it.get('evidence') or '')[:140]}")
+    return "\n".join(lines)
+
+
+def infer_cluster(workspace: str) -> str:
+    """从本题的附件指纹/题面推一个聚类键（同族题共享打法用）。
+
+    键的组成（任一命中即可归族）：
+    - 附件主文件名去掉版本号后的词干（如 reverse-11-rustall.zip → rustall）
+    - TRIAGE 里的首个文件名
+    """
+    try:
+        ws = Path(workspace or ".")
+        cdir = ws / "challenge"
+        if not cdir.is_dir():
+            return ""
+        names = sorted(p.name for p in cdir.iterdir() if p.is_file())
+        for n in names:
+            if n.startswith("."):
+                continue
+            stem = n.rsplit(".", 1)[0]
+            parts = [x for x in stem.replace("_", "-").split("-") if x]
+            # 取最后一个像"族名"的词干（长度>=3，不是数字）
+            for x in reversed(parts):
+                if len(x) >= 3 and not x.isdigit() and x.lower() not in (
+                    "reverse", "web", "pwn", "crypto", "misc", "forensics", "zip", "tar",
+                ):
+                    return x.lower()[:40]
+        return ""
+    except Exception:
+        return ""
 
 
 def add_intel(

@@ -3054,24 +3054,47 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 "confidence": {"type": "string", "enum": ["verified", "hypothesis"],
                                "description": "verified=你已亲自复现过；hypothesis=只是线索"},
                 "topic": {"type": "string", "description": "主题标签（可选，如 dir/port/fingerprint/kb）"},
+                "broadcast": {"type": "boolean",
+                              "description": "是否同时广播到跨题黑板（同族题可直接复用该打法）。只在你确认这是可迁移的通用结论时才开"},
+                "cluster": {"type": "string",
+                            "description": "聚类键（可选）：同族题的标识，如漏洞类型idor/sqli、产品版本、附件族名。留空则自动推断"},
             },
             "required": ["claim", "evidence"],
         },
     )
     async def intel_share(args: dict) -> dict:
-        from ..blackboard import add_intel as _add_intel
+        from ..blackboard import add_intel as _add_intel, infer_cluster
 
+        claim = str(args.get("claim") or "")
+        ev = str(args.get("evidence") or "")
+        conf = str(args.get("confidence") or "hypothesis")
+        topic = str(args.get("topic") or "")
         res = _add_intel(
             ctx.workspace_dir,
-            str(args.get("claim") or ""),
-            str(args.get("evidence") or ""),
+            claim, ev,
             source=_caller_role(),
-            confidence=str(args.get("confidence") or "hypothesis"),
-            topic=str(args.get("topic") or ""),
+            confidence=conf,
+            topic=topic,
         )
         if not res.get("ok"):
             return _text(f"intel_share 失败：{res.get('error')}", is_error=True)
-        return _text(f"已写入黑板（共 {res.get('total')} 条）。主智能体会看到，但请自己复核后再当事实。")
+        msg = f"已写入黑板（本��共 {res.get('total')} 条）。主智能体会看到，但请自己复核后再当事实。"
+        # P67-E2：broadcast=1 → 同时写跨题共享黑板（按聚类键共享给同族题）
+        if bool(args.get("broadcast")):
+            try:
+                from ..blackboard import add_global_intel as _gadd
+
+                cluster = str(args.get("cluster") or "") or infer_cluster(ctx.workspace_dir)
+                gres = _gadd(claim, ev, source=_caller_role(), confidence=conf,
+                             topic=topic, cluster=cluster)
+                if gres.get("ok"):
+                    msg += (f"\n已广播到跨题黑板（聚类键={cluster or '未分类'}，共 {gres.get('total')} 条），"
+                            "同族题可直接取用。")
+                else:
+                    msg += f"\n广播失败：{gres.get('error')}"
+            except Exception as e:
+                msg += f"\n广播异常：{e}"
+        return _text(msg)
 
     @tool(
         "intel_read",
@@ -3081,14 +3104,22 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             "properties": {
                 "topic": {"type": "string", "description": "按主题过滤（可选）"},
                 "limit": {"type": "integer", "description": "最多几条，默认 10"},
+                "global_scope": {"type": "boolean",
+                                 "description": "读跨题共享黑板（其它题已验证的通用打法）"},
+                "cluster": {"type": "string", "description": "聚类键过滤（可选）"},
             },
         },
     )
     async def intel_read(args: dict) -> dict:
-        from ..blackboard import list_intel as _list_intel
+        from ..blackboard import list_intel as _list_intel, list_global_intel, infer_cluster
 
-        items = _list_intel(ctx.workspace_dir, limit=int(args.get("limit") or 10),
-                            topic=str(args.get("topic") or ""))
+        if bool(args.get("global_scope")):
+            items = list_global_intel(limit=int(args.get("limit") or 10),
+                                      cluster=str(args.get("cluster") or ""),
+                                      topic=str(args.get("topic") or ""))
+        else:
+            items = _list_intel(ctx.workspace_dir, limit=int(args.get("limit") or 10),
+                                topic=str(args.get("topic") or ""))
         if not items:
             return _text("黑板暂无情报。")
         out = []
