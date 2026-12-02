@@ -41,16 +41,23 @@ if [[ -z "${DEEPSEEK_API_KEY:-}" ]]; then
   echo "[entrypoint] 警告: 未设置 DEEPSEEK_API_KEY（或 ANTHROPIC_AUTH_TOKEN）。请在平台「运行时环境变量」中填写大模型 Key。" >&2
 fi
 
-# 出口形态自适应：托管沙箱常只放通 `*.tsecbench.gw` 网关，本地/直连环境则能直达
-# api.deepseek.com。显式设了 CTF_AGENT_LLM_GATEWAY 就听设的，否则探测一次。
+# 出口形态自适应（2026-12-02）：比赛已结束，回到官方直连。
+# 规则：
+#   1) 显式设了 CTF_AGENT_PI_BASE_URL → 用它（自建/比赛网关），不再改写；
+#   2) 否则探测 api.deepseek.com：可达 → 直连官方；不可达 → 回退 tsecbench 网关。
 if [[ -z "${CTF_AGENT_LLM_GATEWAY:-}" ]]; then
-  probe=$(curl -s -o /dev/null -m 6 -w '%{http_code}' https://api.deepseek.com/ 2>/dev/null || true)
-  if [[ "${probe}" =~ ^[2-5][0-9][0-9]$ ]]; then
-    export CTF_AGENT_LLM_GATEWAY=0
-    echo "[entrypoint] 直连 api.deepseek.com 可达（HTTP ${probe}）→ 关闭网关改写"
-  else
+  if [[ -n "${CTF_AGENT_PI_BASE_URL:-}" ]]; then
     export CTF_AGENT_LLM_GATEWAY=1
-    echo "[entrypoint] 直连不可达 → 改用 tsecbench 网关（*.tsecbench.gw）"
+    echo "[entrypoint] 已指定 CTF_AGENT_PI_BASE_URL=${CTF_AGENT_PI_BASE_URL} → 沿用该网关"
+  else
+    probe=$(curl -s -o /dev/null -m 6 -w '%{http_code}' https://api.deepseek.com/ 2>/dev/null || true)
+    if [[ "${probe}" =~ ^[2-5][0-9][0-9]$ ]]; then
+      export CTF_AGENT_LLM_GATEWAY=0
+      echo "[entrypoint] 直连 api.deepseek.com 可达（HTTP ${probe}）→ 使用官方端点"
+    else
+      export CTF_AGENT_LLM_GATEWAY=1
+      echo "[entrypoint] 直连不可达 → 回退 tsecbench 网关（*.tsecbench.gw）"
+    fi
   fi
 fi
 if [[ -z "${BENCHMARK_TOKEN:-}" || -z "${BENCHMARK_BASE_URL:-}" ]]; then

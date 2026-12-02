@@ -959,6 +959,22 @@ def role_route(role: str) -> tuple[str, str]:
     return "", ""
 
 
+def _gateway_on() -> bool:
+    """是否启用网关改写。
+
+    CTF_AGENT_LLM_GATEWAY=0 显式关闭 → 保持官方 https://api.deepseek.com。
+    托管模式（CTF_AGENT_HOSTED=1）默认开，但 entrypoint 会先探测可达性再决定。
+    """
+    import os as _os
+
+    v = str(_os.environ.get("CTF_AGENT_LLM_GATEWAY") or "").strip().lower()
+    if v in ("0", "false", "off", "no"):
+        return False
+    if v in ("1", "true", "yes", "on"):
+        return True
+    return hosted_enabled()
+
+
 def ensure_pi_agent_dir(*, hosted: bool | None = None) -> Path:
     """保证 ~/.pi/agent 有 models.json / settings.json。托管时改写网关 baseUrl。"""
     from ..llm_gateway import GATEWAY_SUFFIX, hosted_enabled, rewrite_llm_url_for_gateway
@@ -1005,7 +1021,7 @@ def ensure_pi_agent_dir(*, hosted: bool | None = None) -> Path:
         deepseek = providers.get("deepseek") if isinstance(providers.get("deepseek"), dict) else None
         if deepseek is not None:
             deepseek["baseUrl"] = override
-    elif use_gw:
+    elif use_gw and _gateway_on():
         base = rewrite_llm_url_for_gateway("https://api.deepseek.com")
         if GATEWAY_SUFFIX not in base:
             base = "http://api.deepseek.com.tsecbench.gw"
