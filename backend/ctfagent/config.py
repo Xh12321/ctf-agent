@@ -170,8 +170,10 @@ class Settings(BaseSettings):
     cmd_timeout: int = 0               # 0=单条命令不限时
     # P35-2：同一 HTTP 请求（方法+URL+头+体）在 N 秒内复用响应，0=关闭。
     # 实测 22% 请求完全重复（GET /src ×29、POST /admin 同 payload ×13…）。
-    http_cache_ttl_sec: float = 90.0
-    http_cache_max: int = 200
+    http_cache_ttl_sec: float = 900.0     # P67-M6：60/90s → 900s（目标+参数长期命中）
+    http_cache_max: int = 400
+    # 只读命令去重窗口（P67-M6）。0 = 永久命中（只读命令永不重跑，除非显式 --refresh）
+    cmd_cache_ttl_sec: float = 900.0
     # P35-1 逃生门：curl 观测 shim 总开关。关掉后 run_cmd 的 PATH 不再前置 shim，
     # 相当于回到「裸 curl 不被观测」的旧行为（排查 shim 是否干扰时用）。
     http_trace_enabled: bool = True

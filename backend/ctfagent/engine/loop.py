@@ -2911,7 +2911,9 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 critic_block=critic_block_pending,
                 flag_progress=_flag_progress(project, agent),
                 flag_closure=_flag_closure(project, agent, graph),
-                coverage=_coverage(project, agent, graph, turn) + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else ""),
+                coverage=(_coverage(project, agent, graph, turn)
+                         + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
+                         + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")),
             )
             # P24-2：Critic 意见是**一次性**注入 —— 本轮没消化就丢弃，
             # 不允许它常驻（否则模型会把它当成永久禁令）。
@@ -3024,7 +3026,9 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         worker_view="worker",
                         flag_progress=_flag_progress(project, agent),
                         flag_closure=_flag_closure(project, agent, graph),
-                        coverage=_coverage(project, agent, graph, turn) + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else ""),
+                        coverage=(_coverage(project, agent, graph, turn)
+                         + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
+                         + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")),
                     )
                 except Exception:
                     worker_instruction = ""
@@ -3945,6 +3949,48 @@ def _analysis_stall(agent, graph: dict | None, turn: int) -> int:
     ctx._stall_graph_n = n
     ctx._stall_turn = t
     return int(getattr(ctx, "_stall_turns", 0) or 0)
+
+
+async def _unsubmitted_flag_note(project: dict | None, agent) -> str:
+    """交旗对账（P67-M7）：候选旗已捕获但还没提交 → 点名要求立刻交。
+
+    sapper 的血泪教训：captured ≠ submitted，最后 40 分钟的"清账"挖出 4 分。
+    我们今天也丢过"逆出 flag 却没人交"的旗。这里每轮把欠账摆到台面上。
+    """
+    try:
+        pid = str((project or {}).get("id") or "")
+        if not pid:
+            return ""
+        rows = await db.fetchall(
+            "SELECT payload FROM events WHERE project_id=? AND type IN ('flag_candidate','flag') "
+            "ORDER BY id DESC LIMIT 120",
+            (pid,),
+        )
+        submitted: set[str] = set()
+        pending: list[str] = []
+        for r in rows or []:
+            try:
+                pl = json.loads(r["payload"] or "{}")
+            except Exception:
+                continue
+            v = str(pl.get("value") or "").strip()
+            if not v:
+                continue
+            if bool(pl.get("correct")) or pl.get("duplicate"):
+                submitted.add(v)
+            elif v not in submitted and v not in pending:
+                pending.append(v)
+        if not pending:
+            return ""
+        head = "、".join(pending[:3])
+        return (
+            "【交旗对账 · 已捕获但还没提交】" + head + "。\n"
+            "这些值平台还没判过分。立刻 `report_flag` 提交（一次验证即可交，"
+            "不要因为要做总结/写图/二次交叉验证而拖；同一题多旗须逐个交、间隔 5 秒）。"
+            "若某个值你已确认是错的，就说明原因，不要再交它。"
+        )
+    except Exception:
+        return ""
 
 
 async def _flag_candidate_note(project: dict | None, agent) -> str:

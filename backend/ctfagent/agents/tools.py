@@ -149,6 +149,24 @@ def halt_if_full_score(ctx: AgentContext) -> dict | None:
 WRONG_FLAG_CAP = 20
 
 
+async def _note_flag_candidate(ctx, flag: str, source: str = "") -> None:
+    """记一条"已捕获待提交"的候选旗（P67-M7）。
+
+    sapper 的做法：captured ≠ submitted，指挥官每轮扫 recorded 旗催交。
+    我们把候选旗落到 events（type=flag_candidate），调度器据此对账。
+    """
+    try:
+        from ..events import emit as _emit
+
+        await _emit(ctx.project_id, "flag_candidate", {
+            "value": str(flag or "")[:120],
+            "source": str(source or "")[:120],
+            "ts": time.time(),
+        }, run_id=ctx.run_id)
+    except Exception:
+        pass
+
+
 async def _flag_already_rejected(project_id: str, flag: str) -> bool:
     """该值是否已被平台判过错误（运输类 http_error 不算）。"""
     if not project_id or not flag:
@@ -1208,15 +1226,26 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         _cache_key = None
         try:
             from .cmdcache import cache_for, cache_key as _ck, is_readonly
-            if is_readonly(command):
+            # P67-M6：只读命令按"目标+参数"长期命中；--refresh/no-cache 显式绕过。
+            _refresh = bool(re.search(r"(?:--refresh|--no-cache|\brefresh\b)", command, re.I))
+            if is_readonly(command) and not _refresh:
                 _cache_key = _ck(command, ctx.workspace_dir)
-                _cached = cache_for(ctx).get(_cache_key)
+                from ..config import settings as _cfg_s
+                _ttl = float(getattr(_cfg_s, "cmd_cache_ttl_sec", 900.0) or 0)
+                _cached = (cache_for(ctx).get(_cache_key, ttl=_ttl) if _ttl > 0
+                           else cache_for(ctx).get_stale(_cache_key))
                 if _cached:
+                    _age = ""
+                    try:
+                        _age = f"（{int(_ttl)} 秒窗口）" if _ttl > 0 else "（永久）"
+                    except Exception:
+                        _age = ""
                     await emit(ctx.project_id, "log",
                                {"level": "info",
-                                "message": f"命令去重：60 秒内重复，直接回上次结果（{command[:80]}）"},
+                                "message": f"命令去重：{_age}重复，直接回上次结果（{command[:80]}）"},
                                run_id=ctx.run_id)
-                    return _text("[命令去重 · 60 秒内已执行过，以下为上次的缓存结果]\n" + str(_cached.get("text") or ""))
+                    return _text("[命令去重 · 同一目标+参数已执行过，以下为上次的缓存结果；要重打加 --refresh]\n"
+                                 + str(_cached.get("text") or ""))
         except Exception:
             _cache_key = None
         # P49：裸 curl 的 GET 也走同一份 90s 响应缓存。
@@ -1699,6 +1728,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 "type": {"type": "string", "enum": ["target", "info", "service", "danger", "vuln", "credential", "foothold", "honeypot", "goal"]},
                 "title": {"type": "string", "description": "短标题。不要写「候选 RCE」；未拿到命令执行的就是漏洞"},
                 "detail": {"type": "string", "description": "详细信息（证据/说明）"},
+                "evidence": {"type": "string", "description": "可复核证据：命令 + 关键输出片段（≤200 字）。vuln/danger/credential/foothold 必填"},
                 "severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
                 "is_rce": {"type": "boolean", "description": "仅已拿到命令执行的 foothold/goal 为 true。漏洞、危险点不要设这个字段"},
                 "tags": {"type": "array", "items": {"type": "string"}},
@@ -1759,14 +1789,34 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 + _oos_hint(list(hit)),
                 is_error=True,
             )
+        # P67-M5：结论必须带证据。没有可复核的证据（detail 里的命令/输出片段）
+        # 就不许进图 —— AutoSec-Agent 用 Summarizer 把幻觉率从 7-11.5% 压到 3.2%，
+        # 我们用"必填 evidence"做最低成本的等价约束。
+        if ntype in ("vuln", "danger", "credential", "foothold"):
+            _detail = str(args.get("detail") or "")
+            _ev = str(args.get("evidence") or "")
+            _has_ev = bool(_ev.strip()) or bool(_detail.strip())
+            if _has_ev and len(_detail.strip()) < 12 and not _ev.strip():
+                _has_ev = False
+            if not _has_ev:
+                return _text(
+                    "⛔ 缺证据：这条结论必须带可复核的证据（detail 里写命令 + 关键输出片段，"
+                    "或单独填 evidence 字段）。没有证据的结论不进攻击图——"
+                    "「我猜这里有洞」不算事实。",
+                    is_error=True,
+                )
         confirmed_shell = (
             ntype in ("foothold", "goal")
             or str(args.get("key") or "").startswith(("goal:shell", "foothold:shell"))
             or "getshell" in {str(t).lower() for t in tags}
         )
+        _detail_txt = str(args.get("detail") or "")
+        _ev_txt = str(args.get("evidence") or "").strip()
+        if _ev_txt and _ev_txt not in _detail_txt:
+            _detail_txt = (_detail_txt + "\n证据: " + _ev_txt).strip()
         node = NodeIn(
             key=args["key"], type=ntype, title=args["title"],
-            detail=args.get("detail"), severity=sev,
+            detail=_detail_txt or None, severity=sev,
             is_rce=bool(args.get("is_rce", False)) and confirmed_shell, tags=tags,
         )
         row = await gstore.upsert_node(ctx.project_id, node, run_id=ctx.run_id)
@@ -1992,6 +2042,18 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             return _text(
                 f"⛔ 越界主机 {oos}：不要把非作业对象注册域上的洞���成本题成果。"
                 + _oos_hint(oos),
+                is_error=True,
+            )
+        # P67-M5：漏洞结论必须带可复核证据（复现命令 / 证明细节 / 证据字段）。
+        # 没有证据的「发现」不进二次验证队列，也不进图。
+        _ev_bundle = " ".join(str(args.get(k) or "") for k in (
+            "evidence", "poc_curl", "poc_python", "proof_detail", "proof_url",
+        )).strip()
+        if len(_ev_bundle) < 12:
+            return _text(
+                "⛔ 缺证据：报漏洞必须带可复核的复现证据——"
+                "poc_curl（实际走过的请求）、poc_python（实际跑过的脚本）或 proof_detail。"
+                "「疑似/可能存在」不算发现，先自己复现一次再报。",
                 is_error=True,
             )
         from ..graph.cvss31 import attach_vector, base_score, metrics_from_args, nvd_reject_reason
@@ -2381,6 +2443,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 "换一条证据/换解码结果，或先回查这个 flag 是怎么来的。",
                 is_error=True,
             )
+        await _note_flag_candidate(ctx, flag, source=str(args.get("source") or args.get("node_key") or ""))
         ctx._last_flag_submit_at = _now
         idx = args.get("flag_index")
         submitted = correct = False

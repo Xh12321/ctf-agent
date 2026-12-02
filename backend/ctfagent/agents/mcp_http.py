@@ -238,10 +238,18 @@ async def call_agent_tool(pid: str, name: str, request: Request):
         pass
     role = (request.headers.get("x-ctfagent-role") or "").strip().lower()
     if role == "lead" and name in ("http_request", "http_fuzzer", "web_crawler"):
-        return {
-            "text": "从者不要自己打 HTTP，交给工人 src-hunt/web-exploit/recon。你只计划、写图与汇总。",
-            "is_error": True,
-        }
+        # P67-M1：主智能体现在可以自己打 HTTP（不再硬拦）。
+        # 硬拦的代价：主手的"发现→验证"要绕一圈派给工人，一来一回几分钟；
+        # 实测 run_cmd 占 98% 而 http_request 只有 40 次 —— 主手基本没在打洞。
+        # 大范围枚举（目录/端口全扫）仍建议交副手，但那是纪律不是权限。
+        # 需要回退到旧行为（A/B 对照）时设 CTF_AGENT_LEAD_DIRECT=0。
+        import os as _os
+
+        if str(_os.environ.get("CTF_AGENT_LEAD_DIRECT") or "1").strip().lower() in ("0", "false", "off", "no"):
+            return {
+                "text": "从者不要自己打 HTTP，交给工人 src-hunt/web-exploit/recon。你只计划、写图与汇总。",
+                "is_error": True,
+            }
     fn = (_TOOLS.get(pid) or {}).get(name)
     try:
         args = await request.json()

@@ -61,7 +61,7 @@ def test_wiring_in_pipeline():
     src = (REPO / "backend/ctfagent/agents/prompts.py").read_text(encoding="utf-8")
     assert "{coverage}" in src
     loop = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
-    assert "coverage=_coverage(" in loop
+    assert "coverage=(_coverage(" in loop
     assert "from ..objective import coverage_block" in loop
 
 

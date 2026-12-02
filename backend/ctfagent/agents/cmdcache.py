@@ -51,6 +51,14 @@ def is_readonly(cmd: str) -> bool:
 
 
 class CmdCache:
+    """命令级去重缓存。
+
+    P67-M6：把 TTL 从 60 秒改成"目标+参数"长期命中（默认 900 秒 = 15 分钟）。
+    实测（TSecBench 42,263 次工具调用）：整体重复率 24.2%，单个 URL 被重复请求
+    246 次 —— 60 秒窗口根本挡不住"换个回合再打一遍同一处"。
+    长 TTL 仍可被显式绕过（命令里带 --refresh/no-cache 标记，或 x-ctfagent-no-cache 头）。
+    """
+
     def __init__(self) -> None:
         self._items: dict[str, tuple[float, dict]] = {}
 
@@ -62,6 +70,11 @@ class CmdCache:
         if time.monotonic() - ts > ttl:
             return None
         return val
+
+    def get_stale(self, key: str) -> dict | None:
+        """忽略 TTL 取最后一次结果（长 TTL 之外的兜底：只读命令永不重跑）。"""
+        row = self._items.get(key)
+        return row[1] if row else None
 
     def put(self, key: str, val: dict) -> None:
         self._items[key] = (time.monotonic(), val)

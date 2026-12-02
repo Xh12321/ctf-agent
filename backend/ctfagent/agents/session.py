@@ -1116,7 +1116,8 @@ class ProjectAgent:
             extra_lead.append(
                 "本回合调度已并发拉起角色会话："
                 + "、".join(f"`{r}`" for r in roles)
-                + "。你负责计划、写图与汇总；不要自己 http_request，打洞交给工人；不要再开子进程。"
+                + "。你是主智能体：这条链由你负责到底，**自己用 `http_request`/`run_cmd` 打洞**；"
+                "工人只做信息收集，他们的结论是线索不是事实，复核后再写图；不要再开子进程。"
             )
         extra_lead.append(
             f"从者或工人一 `report_finding`，专职 `{FINDING_REVIEW_ROLE}` 在后台二次验证；"

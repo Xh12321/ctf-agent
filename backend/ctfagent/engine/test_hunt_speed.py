@@ -74,9 +74,11 @@ class LessDuplicateSpawnTests(unittest.TestCase):
         dsh = (ROOT / "dsh" / "ctfagent-tools.js").read_text(encoding="utf-8")
         self.assertIn("x-ctfagent-role", dsh)
 
-    def test_lead_prompt_forbids_http_request(self) -> None:
+    def test_lead_prompt_allows_direct_execution(self) -> None:
+        """P67-M1：主智能体自己打洞（旧纪律"不要自己 http_request"已反转）。"""
         text = (ROOT / "agents" / "prompts.py").read_text(encoding="utf-8")
-        self.assertIn("不要自己 http_request 打目标，打洞交给工人。", text)
+        self.assertNotIn("不要自己 http_request 打目标，打洞交给工人。", text)
+        self.assertIn("主从分工", text)
 
 
 class AdvisorSkipSlimPromptTests(unittest.TestCase):
