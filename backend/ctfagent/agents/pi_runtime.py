@@ -1128,6 +1128,9 @@ class PiSession:
         self._thought_acc: list[str] = []
         self._turn_closed = False
         self.last_prompt_at = 0.0
+        # P67-F4：本会话已发出的 prompt 次数（用于主动压缩：超过 N 轮就重开会话，
+        # 把结论带进新会话的 system/首条指令，而不是让上下文无限膨胀）。
+        self.prompt_rounds = 0
         self.idle_turns = 0
 
     def _cmd(self) -> list[str]:
@@ -1459,6 +1462,7 @@ class PiSession:
         loop = asyncio.get_running_loop()
         self._prompt_ok = loop.create_future()
         self._req += 1
+        self.prompt_rounds = int(self.prompt_rounds or 0) + 1
         await self._send({"id": f"p{self._req}", "type": "prompt", "message": message})
         ack_ok = False
         try:

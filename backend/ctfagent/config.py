@@ -227,6 +227,10 @@ class Settings(BaseSettings):
 
     benchmark_base_url: str = ""
     benchmark_token: str = ""
+    # P67-F4：同一角色会话连续多少轮后重开（上下文压缩）。0=关闭
+    session_max_rounds: int = 10
+    # P67-F3：payload_probe 单次最多比较几个 payload
+    payload_probe_max: int = 12
     # P67-F1：同一目标的探索请求上限（长亭 Superposition 的"探索轮次 <20"纪律）
     explore_steps_per_target: int = 20
     # P67-M3：卡题时追加「不同角度」副手的触发条件

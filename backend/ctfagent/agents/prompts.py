@@ -1626,6 +1626,8 @@ def build_subagents(objective: str = "getshell", *, raw_capability: bool = False
         "不要再开子进程。命令用 `run_cmd`，Web 用 `http_request`；"
         "**add_node / report_finding 必须带证据**（detail 写命令+关键输出，或填 evidence 字段），"
         "没有证据的结论不进攻击图；"
+        "**判断 payload 是否生效用 `payload_probe`**（同 URL 打基线+各 payload，比响应差异），"
+        "别靠猜、别堆同族变体；"
         "侦察类结论用 `intel_share` 回传黑板（claim + evidence + confidence），"
         "主智能体下一轮就能看到——但那是**线索**，主手会自己复核；"
         "**手搓之前先过下面这份能力索引**：形态命中就先跑那条命令，全不命中才自己写。"

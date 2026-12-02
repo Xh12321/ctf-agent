@@ -934,6 +934,32 @@ class ProjectAgent:
         async with self._pi_lock(role):
             sess = self._pi_pool.get(role)
             if sess is not None and sess.alive():
+                # P67-F4：主动压缩——同一角色的会话连续跑了太多轮就换新会话，
+                # 把最近结论（黑板 + 图）带进新会话的第一条指令，而不是让上下文无限膨胀。
+                # D@wnEdg3 的做法：只保留最近 10 轮 + 模型主动摘要。
+                try:
+                    _max_rounds = int(getattr(settings, "session_max_rounds", 0) or 0)
+                    if _max_rounds and int(getattr(sess, "prompt_rounds", 0) or 0) >= _max_rounds:
+                        await sess.close()
+                        self._pi_pool.pop(role, None)
+                        try:
+                            self._sessions.remove(sess)
+                        except ValueError:
+                            pass
+                        sess = None
+                        try:
+                            from ..events import emit as _emit_ev
+
+                            await _emit_ev(self.project_id, "log", {
+                                "level": "info",
+                                "message": (f"[压缩] {role} 会话已跑 {_max_rounds} 轮 → 重开会话，"
+                                            "上下文只带黑板/攻击图里的结论"),
+                            }, run_id=self.ctx.run_id)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+            if sess is not None and sess.alive():
                 sess.run_id = self.ctx.run_id
                 sess.on_activity = self.ctx.mark_activity
                 sess._emit = emit

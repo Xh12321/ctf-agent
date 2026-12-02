@@ -3063,6 +3063,90 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         return _text(format_coverage_brief(ledger, objective=ctx.objective))
 
     @tool(
+        "payload_probe",
+        "**用响应差异判断 payload 是否生效**（别靠猜）：对同一 URL 依次打「基线 + 若干 payload」，"
+        "返回每个 payload 的差异结论（状态码变化/新增 token/回显信号/相似度）。"
+        "只有差异显示生效的 payload 才值得继续用。GET/HEAD 优先；POST 需显式确认。",
+        {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "目标 URL（同一 URL 上比较）"},
+                "payloads": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "要比较的 payload 字符串（会原样替换进 URL/请求体）",
+                },
+                "method": {"type": "string", "enum": ["GET", "POST"], "description": "默认 GET"},
+                "param": {"type": "string", "description": "POST 时的参数名，如 q"},
+                "baseline": {"type": "string", "description": "基线值，默认空串"},
+                "headers": {"type": "string", "description": "可选请求头 JSON"},
+            },
+            "required": ["url", "payloads"],
+        },
+    )
+    async def payload_probe(args: dict) -> dict:
+        url = str(args.get("url") or "").strip()
+        payloads = [str(x) for x in (args.get("payloads") or []) if str(x).strip()]
+        if not url or not payloads:
+            return _text("payload_probe 需要 url 和 payloads。", is_error=True)
+        if len(payloads) > int(getattr(settings, "payload_probe_max", 12) or 12):
+            return _text("payload 太多（上限 12），分批打。", is_error=True)
+        method = str(args.get("method") or "GET").upper()
+        hdrs = None
+        if args.get("headers"):
+            try:
+                hdrs = json.loads(str(args["headers"]))
+            except Exception:
+                hdrs = None
+        param = str(args.get("param") or "").strip()
+        baseline = str(args.get("baseline") or "")
+
+        async def _fire(val: str):
+            _u = url
+            _d = None
+            if method == "GET":
+                _u = url if not val else (url + ("&" if "?" in url else "?") + f"{param or 'q'}={val}" if param else val)
+            else:
+                _d = f"{param}={val}" if param else val
+            r = await ctx.http(_u, method=method, headers=hdrs, data=_d)
+            return str(r.get("body") or r.get("error") or ""), r.get("status")
+
+        try:
+            base_body, base_status = await _fire(baseline)
+        except Exception as e:
+            return _text(f"payload_probe 失败：{e}", is_error=True)
+
+        rows = []
+        for pl in payloads:
+            try:
+                body, status = await _fire(pl)
+            except Exception as e:
+                rows.append({"label": pl, "error": str(e)[:120]})
+                continue
+            from ..payload_diff import diff_summary
+
+            d = diff_summary(base_body, body, status_a=base_status, status_b=status)
+            rows.append({"label": pl, "diff": d})
+            try:
+                await emit(ctx.project_id, "intel", {
+                    "claim": f"payload_probe: {pl} → {d.get('changed')}",
+                    "evidence": f"status {base_status}→{status}, len {d.get('len_a')}→{d.get('len_b')}, "
+                                f"new_tokens={d.get('tokens_added', [])[:5]}",
+                    "source": "lead",
+                    "confidence": "verified" if d.get("changed") else "hypothesis",
+                    "topic": "payload-probe",
+                }, run_id=ctx.run_id)
+            except Exception:
+                pass
+        from ..payload_diff import fmt_table
+
+        return _text(
+            f"基线: status={base_status} len={len(base_body)}\n"
+            + fmt_table(rows)
+            + "\n只有标记『生效/回显』的 payload 值得继续；无差异的别再堆同族变体。"
+        )
+
+    @tool(
         "intel_share",
         "把一条侦察/分析结论写进**黑板**（情报总线），主智能体下一轮就能看到。"
         "副手（信息收集角色）用它回传：结论 + 证据（命令/关键输出）+ 置信度。"
@@ -3817,4 +3901,6 @@ def tool_names(objective: str | None = None, *, project_cfg: dict | None = None,
     # P67-M2：黑板情报总线
     names.append("intel_share")
     names.append("intel_read")
+    # P67-F3：响应差异评估 payload 有效性
+    names.append("payload_probe")
     return names
