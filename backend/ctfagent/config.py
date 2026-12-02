@@ -227,6 +227,8 @@ class Settings(BaseSettings):
 
     benchmark_base_url: str = ""
     benchmark_token: str = ""
+    # P67-F1：同一目标的探索请求上限（长亭 Superposition 的"探索轮次 <20"纪律）
+    explore_steps_per_target: int = 20
     # P67-M3：卡题时追加「不同角度」副手的触发条件
     second_angle_stall_turns: int = 3      # 连续几轮图无新增才追加
     second_angle_max: int = 2              # 每题最多追加几个角度

@@ -59,6 +59,9 @@ class AgentContext:
     last_local_progress_mono: float = 0.0
     turn_activity_mono: float = 0.0
     cmd_inflight: int = 0
+    # P67-F1：单目标探索轮次计数（长亭 Superposition 的"探索轮次 <20"纪律）。
+    # 同一目标连续探索过多且没有新信息 → 提示换角度/换打法，别在一条死路上耗。
+    explore_steps: dict = field(default_factory=dict)
     task_subagents: list = field(default_factory=list)
     fanout_roles: list = field(default_factory=list)
     keep_path_enum: bool = False

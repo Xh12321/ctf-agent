@@ -1538,6 +1538,25 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         await emit(ctx.project_id, "tool", {
             "tool": "http_request", "url": url, "method": method,
         }, run_id=ctx.run_id)
+        # P67-F1：同一目标的探索步数计数；超阈值且没新信息 → 提醒换角度。
+        _explore_note = ""
+        try:
+            from .cmdnorm import simple_curl_get as _scg
+
+            _key = str(url or "").split("?", 1)[0].strip()
+            if _key:
+                _st = getattr(ctx, "explore_steps", None)
+                if isinstance(_st, dict):
+                    _n = int(_st.get(_key, 0) or 0) + 1
+                    _st[_key] = _n
+                    _lim = int(getattr(settings, "explore_steps_per_target", 20) or 0)
+                    if _lim and _n == _lim + 1:
+                        _explore_note = (
+                            f"\n【探索轮次提醒】这个目标你已经打了 {_n} 次请求——按纪律该换打法了："
+                            "换参数/换路径/换认证方式/换工具，或先想清楚再打（别在同一条死路上堆请求）。"
+                        )
+        except Exception:
+            _explore_note = ""
         res = await ctx.http(url, method=method, headers=headers, data=data)
         _cached = bool(res.get("cached"))
         await emit(ctx.project_id, "tool_result", {
@@ -1596,6 +1615,8 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             )
         else:
             body = body + _note_http404(ctx, url, res.get("status"))
+        if _explore_note:
+            body = body + _explore_note
         # P33 失败信号结构化（HTTP 侧）：status 比 run_cmd 更明确，直接按状态码分类。
         try:
             from ..exec.runner import classify_failure as _classify_http
