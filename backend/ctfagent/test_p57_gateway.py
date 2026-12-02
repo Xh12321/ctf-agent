@@ -25,12 +25,14 @@ def test_pi_base_url_override(monkeypatch, tmp_path):
 
 
 def test_pi_base_url_empty_falls_back(monkeypatch, tmp_path):
+    """未指定 baseUrl 时：网关开关开着 → tsecbench 网关；关掉 → 官方直连。"""
     from backend.ctfagent.agents import pi_runtime
     from backend.ctfagent.config import settings
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(settings, "data_dir", str(tmp_path / "data"), raising=False)
     monkeypatch.setattr(settings, "pi_base_url", "", raising=False)
+    monkeypatch.setenv("CTF_AGENT_LLM_GATEWAY", "1")
 
     agent = pi_runtime.ensure_pi_agent_dir(hosted=True)
     models = json.loads((agent / "models.json").read_text(encoding="utf-8"))
