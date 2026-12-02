@@ -1189,17 +1189,26 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         if gated:
             return _text(gated, is_error=True)
         command = args.get("command", "")
-        # 反作弊/防偏航：禁止读 agent 自身数据或平台题单接口找答案
+        # 反作弊/防偏航（P67）：禁止读 agent 自身数据、进程环境里的平台凭据、
+        # 或调平台控制面接口来"找答案/走捷径"。
+        # 实测（2026-12-03 TSecBench g-22）：agent 花 6 次调用去
+        #   tr '\0' '\n' < /proc/1/environ   挖 BENCHMARK_TOKEN，
+        #   再调 tools/tsecbench.py start —— 完全偏离题目本身。
         try:
             import re as _re
+            _cmd_text = str(command or "")
             _blocked = _re.search(
-                r"(ctfagent\.db|backend/data/ctfagent|ai_race/race|question_list|agent-tools)",
-                str(command or ""), _re.I,
+                r"(ctfagent\.db|backend/data/ctfagent|ai_race/race|question_list|agent-tools"
+                r"|/proc/\d+/environ|/proc/self/environ|BENCHMARK_TOKEN|BENCHMARK_BASE_URL"
+                r"|tsecbench\.py|tsecbench_status|openapi/v1/challenges"
+                r"|benchmark_base_url\.py|ctfagent\.db\b)",
+                _cmd_text, _re.I,
             )
             if _blocked:
                 return _text(
-                    "禁止读取 agent 自身数据（ctfagent.db/题单接口）寻找答案；"
-                    "只分析题目本身。",
+                    "禁止读取 agent 自身数据/进程环境里的平台凭据，或调用平台控制面接口"
+                    "（题单/起题/交旗）来走捷径——那样拿不到本题的 flag，也违反比赛规则。"
+                    "只分析题目本身：附件、题面、靶机服务。",
                     is_error=True,
                 )
         except Exception:

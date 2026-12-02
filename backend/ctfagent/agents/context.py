@@ -354,10 +354,18 @@ class AgentContext:
         if _cache is None:
             _cache = _cache_from_settings()
             self._http_cache = _cache
-        _ckey = _ck(method.upper(), url, hdrs, data)
+        # P67-M6b：缓存键**不含 Cookie**。
+        # 原来把 Cookie 拼进键，导致"登录前后同一 URL"是两个键——登录后反复打首页
+        # 就一直 miss（实测同一个 URL 7 次未命中 + 4 次命中）。
+        # 改为：键只按 (method, url, 显式请求头, body)；会话态由 URL 之外的
+        # 响应内容体现，命中时响应里带 cached 标记，模型自己知道这是复用。
+        _ck_hdrs = {k: v for k, v in hdrs.items() if k.lower() != "cookie"}
+        _ckey = _ck(method.upper(), url, _ck_hdrs, data)
         if _ckey is not None:
             _hit = _cache.get(_ckey)
             if _hit is not None:
+                _hit = dict(_hit)
+                _hit["cached"] = True
                 return _hit
         hdrs = _strip_bypass(hdrs)
         try:

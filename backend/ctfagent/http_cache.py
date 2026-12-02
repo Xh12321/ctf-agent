@@ -43,10 +43,13 @@ def cache_key(
     hdrs = headers if isinstance(headers, dict) else {}
     if any(str(k).lower() == BYPASS_HEADER for k in hdrs):
         return None
+    # P67-M6b：Cookie 不参与缓存键。会话态变了但 URL 相同的话，
+    # 缓存命中会返回旧内容 —— 靠 "命中即标 cached" 让模型知道这是复用，
+    # 需要重打加 x-ctfagent-no-cache 头。
     norm = tuple(sorted(
         (str(k).strip().lower(), str(v).strip())
         for k, v in hdrs.items()
-        if str(k).strip()
+        if str(k).strip() and str(k).strip().lower() != "cookie"
     ))
     return (m, u, norm, body)
 
