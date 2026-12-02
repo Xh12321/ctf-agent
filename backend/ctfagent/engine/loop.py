@@ -267,6 +267,39 @@ def _last_turn_digest(result: dict | None) -> str:
     return "\n".join(lines[-24:])[:2400]
 
 
+def _persist_turn_digest(agent, result: dict | None) -> None:
+    """把本回合主手的结论写进黑板（P67-F2：情报持久化 + 主动压缩）。
+
+    长亭 Superposition 的做法：记忆系统实时更新关键信息（flag 格式、目标状态、
+    端口类型），并把探索轮次限制在 20 以内。我们这里把主手每回合的**结论**
+    落进黑板，既是"压缩"（只留结论，不留过程）也是"持久化"（下一回合、
+    下一角色都能读到）。
+    """
+    try:
+        if not isinstance(result, dict):
+            return
+        text = str(result.get("text") or "").strip()
+        if not text:
+            return
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            return
+        # 只取最后 3 行当结论（主手按新纪律只写「意图+结论+证据」）
+        claim = "；".join(lines[-3:])[:300]
+        ev = lines[-1][:200]
+        from ..blackboard import add_intel as _add
+
+        _add(
+            str(getattr(agent, "workspace_dir", "") or ""),
+            claim, ev,
+            source="lead",
+            confidence="hypothesis",
+            topic="turn-digest",
+        )
+    except Exception:
+        pass
+
+
 async def _compute_direction_signals(project_id: str) -> dict:
     """算本项目的方向性停滞信号（deferred / 同战术族重复失败）。
 
@@ -3068,6 +3101,11 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     project_id=project_id, worker_splits=worker_splits,
                     worker_instruction=worker_instruction,
                 )
+                # P67-F2：主手本回合结论落黑板（压缩 + 持久化，下一回合可读）。
+                try:
+                    _persist_turn_digest(agent, result)
+                except Exception:
+                    pass
                 # P37-6：把本回合新确认的洞 / 刚验证生效的手法当场回流到
                 # TURN_LESSONS.md，下一回合就会注入（不用等整题收尾蒸馏）。
                 try:
