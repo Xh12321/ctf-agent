@@ -227,6 +227,9 @@ class Settings(BaseSettings):
 
     benchmark_base_url: str = ""
     benchmark_token: str = ""
+    # P67-M3：卡题时追加「不同角度」副手的触发条件
+    second_angle_stall_turns: int = 3      # 连续几轮图无新增才追加
+    second_angle_max: int = 2              # 每题最多追加几个角度
     # 挑战平台类型：tsecbench | slab | ai_race（比赛用 ai_race）
     benchmark_platform: str = "tsecbench"
     # 双车道：场景题（占平台靶机额度）与附件题（不占额度）各自并发上限。

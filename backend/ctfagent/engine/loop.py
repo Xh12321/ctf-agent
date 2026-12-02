@@ -2987,6 +2987,28 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     _got = int(getattr(getattr(agent, "ctx", None), "flags_correct", 0) or 0)
                     if graph_has_foothold(graph) and objective_allows_flag(objective) and not (_fc > 1 and _got > 0):
                         subs = [r for r in subs if r == "flag-hunt"] or ["flag-hunt"]
+                    # P67-M3：卡题 → 追加一个**不同角度**的副手（D@wnEdg3 的多路对冲）。
+                    # 触发：连续若干轮图无新增（或本轮步数过多）且还没交旗。
+                    try:
+                        _stall_rounds = _analysis_stall(agent, graph, turn)
+                        _stall_min = int(getattr(settings, "second_angle_stall_turns", 3) or 0)
+                        _no_flag = int(getattr(getattr(agent, "ctx", None), "flags_correct", 0) or 0) <= 0
+                        _angles = getattr(agent.ctx, "_second_angle_used", None) or []
+                        if (_stall_min and _stall_rounds >= _stall_min and _no_flag
+                                and len(_angles) < int(getattr(settings, "second_angle_max", 2) or 0)):
+                            from ..agents.prompts import second_angle_roles
+
+                            _extra = [r for r in second_angle_roles(subs) if r not in subs]
+                            if _extra:
+                                subs = list(subs) + _extra
+                                agent.ctx._second_angle_used = list(_angles) + _extra
+                                await emit(project.get("id"), "log", {
+                                    "level": "info",
+                                    "message": (f"卡题 {[_stall_rounds]} 轮无新增 → 追加不同角度副手："
+                                                + "、".join(_extra)),
+                                }, run_id=getattr(agent.ctx, "run_id", None))
+                    except Exception:
+                        pass
                     agent.ctx.fanout_roles = subs
                     agent.ctx.keep_path_enum = bool(getattr(bind, "keep_path_enum", False))
                 except Exception:

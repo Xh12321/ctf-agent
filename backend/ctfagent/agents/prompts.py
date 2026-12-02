@@ -1020,6 +1020,24 @@ def attachment_fanout_roles(roles: list[str]) -> list[str]:
     return out
 
 
+def second_angle_roles(current: list[str]) -> list[str]:
+    """卡题时追加的「不同角度」副手（P67-M3）。
+
+    原则：和现有角色**正交**，不要和主手/在跑工人做同一件事。
+    - 已有 web-exploit（黑盒打洞）→ 追加 src-hunt（源码/配置审计）
+    - 已有 reverse（静态还原）→ 追加 protocol-model（解释器/符号执行）
+    - 都没有 → 追加 recon（信息收集）
+    """
+    cur = {str(r or "").strip() for r in (current or []) if str(r or "").strip()}
+    if "web-exploit" in cur and "src-hunt" not in cur:
+        return ["src-hunt"]
+    if "reverse" in cur and "protocol-model" not in cur:
+        return ["protocol-model"]
+    if "recon" not in cur:
+        return ["recon"]
+    return []
+
+
 def ensure_live_page_reader(
     roles: list[str], objective: str | None, *, http: bool, keep_rce: bool = False,
 ) -> list[str]:
