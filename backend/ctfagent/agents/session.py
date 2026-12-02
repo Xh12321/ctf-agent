@@ -101,6 +101,7 @@ class ProjectAgent:
         # 第二遍起重路由：在首次建会话时按「已完成的 run 数」判定（attempts 在 run 启动时就被 +1，不可靠）
         self._pass_provider = None
         self._pass_model = None
+        self._role_provider_cur = ""
         self._roles = build_subagents(self.objective)
         # 2026-11-18：保留含能力索引占位符的原始模板，供运行时按局面重渲染
         try:
@@ -953,33 +954,21 @@ class ProjectAgent:
                 _role_provider, _role_model = role_route(role)
             except Exception:
                 _role_provider, _role_model = "", ""
-            # 第二遍起重路由：按「此前已结束的 run 数」判定（>=1 即已跑过一遍）
+            self._role_provider_cur = _role_provider or ""
+            # 模型选择：默认全部 DeepSeek Flash（P66：弃用"按遍切模型"，
+            # 那种做法以"第几遍"为界而非题目难度，简单题白烧旗舰、难题起步就弱。
+            # 保留 role_route 作为可选的角色级路由（如把 recon 切到别的 provider）。
             if self._pass_provider is None:
                 self._pass_provider, self._pass_model = "", ""
                 try:
                     from ..config import settings as _st
-                    from ..db import db as _db
 
-                    _p2p = str(getattr(_st, "pi_pass2_provider", "") or "").strip()
-                    _p2m = str(getattr(_st, "pi_pass2_model", "") or "").strip()
-                    if _p2p or _p2m:
-                        rows = await _db.fetchall(
-                            "SELECT count(*) AS c FROM runs WHERE project_id=? AND id<>?",
-                            (self.project_id, self.ctx.run_id or ""),
-                        )
-                        prior = int(rows[0]["c"] or 0) if rows else 0
-                        if prior >= 1:
-                            self._pass_provider, self._pass_model = _p2p, _p2m
-                        else:
-                            self._pass_provider = "deepseek"
-                            self._pass_model = str(getattr(_st, "pi_model", "") or "deepseek-flash").strip()
-                        print(f"[route] {self.project_id} prior_runs={prior} "
-                              f"provider={self._pass_provider} model={self._pass_model}", flush=True)
+                    self._pass_model = str(getattr(_st, "pi_model", "") or "deepseek-flash").strip()
+                    print(f"[route] {self.project_id} model={self._pass_model}", flush=True)
                 except Exception:
                     pass
-            if self._pass_provider or self._pass_model:
-                _role_provider = self._pass_provider or _role_provider
-                _role_model = self._pass_model or _role_model
+            if self._pass_model:
+                _role_model = self._pass_model
             sess = PiSession(
                 cwd=self.workspace_dir,
                 system_prompt=system_prompt,
@@ -1019,9 +1008,9 @@ class ProjectAgent:
             return sess
 
     def _fallback_to_deepseek(self, why: str) -> bool:
-        """Kimi/其它 provider 启动或调用失败时，把后续会话切回 DeepSeek Flash。"""
+        """任何非 deepseek 的 provider 启动或调用失败时，切回 DeepSeek Flash。"""
         try:
-            cur = (self._pass_provider or "").strip().lower()
+            cur = (self._role_provider_cur or "").strip().lower()
         except Exception:
             cur = ""
         if cur in ("", "deepseek"):
