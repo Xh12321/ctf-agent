@@ -42,11 +42,17 @@ def test_get_same_request_same_key():
     assert a is not None and a == b, "同请求（大小写/头顺序不同）应命中同一键"
 
 
-def test_cookie_changes_key():
-    """登录态变了就是另一个请求，绝不能复用旧会话的响应。"""
+def test_cookie_not_in_key():
+    """P67-M6b：Cookie 不再进缓存键。
+
+    原设计（Cookie 进键）实测失效：登录后反复打同一 URL 一直 miss
+    （实测同一 URL 7 次未命中 + 4 次命中，缓存只挡一半）。
+    现在键只按 (method, url, 显式请求头, body)；命中会标 cached，
+    需要重打加 x-ctfagent-no-cache。
+    """
     a = cache_key("GET", "http://t/me", {"Cookie": "sid=1"}, None)
     b = cache_key("GET", "http://t/me", {"Cookie": "sid=2"}, None)
-    assert a != b
+    assert a == b
 
 
 def test_writes_are_never_cached():
