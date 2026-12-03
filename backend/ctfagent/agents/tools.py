@@ -3357,6 +3357,36 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         )
 
     @tool(
+        "kb_search",
+        "查本机知识库：1049 篇实战 writeup（带攻击链/教训）、56 篇手册、81 张战术卡。"
+        "关键词即可（如 'ssti 模板注入'、'jwt'、'idor 越权'、'zip 明文攻击'）。"
+        "返回带文件路径，需要全文用 read_file 读。**卡住、没思路、不知道怎么打的时候查一次**，"
+        "比凭记忆猜强；payload/命令片段照抄前先核对目标是否对得上。",
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "检索词：技术点/漏洞类型/工具名/关键词"},
+                "kind": {"type": "string", "enum": ["all", "wp", "docs", "cards"],
+                         "description": "wp=实战writeup；docs=手册；cards=战术卡；all=全查。默认 all"},
+                "limit": {"type": "integer", "description": "每类最多几条，默认 6，上限 12"},
+            },
+            "required": ["query"],
+        },
+    )
+    async def kb_search(args: dict) -> dict:
+        from ..kb import fmt_kb_result as _fmt, kb_search as _kb
+
+        try:
+            res = _kb(
+                str(args.get("query") or ""),
+                kind=str(args.get("kind") or "all"),
+                limit=int(args.get("limit") or 6),
+            )
+        except Exception as e:
+            return _text(f"kb_search 失败：{e}", is_error=True)
+        return _text(_fmt(res))
+
+    @tool(
         "intel_share",
         "把一条侦察/分析结论写进**黑板**（情报总线），主智能体下一轮就能看到。"
         "副手（信息收集角色）用它回传：结论 + 证据（命令/关键输出）+ 置信度。"
@@ -4113,4 +4143,6 @@ def tool_names(objective: str | None = None, *, project_cfg: dict | None = None,
     names.append("intel_read")
     # P67-F3：响应差异评估 payload 有效性
     names.append("payload_probe")
+    # P69：知识库检索（主动查，而不是只能被动注入）
+    names.append("kb_search")
     return names

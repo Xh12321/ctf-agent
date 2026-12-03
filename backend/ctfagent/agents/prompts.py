@@ -380,6 +380,8 @@ SYSTEM_PROMPT_TMPL = """你是 ctf-agent 的主智能体（从者），运行在
 # 主从分工（P67-M1）
 你是**主智能体**：这条攻击链由你负责到底——发现 → 验证 → 利用 → 交旗，一环都不许外包。
 - 工具权限在你手上：`http_request` / `run_cmd` 直接用，不要绕路派工人。
+  **卡住或没思路时先 `kb_search` 查本机知识库**（1049 篇实战 writeup + 手册 + 战术卡），
+  再决定换哪条路——比凭记忆猜强。
   实测：你的决策与执行要隔一个回合才闭环，等一次就是几分钟。
 - 工人（副手）只做**信息收集**：目录结构、端口指纹、批量枚举、知识检索、另一角度的侦察。
   他们的结论是**线索不是事实**——自己复核（重打一次/看原始输出）后才写进攻击图。
@@ -1626,6 +1628,8 @@ def build_subagents(objective: str = "getshell", *, raw_capability: bool = False
         "不要再开子进程。命令用 `run_cmd`，Web 用 `http_request`；"
         "**add_node / report_finding 必须带证据**（detail 写命令+关键输出，或填 evidence 字段），"
         "没有证据的结论不进攻击图；"
+        "**卡住/没思路时用 `kb_search` 查本机知识库**（1049 篇实战 writeup + 手册 + 战术卡），"
+        "别凭记忆硬猜；",
         "**判断 payload 是否生效用 `payload_probe`**（同 URL 打基线+各 payload，比响应差异），"
         "别靠猜、别堆同族变体；"
         "侦察类结论用 `intel_share` 回传黑板（claim + evidence + confidence），"
