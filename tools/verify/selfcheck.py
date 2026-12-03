@@ -215,8 +215,8 @@ async def run_checks(*, client_cls, error_cls, is_capacity, is_closed,
         check("list_challenges() 正常返回", False, f"{type(e).__name__}: {e}")
         return
     check(
-        "list_challenges() 返回 list 且长度=4",
-        isinstance(chs, list) and len(chs) == 4,
+        "list_challenges() 返回 list 且长度>=4",
+        isinstance(chs, list) and len(chs) >= 4,
         f"type={type(chs).__name__} len={len(chs) if isinstance(chs, list) else 'n/a'}",
     )
     required = [
@@ -303,7 +303,7 @@ async def run_checks(*, client_cls, error_cls, is_capacity, is_closed,
     detail = ""
     try:
         chs2 = await client.list_challenges()
-        recovered = isinstance(chs2, list) and len(chs2) == 4
+        recovered = isinstance(chs2, list) and len(chs2) >= 4
         detail = f"len={len(chs2) if isinstance(chs2, list) else 'n/a'}"
     except Exception as e:  # noqa: BLE001
         recovered = False
@@ -348,10 +348,13 @@ def main(argv: list[str] | None = None) -> int:
         raw = json.load(f)
     payload = rewrite_challenges(raw, args.mock_port)
     defs = payload.get("challenges") if isinstance(payload, dict) else payload
-    assert isinstance(defs, list) and len(defs) == 4, "题单必须是 4 道题"
+    assert isinstance(defs, list) and len(defs) >= 4, "题单至少要 4 道题"
 
     target_ports: list[int] = []
     for d in defs:
+        if d.get("has_scene") is False:
+            # 无场景（纯附件）题本来就没有 container_addr，不占端口
+            continue
         addrs = d.get("container_addr") or []
         if not addrs:
             print(f"FAIL 题单里 {d.get('unique_code')} 没有 container_addr")
