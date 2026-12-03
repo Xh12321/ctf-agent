@@ -234,5 +234,10 @@ def test_loop_hook_injects_and_logs(tmpdb):
     logs = _run(tmpdb.fetchall(
         "SELECT payload FROM events WHERE project_id=? AND type='log'", (PID,)))
     assert any("已注入上一片交接" in (r["payload"] or "") for r in logs), logs
-    # 第 3 回合起不再注入（避免长跑反复灌旧现场）
-    assert _run(loop_mod._handoff_note(PID, "run_cur", 2)) == ""
+    # 本片第 3 回合起不再注入（避免长跑反复灌旧现场）
+    assert _run(loop_mod._handoff_note(PID, "run_cur", 2, 0)) == ""
+    # 续跑时全局 turn 是从猎程恢复的（可能是 3、5…），要看"本片走过几回合"：
+    assert "上一片交接" in _run(loop_mod._handoff_note(PID, "run_cur", 4, 3)), (
+        "续跑的 turn 不为 0，按全局 turn 判断会永远不注入（真实 run 里踩过）"
+    )
+    assert _run(loop_mod._handoff_note(PID, "run_cur", 4, 0)) == ""

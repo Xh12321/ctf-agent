@@ -2949,7 +2949,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 untested_brief = ""
             agent.ctx.intent_closed = False
             _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
-            _handoff_text = await _handoff_note(project_id, rid, turn)
+            _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
             instruction = _build_instruction(
                 turn, target, graph, open_intents, steering, objective,
                 assigned=assigned, brief=brief, postex_phase=agent.ctx.postex_phase,
@@ -3089,7 +3089,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 worker_instruction = ""
                 worker_view = "worker"
                 _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
-                _handoff_text = await _handoff_note(project_id, rid, turn)
+                _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
                 try:
                     worker_instruction = _build_instruction(
                         turn, target, graph, open_intents, steering, objective,
@@ -4074,19 +4074,36 @@ def _kb_nudge(agent, graph: dict | None, turn: int) -> str:
         return ""
 
 
-async def _handoff_note(project_id: str, rid: str, turn: int) -> str:
-    """上一片交接（P75）。只在第 1~2 回合注入：长跑时反复灌旧现场是纯噪声。"""
+_HANDOFF_LOGGED: set[str] = set()
+
+
+async def _handoff_note(project_id: str, rid: str, turn: int,
+                        completed_turn: int = 0) -> str:
+    """上一片交接（P75）。只在本片开头注入：长跑时反复灌旧现场是纯噪声。
+
+    注意不能用全局 `turn`：续跑时 `turn` 是从持久化的猎程里恢复的（可能是 3、5…），
+    按它判断"是不是本片第一回合"会永远不成立——实测第一版就是这样，交接一次没注入。
+    正确的量是"本片已经走过几个回合" = turn - completed_turn。
+    """
     try:
         from ..handoff import note_for_instruction
 
-        text = await note_for_instruction(project_id, rid, turn=turn)
-        if text:
-            # 留下痕迹：否则"交接注入过没有"只能靠猜（P72 的教训）。
+        try:
+            phase_turn = max(0, int(turn) - int(completed_turn or 0))
+        except (TypeError, ValueError):
+            phase_turn = 0
+        text = await note_for_instruction(project_id, rid, turn=phase_turn)
+        # 同一片里 lead 指令与 worker 指令各调一次，两边都该拿到交接，
+        # 但日志只记一次，否则"注入了多少次"会翻倍（kb 提醒踩过同一个坑）。
+        if text and str(rid or "") not in _HANDOFF_LOGGED:
             try:
                 await emit(project_id, "log", {
                     "level": "info",
                     "message": f"已注入上一片交接（{len(text)} 字符），本片按它恢复现场",
                 }, run_id=rid or None)
+                if len(_HANDOFF_LOGGED) > 4000:
+                    _HANDOFF_LOGGED.clear()
+                _HANDOFF_LOGGED.add(str(rid or ""))
             except Exception:
                 pass
         return text

@@ -135,3 +135,44 @@ python3 tools/verify/selfcheck.py
 # 机制回归
 python3 -m pytest backend/ctfagent -q
 ```
+
+---
+
+## 附录 C. P74 / P75 的本地验证（2026-12-04）
+
+### C.1 P74 平台错误语义
+
+| 验的是什么 | 怎么验 | 结果 |
+|---|---|---|
+| 五类错误归位（slot_full / not_found / task_ended / transient / other） | `test_p74_platform_semantics.py` 9 例表驱动 | ✅ |
+| 提交/提示撞 `invalid_state` **不改环境状态** | 假客户端抛错 + 真实临时库，断言父项目 `env_closed` 未置位 | ✅ |
+| "任务结束"要连续 2 次、成功调用清零 | `note_ended_signal` / `note_platform_alive` 单测 | ✅ |
+| run 级第一次只让槽（`platform_suspect`）、第二次才 halt | 替换 `_halt_closed_env`/`_finish_run`/`emit` 后断言调用次数 | ✅ |
+
+### C.2 P74 旗的提交权 + 判错反馈
+
+| 验的是什么 | 怎么验 | 结果 |
+|---|---|---|
+| 扫到就交、复用 `report_flag` | 假 submitter 断言被交上来的值 | ✅ |
+| 同一值不重复交、已捕获的不交 | 两次调用只 1 次 submit | ✅ |
+| 命令入参里出现过的值不交（`echo flag{fake}`） | `_args_blob` 分支 | ✅ |
+| 读我们自己产物（FINDINGS/raw-*/playbook）不算证据 | 5 种入参全被跳过 | ✅ |
+| 别的题已验过的旗本题不重交 | 插一条 `flags(correct=1)` 后断言 0 次 submit | ✅ |
+| 5 秒间隔排队、平台抖动留着重试 | 冻结 `_last_flag_submit_at` | ✅ |
+| 诱饵阶梯（3 面提醒 / 6 面标蜜罐节点） | 走真实 `report_flag` + 假平台判错 | ✅ |
+| **端到端**：真模型 + mock 平台 | 8 分钟一轮，4 面旗 **全部 auto=True 由代码提交**，3 对 1 错（诱导假旗），800 分 | ✅ |
+
+> mock 的注意点：所有 mock 题共用宿主机 `172.17.0.1`（只是端口不同），模型会扫到**邻题端口**——
+> 在 3 槽那轮里就出现过 mk-stall 读到 mk-easy 的旗并自动提交（判错）。真实平台每题独立容器，
+> 这是 harness 的形态差异，不是产品缺陷；跨题去重护栏已按真实场景补上。
+
+### C.3 P75 交接
+
+| 验的是什么 | 怎么验 | 结果 |
+|---|---|---|
+| 从 events 现算四段（恢复/已确认/下一步/死路） | `collect()` + `render()` | ✅ |
+| 模型亲笔优先 | 插 `handoff` 事件后断言渲染标题 | ✅ |
+| 只在本片开头注入 | `note_for_instruction(turn=0/1/2)` | ✅ |
+| **续跑时全局 turn 不为 0** | `turn=4, completed_turn=3` 要注入；`turn=4, completed_turn=0` 不注入 | ✅（第一版按全局 turn 判断，端到端一次没注入，被这条钉住） |
+| loop 钩子真的拼进指令并记日志 | 调 `loop._handoff_note` 后查 log 事件 | ✅ |
+| **端到端**：slots=1、2 题池、dwell 90s | 每题跑出 2 个 run：`已注入上一片交接（1833 字符）`，两次；模型亲笔 handoff 3 次 | ✅ |
