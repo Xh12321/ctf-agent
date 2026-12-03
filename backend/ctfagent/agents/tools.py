@@ -2676,6 +2676,13 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         # 只在命令入参里出现（模型自己 echo 的）或纯模型自述的，一律不交。
         try:
             if not await _flag_appears_in_output(ctx, flag):
+                try:
+                    await emit(ctx.project_id, "log", {
+                        "level": "warn",
+                        "message": f"旗闸门拦截：{flag[:56]} 未出现在任何工具输出里，已拒绝提交",
+                    })
+                except Exception:
+                    pass
                 return _text(
                     "⛔ 这个值没有出现在任何工具输出里（只在你的命令入参或自述中出现）——"
                     "按规矩不交：它多半是你编出来的。"
@@ -2868,7 +2875,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             )
         hint = str(res.get("hint") or "").strip()
         if not hint:
-            return _text("平台未返回提示正文。", is_error=True)
+            return _text("平台未返回���示正文。", is_error=True)
         reason = str((args or {}).get("reason") or "").strip()
         if res.get("local"):
             msg = (

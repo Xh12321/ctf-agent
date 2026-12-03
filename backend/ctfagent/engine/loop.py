@@ -2321,7 +2321,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         f"攻击图已连续 {idle_plans} 个御主方案无新节点、无交旗、也无本地长计算"
                         f"（≥{graph_idle_plans_limit} 个），当前节点数 {last_node_count}，判定失败。"
                     )
-                    # P24-1：预检发现已经卡住 → 同样先升级，升级不了才判失败
+                    # P24-1：预检发现已经卡住 → 同样先升级，升级不了�����������判失败
                     _esc = await _try_escalate_on_stall(
                         project_id=project_id,
                         agent=agent,
@@ -2931,6 +2931,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             except Exception:
                 untested_brief = ""
             agent.ctx.intent_closed = False
+            _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
             instruction = _build_instruction(
                 turn, target, graph, open_intents, steering, objective,
                 assigned=assigned, brief=brief, postex_phase=agent.ctx.postex_phase,
@@ -2945,7 +2946,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 flag_progress=_flag_progress(project, agent),
                 flag_closure=_flag_closure(project, agent, graph),
                 coverage=(_coverage(project, agent, graph, turn)
-                         + (("\n" + _kb) if (_kb := _kb_nudge(agent, graph, turn)) else "")
+                         + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
                          + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")),
@@ -3067,6 +3068,8 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 # 工人版只换「本轮任务」段为 worker_view，其余局面信息一致
                 # （图/台账/意图必须共享，否则工人看不到局面）。
                 worker_instruction = ""
+                worker_view = "worker"
+                _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
                 try:
                     worker_instruction = _build_instruction(
                         turn, target, graph, open_intents, steering, objective,
@@ -3084,7 +3087,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         flag_progress=_flag_progress(project, agent),
                         flag_closure=_flag_closure(project, agent, graph),
                         coverage=(_coverage(project, agent, graph, turn)
-                         + (("\n" + _kb) if (_kb := _kb_nudge(agent, graph, turn)) else "")
+                         + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
                          + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")),
@@ -4033,6 +4036,25 @@ def _kb_nudge(agent, graph: dict | None, turn: int) -> str:
         )
     except Exception:
         return ""
+
+
+async def _kb_nudge_logged(project_id: str, agent, graph: dict | None, turn: int) -> str:
+    """`_kb_nudge` + 事件留痕。
+
+    动机（2026-12-03 实测）：提醒是否真的注入过、注入了多少次，此前**查不到**——
+    events 里没有任何痕迹，只能靠猜。于是"机制没生效"和"机制生效但没用"分不开。
+    """
+    text = _kb_nudge(agent, graph, turn)
+    if not text:
+        return ""
+    try:
+        await emit(project_id, "log", {
+            "level": "info",
+            "message": "知识库提醒已注入（连续无进展）：建议先 kb_search 再决定换路",
+        })
+    except Exception:
+        pass
+    return text
 
 
 def _blackboard_note(agent) -> str:
