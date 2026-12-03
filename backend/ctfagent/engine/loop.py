@@ -2945,6 +2945,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 flag_progress=_flag_progress(project, agent),
                 flag_closure=_flag_closure(project, agent, graph),
                 coverage=(_coverage(project, agent, graph, turn)
+                         + (("\n" + _kb) if (_kb := _kb_nudge(agent, graph, turn)) else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
                          + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")),
@@ -3083,6 +3084,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         flag_progress=_flag_progress(project, agent),
                         flag_closure=_flag_closure(project, agent, graph),
                         coverage=(_coverage(project, agent, graph, turn)
+                         + (("\n" + _kb) if (_kb := _kb_nudge(agent, graph, turn)) else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
                          + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")),
@@ -4011,6 +4013,26 @@ def _analysis_stall(agent, graph: dict | None, turn: int) -> int:
     ctx._stall_graph_n = n
     ctx._stall_turn = t
     return int(getattr(ctx, "_stall_turns", 0) or 0)
+
+
+def _kb_nudge(agent, graph: dict | None, turn: int) -> str:
+    """连续没进展时提醒查知识库（写进回合指令，不自动调用——决策权留给主手）。
+
+    实测（2026-12-03 bctf2026）：模型在 thought 里多次说"该查知识库"，
+    但从没调用 kb_search。这里把提醒做成硬提示，提高被执行的概率。
+    """
+    try:
+        stall = _analysis_stall(agent, graph, turn)
+        need = int(getattr(settings, "kb_nudge_stall_turns", 2) or 0)
+        if not need or stall < need:
+            return ""
+        return (
+            "【本轮提醒】连续多轮没有新事实/新节点了——**先 `kb_search` 查一次**"
+            "（同题型的实战 writeup/手册/战术卡，查询词用技术点），"
+            "再决定换哪条路；不要在同一条死路上继续加请求。"
+        )
+    except Exception:
+        return ""
 
 
 def _blackboard_note(agent) -> str:

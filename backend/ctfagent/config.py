@@ -233,6 +233,8 @@ class Settings(BaseSettings):
     payload_probe_max: int = 12
     # P67-F1：同一目标的探索请求上限（长亭 Superposition 的"探索轮次 <20"纪律）
     explore_steps_per_target: int = 20
+    # 连续多少轮无进展就在回合指令里提醒查知识库（kb_nudge_stall_turns）
+    kb_nudge_stall_turns: int = 2
     # P67-M3：卡题时追加「不同角度」副手的触发条件
     second_angle_stall_turns: int = 3      # 连续几轮图无新增才追加
     second_angle_max: int = 2              # 每题最多追加几个角度
