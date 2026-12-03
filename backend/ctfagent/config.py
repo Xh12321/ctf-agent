@@ -238,10 +238,12 @@ class Settings(BaseSettings):
     second_angle_max: int = 2              # 每题最多追加几个角度
     # 挑战平台类型：tsecbench | slab | ai_race（比赛用 ai_race）
     benchmark_platform: str = "tsecbench"
-    # 双车道：场景题（占平台靶机额度）与附件题（不占额度）各自并发上限。
-    # TSecBench 基准：3 个场景实例 + 4 个附件槽。
+    # 并发上限（2026-12-03 简化）：不分场景/附件，统一一个闸。
+    # TSecBench 平台同时最多 3 个靶场实例 —— 统一 3，避免附件题把场景额度顶掉。
     benchmark_scene_slots: int = 3
-    benchmark_attach_slots: int = 4
+    benchmark_attach_slots: int = 3
+    # 总闸：真正同时开打的子题数（场景+附件合计）。
+    benchmark_total_slots: int = 3
     # 自定义大模型网关 baseUrl（如比赛网关 http://host/path）；空则用默认/托管改写。
     # 比赛结束后置空 → 回到官方 https://api.deepseek.com/v1。
     pi_base_url: str = ""

@@ -1987,8 +1987,10 @@ async def autopilot_tick(parent_id: str) -> dict:
 
     started: list[str] = []
     picked_mf = 0
-    lane_scene_cap = int(getattr(settings, "benchmark_scene_slots", 2) or 0)
-    lane_attach_cap = int(getattr(settings, "benchmark_attach_slots", 4) or 0)
+    # 并发统一闸（2026-12-03）：不分场景/附件，总数不超过 benchmark_total_slots。
+    lane_scene_cap = int(getattr(settings, "benchmark_scene_slots", 3) or 0)
+    lane_attach_cap = int(getattr(settings, "benchmark_attach_slots", 3) or 0)
+    total_cap = int(getattr(settings, "benchmark_total_slots", 3) or 0)
     running_scene = sum(1 for s in running if not _cfg(s).get("no_scene"))
     running_attach = sum(1 for s in running if _cfg(s).get("no_scene"))
     started_scene = started_attach = 0
@@ -2013,6 +2015,10 @@ async def autopilot_tick(parent_id: str) -> dict:
             continue
         if _is_mf(s) and (running_mf + picked_mf) >= max_mf:
             continue
+        # 总闸优先（不分场景/附件）
+        if total_cap and (running_scene + running_attach + started_scene + started_attach) >= total_cap:
+            continue
+        # 分类闸（保留，防止某一类把另一类挤掉）
         if _cfg(s).get("no_scene"):
             if lane_attach_cap and running_attach + started_attach >= lane_attach_cap:
                 continue

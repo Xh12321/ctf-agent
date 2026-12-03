@@ -177,6 +177,171 @@ async def _note_flag_candidate(ctx, flag: str, source: str = "") -> None:
         pass
 
 
+async def _tool_output_blob(ctx, *, limit_events: int = 120) -> str:
+    """把最近工具输出拼成一个大文本，用于"这个 flag 到底出现过没有"的校验。
+
+    来源：
+    - events 里 type=tool_result 的 payload（含 stdout_preview / body / status）
+    - workspace/raw/ 下落盘的原始输出（outsum 永远保留，模型可用 raw-xxx.txt 引用）
+    """
+    parts: list[str] = []
+    try:
+        from ..db import db as _db
+
+        rows = await_rows = None  # placeholder to keep flake quiet
+    except Exception:
+        pass
+    try:
+        from ..db import db as _db
+
+        rows = await _db.fetchall(
+            "SELECT payload FROM events WHERE project_id=? AND type='tool_result' "
+            "ORDER BY id DESC LIMIT ?",
+            (getattr(ctx, "project_id", ""), int(limit_events)),
+        )
+    except Exception:
+        rows = []
+    for r in rows or []:
+        try:
+            p = json.loads(r["payload"] or "{}") if isinstance(r["payload"], str) else (r["payload"] or {})
+        except Exception:
+            continue
+        for k in ("stdout_preview", "stderr_preview", "body", "response", "output", "text"):
+            v = p.get(k)
+            if isinstance(v, str) and v:
+                parts.append(v)
+    # 原始输出文件
+    try:
+        import os as _os
+        import glob as _glob
+
+        raw_dir = _os.path.join(str(getattr(ctx, "workspace_dir", "") or ""), "raw")
+        for fp in sorted(_glob.glob(_os.path.join(raw_dir, "raw-*.txt")))[-60:]:
+            try:
+                with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                    parts.append(f.read(200000))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return "\n".join(parts)
+
+
+async def _evidence_anchored(ctx, evidence: str) -> bool:
+    """证据是否能在工具输出里找到（证据锚）。
+
+    rui-ctf-agent：记事实时带上工具返回里的原话（quote），对得上才算"已确认"；
+    最近一次返回是失败的却记一条正面结论，只算模型自述。
+
+    我们这里：evidence 里若有一段能在工具输出里 grep 到 → 已验证；
+    否则标 unverified（进图但标注），并在返回文本里告诉模型补证据。
+    """
+    ev = str(evidence or "").strip()
+    if not ev:
+        return False
+    try:
+        blob = await _tool_output_blob(ctx)
+    except Exception:
+        return False
+    if not blob:
+        return False
+    # 取证据里最长的"像代码/输出"的片段（≥12 字）去找
+    import re as _re
+
+    frags = [f.strip() for f in _re.split(r"[\n\r]+", ev) if len(f.strip()) >= 12]
+    frags.sort(key=len, reverse=True)
+    for f in frags[:5]:
+        try:
+            if f[:200] in blob:
+                return True
+        except Exception:
+            continue
+    # 退一步：关键词（去空白后）命中
+    key = " ".join(ev.split())
+    if len(key) >= 16 and key[:120] in " ".join(blob.split()):
+        return True
+    return False
+
+
+async def _flag_appears_in_output(ctx, flag: str) -> bool:
+    """旗是否真的出现在工具输出里（只出现在命令入参里、或模型自述的都不算）。
+
+    对齐 rui-ctf-agent 的"旗闸门"：旗由代码在原始输出上扫，模型自述不交。
+    """
+    f = str(flag or "").strip()
+    if not f:
+        return False
+    try:
+        blob = await _tool_output_blob(ctx)
+        if f in blob:
+            return True
+    except Exception:
+        return False
+    # base64 / hex 形态的旗：解码后再找
+    try:
+        import base64 as _b64
+        import re as _re
+
+        for m in _re.findall(r"[A-Za-z0-9+/=_-]{12,120}", f):
+            try:
+                pad = m + "=" * (-len(m) % 4)
+                dec = _b64.b64decode(pad, validate=False).decode("utf-8", "ignore")
+                if dec and dec in blob:
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+async def _repeat_command_note(ctx, command: str) -> str:
+    """同一命令跑第三次时提醒（rui-ctf-agent：同一条命令跑第三次当场提醒）。
+
+    实测他们的假模型 2.5 分钟把同一条死路记了 17 遍 —— 重复动作是通病。
+    这里只做提醒，不拦（拦死会误杀"接近成功的再试一次"）。
+    """
+    try:
+        norm = " ".join(str(command or "").split())[:220]
+        if not norm:
+            return ""
+        hist = getattr(ctx, "_cmd_repeat_hist", None)
+        if not isinstance(hist, dict):
+            hist = {}
+            ctx._cmd_repeat_hist = hist
+        n = int(hist.get(norm, 0) or 0) + 1
+        hist[norm] = n
+        if n < 3:
+            return ""
+        # 找之前同样的调用
+        prev = []
+        try:
+            from ..db import db as _db
+
+            rows = await _db.fetchall(
+                "SELECT payload FROM events WHERE project_id=? AND type='tool' "
+                "AND json_extract(payload,'$.tool')='run_cmd' ORDER BY id DESC LIMIT 30",
+                (getattr(ctx, "project_id", ""),),
+            )
+            for r in rows or []:
+                try:
+                    p = json.loads(r["payload"] or "{}")
+                except Exception:
+                    continue
+                c2 = " ".join(str(p.get("command") or "").split())[:220]
+                if c2 == norm:
+                    prev.append(c2)
+        except Exception:
+            pass
+        return (
+            f"\n【重复提醒】这条命令你已经第 {n} 次执行了（本次之前已执行 {max(0, n - 1)} 次）。"
+            "重复同一动作不会带来新信息——换参数/换路径/换认证方式/换工具，"
+            "或先想清楚再打；如果确实要再试，说明为什么这次会不同。"
+        )
+    except Exception:
+        return ""
+
+
 async def _flag_already_rejected(project_id: str, flag: str) -> bool:
     """该值是否已被平台判过错误（运输类 http_error 不算）。"""
     if not project_id or not flag:
@@ -1310,6 +1475,14 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         await emit(ctx.project_id, "tool", {
             "tool": "run_cmd", "command": command, "rationale": rationale,
         }, run_id=ctx.run_id)
+        # P68-5 重复命令提醒（同一命令第三次起）
+        try:
+            _rep = await _repeat_command_note(ctx, command)
+            if _rep:
+                await emit(ctx.project_id, "log", {"level": "warn", "message": _rep[:300]},
+                           run_id=ctx.run_id)
+        except Exception:
+            pass
         # P35-1：命令执行前记下 curl trace 文件的偏移，执行后只读增量。
         _trace_p, _trace_off = None, 0
         try:
@@ -1811,7 +1984,19 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                        {"level": "warn", "message": f"平台自保护拦截 add_node：{plat}"},
                        run_id=ctx.run_id)
             return _text(f"⛔ {plat}。请只记录授权业务目标上的资产/漏洞。", is_error=True)
-        # 横向 Scope 硬闸：只看节����身份（key / host: 标签），正文里的诱饵网段不拦已扩容主机。
+        # P68-2 证据锚：证据里要有一段真的能在工具输出里 grep 到（否则标 unverified）
+        _anchor_ok = True
+        try:
+            _probe2 = str(args.get("evidence") or "").strip() or str(args.get("detail") or "").strip()
+            if ntype in ("vuln", "danger", "credential", "foothold") and _probe2:
+                _anchor_ok = await _evidence_anchored(ctx, _probe2)
+        except Exception:
+            _anchor_ok = True
+        if not _anchor_ok:
+            tags = list(tags) + ["unverified"]
+            text_parts = (args["key"], args.get("title"), args.get("detail"),
+                          " ".join(str(t) for t in tags), "unverified")
+        # 横向 Scope 硬闸：只看节点身份（key / host: 标签），正文里的诱饵网段不拦已扩容主机。
         await _refresh_entry_guards(ctx)
         identity = (args["key"], " ".join(
             str(t) for t in tags if str(t).startswith("host:")
@@ -1880,7 +2065,11 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                     wake()
                 except Exception:
                     pass
-        return _text(f"节点已记录: {row['key']} ({row['type']}, {row['severity']}, risk={row['risk_score']})")
+        _tail = "" if _anchor_ok else (
+            "｜⚠ 证据锚不上（没能在工具输出里 grep 到），已标 unverified："
+            "同伴不会把它当既定前提。补一段真实输出片段再 add_node 一次可覆盖为已验证。"
+        )
+        return _text(f"节点已记录: {row['key']} ({row['type']}, {row['severity']}, risk={row['risk_score']}){_tail}")
 
     @tool(
         "add_edge",
@@ -2483,6 +2672,18 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 "换一条证据/换解码结果，或先回查这个 flag 是怎么来的。",
                 is_error=True,
             )
+        # P68-1 旗闸门（rui-ctf-agent 的 CTF-ABACUS 做法）：旗必须在工具输出里真的出现过。
+        # 只在命令入参里出现（模型自己 echo 的）或纯模型自述的，一律不交。
+        try:
+            if not await _flag_appears_in_output(ctx, flag):
+                return _text(
+                    "⛔ 这个值没有出现在任何工具输出里（只在你的命令入参或自述中出现）——"
+                    "按规矩不交：它多半是你编出来的。"
+                    "先把旗从题目/附件/服务里真正读出来，工具输出里出现过再交。",
+                    is_error=True,
+                )
+        except Exception:
+            pass
         await _note_flag_candidate(ctx, flag, source=str(args.get("source") or args.get("node_key") or ""))
         ctx._last_flag_submit_at = _now
         idx = args.get("flag_index")
