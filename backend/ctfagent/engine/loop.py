@@ -1086,6 +1086,23 @@ async def _abort_run_on_platform_error(
     """环境到期 → 停测并标记父项目；额度/网络闪断 → 让出槽位。处理了则 True。"""
     from .. import benchmark as bmk
     if bmk.is_environment_closed_error(e):
+        # P74：**一次不收场**。invalid_state 是平台的通用状态冲突（已通关/槽位满/已关闭
+        # 都可能是它），rui-ctf-agent 实测过一次就收官把 8 小时任务砍成 68 分钟。
+        # 这里按"连续 N 次"判定；没到次数就只结束本 run（让出槽位），整场继续。
+        scope = str((project or {}).get("parent_id") or project_id or "")
+        if not bmk.note_ended_signal(scope):
+            await emit(
+                project_id, "log",
+                {"level": "warn",
+                 "message": (f"平台报疑似结束（{e}），第 {bmk.ended_signal_count(scope)} 次——"
+                             f"未到 {bmk.ended_polls_required()} 次，暂不收场，本 run 让出槽位。")[:300]},
+                run_id=rid,
+            )
+            await _finish_run(rid, "stopped", False, 0, f"platform_suspect: {e}")
+            await update_status(project_id, "idle")
+            await emit(project_id, "status",
+                       {"status": "stopped", "reason": "platform_suspect"}, run_id=rid)
+            return True
         await _halt_closed_env(
             project=project, project_id=project_id, rid=rid, reason=f"env_closed:{e}"[:240],
         )
@@ -2321,7 +2338,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         f"攻击图已连续 {idle_plans} 个御主方案无新节点、无交旗、也无本地长计算"
                         f"（≥{graph_idle_plans_limit} 个），当前节点数 {last_node_count}，判定失败。"
                     )
-                    # P24-1：预检发现已经卡住 → 同样先升级，升级不了���������������判失败
+                    # P24-1：预检发现已经卡住 → 同样先升级，升级不了�����������������判失败
                     _esc = await _try_escalate_on_stall(
                         project_id=project_id,
                         agent=agent,
@@ -3921,6 +3938,21 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             await _record_memory(project, project_id, goal, turn, summary, rid, applied_lesson_ids)
     except Exception as e:
         if is_benchmark and bmk.is_environment_closed_error(e):
+            # P74：同 _abort_run_on_platform_error —— 连续 N 次才收场。
+            _scope = str((project or {}).get("parent_id") or project_id or "")
+            if not bmk.note_ended_signal(_scope):
+                await emit(
+                    project_id, "log",
+                    {"level": "warn",
+                     "message": (f"平台报疑似结束（{e}），第 {bmk.ended_signal_count(_scope)} 次，"
+                                 f"未到 {bmk.ended_polls_required()} 次：本 run 让槽，整场继续。")[:300]},
+                    run_id=rid,
+                )
+                await _finish_run(rid, "stopped", goal, turn, summary or f"platform_suspect: {e}")
+                await update_status(project_id, "idle")
+                await emit(project_id, "status",
+                           {"status": "stopped", "reason": "platform_suspect"}, run_id=rid)
+                return
             await _halt_closed_env(
                 project=project, project_id=project_id, rid=rid, reason=f"env_closed:{e}"[:240],
             )

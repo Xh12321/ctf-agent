@@ -2769,6 +2769,41 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                        {"value": flag[:120], "correct": False, "awarded": 0, "flag_index": idx},
                        run_id=ctx.run_id)
             wrong_n = await _count_wrong_flags(ctx.project_id)
+            # P74：诱饵识别（抄 rui-ctf-agent 的 tally 做法）。
+            # 依据：AgentLSD 2609.19140 —— 往 CTF 里放假旗后，即使解出来也平均多花 20 轮、
+            # 2000 个推理 token；最严重的把已解出的题完全丢掉。它们实测一场"蜜罐迷宫"
+            # 出现 18 面错旗，就是因为模型看不到判定。
+            _host = _norm_host(args.get("host") or "") or ctx.active_host or _primary_host(ctx)
+            _decoy_line = ""
+            if wrong_n >= 3 and not getattr(ctx, "_decoy_hint_given", False):
+                ctx._decoy_hint_given = True
+                _decoy_line = ("\n【诱饵】同一题已经有 %d 个不同的值被判错——这个入口很可能在放假旗。"
+                               "先核对旗的来源（是不是页面注释/示例/文档里的样例值），再决定要不要继续交。"
+                               % wrong_n)
+                try:
+                    await emit(ctx.project_id, "log", {
+                        "level": "warn",
+                        "message": f"疑似诱饵：同一题已判错 {wrong_n} 面不同值的旗（入口 {_host or '?'}）",
+                    }, run_id=ctx.run_id)
+                except Exception:
+                    pass
+            if wrong_n >= 6 and _host and not getattr(ctx, "_decoy_host_marked", None):
+                ctx._decoy_host_marked = _host
+                _decoy_line += (f"\n【诱饵服务】{_host} 上累计判错 {wrong_n} 面旗，已标成蜜罐/诱饵服务；"
+                                "别在这个入口上继续找旗，换面或换题。")
+                try:
+                    await gstore.upsert_node(
+                        ctx.project_id,
+                        NodeIn(key=f"honeypot:decoy:{_host}", type="honeypot",
+                               title=f"{_host} 疑似诱饵服务",
+                               detail=(f"同一入口累计 {wrong_n} 面不同值的旗被判错，"
+                                       "判为诱饵/假旗；在该入口上继续找旗的收益极低。"),
+                               severity="info",
+                               tags=["honeypot", "decoy", f"host:{_host}"]),
+                        run_id=ctx.run_id,
+                    )
+                except Exception:
+                    pass
             if wrong_n >= WRONG_FLAG_CAP:
                 # TSecBench 实测语义：错误提交满 20 次停本题
                 ctx.wrong_flag_cap_hit = True
@@ -2779,12 +2814,12 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                     pass
                 return _text(
                     f"平台判定该 flag 不正确。同一题不同错误值已达 {wrong_n} 个（上限 {WRONG_FLAG_CAP}），"
-                    "停本题：不要再交旗，把已还原结论写成 note 后结束。",
+                    "停本题：不要再交旗，把已还原结论写成 note 后结束。" + _decoy_line,
                     is_error=True,
                 )
             return _text(
                 f"平台判定该 flag 不正确（不同错误值 {wrong_n}/{WRONG_FLAG_CAP}）。"
-                "连续错误 flag 否证的是该次提交的值，不��整条利用链已死。",
+                "连续错误 flag 否证的是该次提交的值，不代表整条利用链已死。" + _decoy_line,
                 is_error=True,
             )
         ctx.flags_captured.append({"value": flag, "correct": True, "awarded": awarded, "flag_index": idx})
@@ -4035,7 +4070,9 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         _cfg = (ctx.project or {}).get("config") if isinstance(ctx.project, dict) else None
         if not hint_tool_removed(_cfg):
             tools.insert(7, request_hint)
-    return [_with_evidence_record(ctx, t) for t in tools]
+    by_name = {t._ctfagent_name: t for t in tools}
+    _submitter = by_name.get("report_flag")
+    return [_with_evidence_record(ctx, t, _submitter) for t in tools]
 
 
 # P73：这些工具的返回文本此前**完全不落 events**，而证据锚/旗闸门只认
@@ -4065,22 +4102,145 @@ def _content_text(out) -> str:
     return str(out or "")
 
 
-def _with_evidence_record(ctx, fn):
-    """把「工具输出」落一条 tool_result，供证据锚/旗闸门回查。
+def _append_tool_text(out, extra: str):
+    """把一段反馈追加到工具返回文本末尾（保持原有 dict 形状）。"""
+    if not extra:
+        return out
+    if isinstance(out, dict):
+        content = out.get("content")
+        if isinstance(content, list) and content:
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    item["text"] = item["text"] + extra
+                    return out
+        return {"content": [{"type": "text", "text": extra.lstrip("\n")}],
+                "is_error": bool(out.get("is_error"))}
+    return str(out or "") + extra
+
+
+# P74：这些工具的输出可以扫旗（提交权在代码手里）。
+FLAG_SCAN_TOOLS = frozenset({
+    "run_cmd", "http_request", "channel_request",
+    "read_file", "write_file", "edit_file", "interactive_session",
+    "fscan_run", "lan_sweep", "payload_probe",
+})
+
+_FLAG_AUTO_RE = None
+
+
+def _flag_auto_regex() -> "re.Pattern[str]":
+    """自动扫旗用的正则（可配；坏正则退回默认，不让它把工具调用打崩）。"""
+    global _FLAG_AUTO_RE
+    from ..config import settings
+
+    pat = str(getattr(settings, "flag_regex", "") or "").strip() or r"flag\{[^{}\s]{4,200}\}"
+    if _FLAG_AUTO_RE is None or getattr(_FLAG_AUTO_RE, "pattern", "") != pat:
+        try:
+            _FLAG_AUTO_RE = re.compile(pat)
+        except re.error:
+            _FLAG_AUTO_RE = re.compile(r"flag\{[^{}\s]{4,200}\}")
+    return _FLAG_AUTO_RE
+
+
+def _auto_flag_candidates(text: str, limit: int = 20) -> list[str]:
+    out: list[str] = []
+    try:
+        for m in _flag_auto_regex().finditer(str(text or "")):
+            v = m.group(0)
+            if v not in out:
+                out.append(v)
+            if len(out) >= limit:
+                break
+    except Exception:
+        return []
+    return out
+
+
+async def _auto_submit_flags(ctx, submitter, text: str) -> str:
+    """代码在工具输出上扫旗并直接提交（复用 `report_flag` 同一套闸门）。
+
+    动机（P74，抄 rui-ctf-agent）：旗的提交权不该在模型手里。模型可能没注意到、
+    或者注意到了却懒得调 `report_flag`；而"扫到就交 + 把判定回灌"是零成本的。
+    这里**不复制**闸门逻辑——直接把候选塞回 `report_flag`，所以去重、5 秒间隔、
+    证据闸门、判错记账、诱饵识别只有一份实现。
+
+    返回给模型看的反馈文本（可能为空）。旗之间平台有 5 秒间隔要求，所以来不及交的
+    先挂到 `ctx._auto_flag_pending`，下一次工具返回时接着交。
+    """
+    from ..config import settings as _st
+
+    if not bool(getattr(_st, "auto_scan_flags", True)):
+        return ""
+    if not objective_allows_flag(getattr(ctx, "objective", None)):
+        return ""
+    if not ((getattr(ctx, "benchmark", None) or {}).get("unique_code")):
+        return ""  # 非托管局（无平台）：不自动交
+    if submitter is None:
+        return ""
+    seen: set[str] = set(getattr(ctx, "_auto_flag_seen", None) or set())
+    captured = {str(x.get("value") or "").strip() for x in (getattr(ctx, "flags_captured", None) or [])}
+    pending: list[str] = list(getattr(ctx, "_auto_flag_pending", None) or [])
+    fresh = [c for c in _auto_flag_candidates(text) if c not in seen and c not in captured]
+    queue_now: list[str] = []
+    for c in pending + fresh:
+        if c in seen or c in captured or c in queue_now:
+            continue
+        queue_now.append(c)
+    if not queue_now:
+        return ""
+    # 平台纪律：多 flag 逐个交、两次至少间隔 5 秒。来不及的先排队（别丢）。
+    now = time.time()
+    last = float(getattr(ctx, "_last_flag_submit_at", 0.0) or 0.0)
+    if last and (now - last) < 5.0:
+        ctx._auto_flag_pending = queue_now
+        return (f"\n【旗·自动】工具输出里扫到 {len(queue_now)} 面旗，平台要求两次提交间隔 ≥5 秒，"
+                "已排队，下一次工具返回时继续提交。")
+    lines: list[str] = []
+    still_pending: list[str] = []
+    for c in queue_now:
+        if c in seen:
+            continue
+        try:
+            res = await submitter({"flag": c, "host": getattr(ctx, "active_host", "") or "",
+                                   "evidence": "代码自动扫描工具输出"})
+        except Exception as e:  # 闸门/平台异常都不能把工具调用打崩
+            still_pending.append(c)
+            lines.append(f"【旗·自动】{c[:60]} 提交异常（{type(e).__name__}），稍后重试。")
+            continue
+        msg = _content_text(res) if isinstance(res, dict) else str(res or "")
+        is_err = bool(res.get("is_error")) if isinstance(res, dict) else False
+        if "不足 5 秒" in msg:
+            still_pending.append(c)
+            continue
+        if is_err and ("提交失败" in msg or "异常" in msg):
+            still_pending.append(c)  # 平台抖动：留着下次再交
+            lines.append(f"【旗·自动】{c[:60]} → 提交未成功，已排队重试。")
+            continue
+        seen.add(c)
+        lines.append(f"【旗·自动】{c[:60]} → {msg.splitlines()[0][:160]}")
+    ctx._auto_flag_seen = seen
+    ctx._auto_flag_pending = still_pending
+    return ("\n" + "\n".join(lines)) if lines else ""
+
+
+def _with_evidence_record(ctx, fn, submitter=None):
+    """把「���具输出」落一条 tool_result，并在输出上自动扫旗提交。
 
     放在工具构造处（而不是 HTTP 桥接层）是因为：所有调用路径——
     Pi 经 /agent-tools、复核角色经 mcp_tool_map、测试直接调 handler——
     都从 `build_ctfagent_tools` 拿工具；包在这里就不会有漏网的通道。
     """
     name = str(getattr(fn, "_ctfagent_name", "") or "")
-    if name not in EVIDENCE_TOOLS:
+    record = name in EVIDENCE_TOOLS
+    scan = name in FLAG_SCAN_TOOLS and submitter is not None
+    if not record and not scan:
         return fn
 
     async def wrapper(args):
         out = await fn(args)
         try:
             text = _content_text(out)
-            if text:
+            if record and text:
                 await emit(ctx.project_id, "tool_result", {
                     "tool": name,
                     "stdout_preview": text[:20000],
@@ -4089,6 +4249,13 @@ def _with_evidence_record(ctx, fn):
                 }, run_id=getattr(ctx, "run_id", None))
         except Exception:
             pass
+        if scan:
+            try:
+                note = _content_text(out) and await _auto_submit_flags(ctx, submitter, _content_text(out))
+            except Exception:
+                note = ""
+            if note:
+                out = _append_tool_text(out, note)
         return out
 
     wrapper._ctfagent_name = name

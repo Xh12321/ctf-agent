@@ -197,14 +197,101 @@ def is_capacity_error(exc: BaseException) -> bool:
     return exc.code == "invalid_state" and ("max active" in msg or "最多" in (exc.message or ""))
 
 
+# ---- P74：平台错误语义分五类 -------------------------------------------------
+# 动机（rui-ctf-agent 0.6.1 的实测，docs/设计说明.md:110-113）：invalid_state 是
+# **通用的"状态冲突"**——启动接口用它表示"活跃题目到上限"，提示接口用它表示"已通关"，
+# 提交接口用它表示"这次提交撞状态"。它早年把 invalid_state 当"任务已结束"，
+# 结果一次提交撞上就收官：8 小时任务在 68 分钟停了、50 题只启动了 24 道。
+# 所以这里必须分类，并且规定：**只有"读题单"的连续 N 次 task_ended 才算整场结束**。
+PLATFORM_SLOT_FULL = "slot_full"
+PLATFORM_NOT_FOUND = "not_found"
+PLATFORM_TASK_ENDED = "task_ended"
+PLATFORM_TRANSIENT = "transient"
+PLATFORM_OTHER = "other"
+
+_NOT_FOUND_CODES = frozenset({
+    "challenge_not_found", "challenge_not_exists", "question_not_found",
+    "question_not_exists", "not_found", "not_exist", "not_exists",
+})
+_NOT_FOUND_WORDS = (
+    "不存在", "已下线", "已删除", "已移除", "被移除", "被删除", "未找到",
+    "does not exist", "not found", "no such", "removed", "deleted",
+)
+
+
+def _looks_like_missing_challenge(exc: "BenchmarkError") -> bool:
+    """题目级"没有这道题"：错码表 + 文案双判，但**排除 task_not_found**（那是整任务）。"""
+    if exc.code in ("task_not_found",):
+        return False
+    if exc.code in _NOT_FOUND_CODES:
+        return True
+    low = (exc.message or "").lower()
+    return any(w in low for w in _NOT_FOUND_WORDS)
+
+
+def classify_platform_error(exc: BaseException) -> str:
+    """把一个平台异常归到五类之一（不知道的一律 other）。"""
+    if not isinstance(exc, BenchmarkError):
+        return PLATFORM_OTHER
+    if is_capacity_error(exc):
+        return PLATFORM_SLOT_FULL
+    if _looks_like_missing_challenge(exc):
+        return PLATFORM_NOT_FOUND
+    if is_transient_platform_error(exc):
+        return PLATFORM_TRANSIENT
+    if is_environment_closed_error(exc):
+        return PLATFORM_TASK_ENDED
+    return PLATFORM_OTHER
+
+
 def is_environment_closed_error(exc: BaseException) -> bool:
-    """评测任务/环境已到期关停：应停测、停验，禁止 autopilot 重试。"""
+    """评测任务/环境已到期关停：应停测、停验，禁止 autopilot 重试。
+
+    注意：这里只回答"这条错误像不像任务结束"，**不决定要不要收场**。
+    是否收场由 `note_ended_signal()` 按连续次数判定（见下）。
+    """
     if not isinstance(exc, BenchmarkError) or is_capacity_error(exc):
+        return False
+    if _looks_like_missing_challenge(exc):
         return False
     blob = f"{exc.code} {exc.message}"
     if exc.code in ("task_not_found",) or (exc.status == 404 and "task_not_found" in blob.lower()):
         return True
     return bool(_CLOSED_RE.search(blob))
+
+
+# "任务结束"信号要连续这么多次才收场。进程内计数即可：重启后重新攒。
+_ENDED_STREAK: dict[str, int] = {}
+
+
+def ended_polls_required() -> int:
+    try:
+        return max(1, int(getattr(settings, "benchmark_ended_polls", 2) or 2))
+    except (TypeError, ValueError):
+        return 2
+
+
+def note_ended_signal(scope_id: str) -> bool:
+    """记一次"平台说任务结束"；连续够次数才返回 True（=该收场了）。
+
+    任何一次成功的平台调用都要 `note_platform_alive()` 清零，否则"两小时内
+    偶发两次状态冲突"也会被当成结束。
+    """
+    key = str(scope_id or "")
+    if not key:
+        return False
+    n = int(_ENDED_STREAK.get(key, 0)) + 1
+    _ENDED_STREAK[key] = n
+    return n >= ended_polls_required()
+
+
+def note_platform_alive(scope_id: str) -> None:
+    """平台正常应答了：清掉结束信号计数。"""
+    _ENDED_STREAK.pop(str(scope_id or ""), None)
+
+
+def ended_signal_count(scope_id: str) -> int:
+    return int(_ENDED_STREAK.get(str(scope_id or ""), 0))
 
 
 def is_transient_platform_error(exc: BaseException) -> bool:
@@ -590,6 +677,7 @@ async def import_challenges(project_id: str) -> dict:
         raise BenchmarkError("bad_project", "非 benchmark 项目")
     client = await _client_for_parent(parent)
     challenges = await client.list_challenges()
+    note_platform_alive(str(project_id or ""))
 
     existing = await db.fetchall("SELECT config FROM projects WHERE parent_id=?", (project_id,))
     have = set()
@@ -697,6 +785,7 @@ async def start_challenge(sub_project: dict, *, retries: int = 5) -> dict | None
             raise last_err
         return None
     assert res is not None
+    note_platform_alive(str(sub_project.get("parent_id") or sub_project.get("id") or ""))
     addrs = res.get("container_addr") or []
     bound = await _bind_container(sub_project, addrs)
     bound["reused"] = False
@@ -1096,16 +1185,24 @@ async def _fetch_hint_inner(sub_project: dict) -> dict:
             "error": "no_unique_code",
             "message": "本题未绑定评测 unique_code，没有平台提示接口。",
         }
+    scope = str(sub_project.get("parent_id") or sub_project.get("id") or "")
     try:
         res = await client.hint(uc)
     except BenchmarkError as e:
+        # P74：同 submit —— 提示接口的 invalid_state 在平台上表示"已通关"，不是任务结束。
         if is_environment_closed_error(e):
             try:
-                await mark_environment_closed(sub_project, f"hint:{e}"[:240])
-                await stop_sibling_runs(sub_project, except_id=sub_project.get("id"))
+                from .events import emit as _emit_ev
+
+                note_ended_signal(scope)
+                await _emit_ev(str(sub_project.get("id") or scope), "log", {
+                    "level": "warn",
+                    "message": f"取提示撞到平台状态错误（{e.code}），本次放弃提示，不收场。",
+                })
             except Exception:
                 pass
         return {"hint": None, "error": e.code, "message": e.message}
+    note_platform_alive(scope)
     if not isinstance(res, dict):
         res = {}
     hint = _hint_text(res)
@@ -1142,17 +1239,31 @@ async def submit_flag(sub_project: dict, flag: str) -> dict:
     client, uc = await _client_for_sub(sub_project)
     if not uc:
         return {"correct": None, "error": "no_unique_code"}
+    scope = str(sub_project.get("parent_id") or sub_project.get("id") or "")
     try:
         res = await client.submit(uc, flag)
     except BenchmarkError as e:
+        # P74：**提交失败绝不改环境状态**。旧代码在这里 mark_environment_closed() +
+        # stop_sibling_runs()，于是任何一次 409（平台把 invalid_state 当通用状态冲突：
+        # 已通关、已关闭、槽位满都可能是它）就把整场收掉——rui-ctf-agent 实测过一次
+        # 8 小时任务因此在 68 分钟收官。现在只记一个"像任务结束"的信号，由读题单判定。
         if is_environment_closed_error(e):
             try:
-                await mark_environment_closed(sub_project, f"submit:{e}"[:240])
-                await stop_sibling_runs(sub_project, except_id=sub_project.get("id"))
+                from .events import emit as _emit_ev
+
+                _hit = note_ended_signal(scope)
+                await _emit_ev(str(sub_project.get("id") or scope), "log", {
+                    "level": "warn",
+                    "message": (
+                        f"提交旗撞到平台状态错误（{e.code}），这面旗先留着稍后重交；"
+                        + ("已连续两次，疑似任务真的结束。" if _hit else "一次不算结束，暂不收场。")
+                    ),
+                })
             except Exception:
                 pass
         return {"correct": False, "error": e.code, "message": e.message,
                 "duplicate": e.code == "duplicate"}
+    note_platform_alive(scope)
     cache = {
         key: res[key]
         for key in ("cumulative_score", "correct_flag_count")
@@ -1621,7 +1732,7 @@ def pick_zero_flag_rotate(
 
 
 async def _running_elapsed_sec(project_ids: list[str]) -> dict[str, float]:
-    """当前 running run 已持续的秒数（按 MAX(started_at)）。缺 run 行视为 0。"""
+    """当前 running run 已持续的��数（按 MAX(started_at)）。缺 run 行视为 0。"""
     if not project_ids:
         return {}
     now_ts = now()

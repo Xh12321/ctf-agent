@@ -291,6 +291,14 @@ class Settings(BaseSettings):
     benchmark_max_multiflag_concurrent: int = 1
     # 只打这些 unique_code（逗号分隔）。空=全量。托管分阶段冒烟用，不写死题号。
     benchmark_focus_codes: str = ""
+    # P74：平台报「任务结束」的确认次数。旧行为是 1（一次就收场）——rui-ctf-agent 的
+    # 实测教训：invalid_state 是**通用的状态冲突**（启动=槽位满、提示=已通关、提交=冲突），
+    # 一次就收官会让一场 8 小时的任务在 68 分钟停掉。2 = 连续两次读题单都报结束才收场。
+    benchmark_ended_polls: int = 2
+    # P74：代码在工具输出上自动扫旗并直接提交，不等模型主动 report_flag。
+    auto_scan_flags: bool = True
+    # 自动扫旗用的正则（默认只认 flag{...}；换比赛格式时改这里，不用改代码）。
+    flag_regex: str = r"flag\{[^{}\s]{4,200}\}"
 
     @field_validator("admin_password_reset", "force_https", mode="before")
     @classmethod
