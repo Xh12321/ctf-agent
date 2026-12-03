@@ -1629,7 +1629,7 @@ def build_subagents(objective: str = "getshell", *, raw_capability: bool = False
         "**add_node / report_finding 必须带证据**（detail 写命令+关键输出，或填 evidence 字段），"
         "没有证据的结论不进攻击图；"
         "**卡住/没思路时用 `kb_search` 查本机知识库**（1049 篇实战 writeup + 手册 + 战术卡），"
-        "别凭记忆硬猜；",
+        "别凭记忆硬猜；"
         "**判断 payload 是否生效用 `payload_probe`**（同 URL 打基线+各 payload，比响应差异），"
         "别靠猜、别堆同族变体；"
         "侦察类结论用 `intel_share` 回传黑板（claim + evidence + confidence），"
