@@ -2949,6 +2949,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 untested_brief = ""
             agent.ctx.intent_closed = False
             _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
+            _handoff_text = await _handoff_note(project_id, rid, turn)
             instruction = _build_instruction(
                 turn, target, graph, open_intents, steering, objective,
                 assigned=assigned, brief=brief, postex_phase=agent.ctx.postex_phase,
@@ -2963,6 +2964,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 flag_progress=_flag_progress(project, agent),
                 flag_closure=_flag_closure(project, agent, graph),
                 coverage=(_coverage(project, agent, graph, turn)
+                         + (("\n" + _handoff_text) if _handoff_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
@@ -3087,6 +3089,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 worker_instruction = ""
                 worker_view = "worker"
                 _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
+                _handoff_text = await _handoff_note(project_id, rid, turn)
                 try:
                     worker_instruction = _build_instruction(
                         turn, target, graph, open_intents, steering, objective,
@@ -3104,6 +3107,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         flag_progress=_flag_progress(project, agent),
                         flag_closure=_flag_closure(project, agent, graph),
                         coverage=(_coverage(project, agent, graph, turn)
+                         + (("\n" + _handoff_text) if _handoff_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
@@ -4070,6 +4074,26 @@ def _kb_nudge(agent, graph: dict | None, turn: int) -> str:
         return ""
 
 
+async def _handoff_note(project_id: str, rid: str, turn: int) -> str:
+    """上一片交接（P75）。只在第 1~2 回合注入：长跑时反复灌旧现场是纯噪声。"""
+    try:
+        from ..handoff import note_for_instruction
+
+        text = await note_for_instruction(project_id, rid, turn=turn)
+        if text:
+            # 留下痕迹：否则"交接注入过没有"只能靠猜（P72 的教训）。
+            try:
+                await emit(project_id, "log", {
+                    "level": "info",
+                    "message": f"已注入上一片交接（{len(text)} 字符），本片按它恢复现场",
+                }, run_id=rid or None)
+            except Exception:
+                pass
+        return text
+    except Exception:
+        return ""
+
+
 async def _kb_nudge_logged(project_id: str, agent, graph: dict | None, turn: int) -> str:
     """`_kb_nudge` + 事件留痕。
 
@@ -4177,7 +4201,7 @@ async def _unsubmitted_flag_note(project: dict | None, agent) -> str:
 
 
 async def _flag_candidate_note(project: dict | None, agent) -> str:
-    """工具输出里已经有 flag 候选但还没交：直接提醒，别等总结。
+    """工具输出里已经有 flag 候选但还没交：直接提醒，别等总��。
 
     实测（2026-12-01）：reverse 工人已把 flag 还原出来，但从者没来得及应用/提交，
     题就被让槽了。这里在回合指令里点名候选，降低"算出来没交"的浪费。

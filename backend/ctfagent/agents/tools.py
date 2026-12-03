@@ -2663,6 +2663,33 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         )
 
     @tool(
+        "write_handoff",
+        "在被让槽/收工前写一份交接，下一片会带着它开工。四段：现状、恢复步骤"
+        "（怎么回到同一位置）、下一步、死路。不写也没关系——代码会按工具轨迹自动生成。",
+        {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "交接正文：现状 / 恢复步骤 / 下一步 / 死路",
+                },
+            },
+            "required": ["text"],
+        },
+    )
+    async def write_handoff(args: dict) -> dict:
+        text = str((args or {}).get("text") or "").strip()
+        if len(text) < 20:
+            return _text("交接太短：至少写清「现状」和「恢复步骤」（怎么回到同一位置）。",
+                         is_error=True)
+        try:
+            await emit(ctx.project_id, "handoff",
+                       {"text": text[:4000], "run_id": ctx.run_id}, run_id=ctx.run_id)
+        except Exception as e:
+            return _text(f"交接保存失败：{e}", is_error=True)
+        return _text("交接已记录；下一片开工时会先读它（代码另会按事件补一份轨迹清单）。")
+
+    @tool(
         "report_flag",
         "当你拿到目标 flag（形如 flag{...} 或题目要求的答案）时调用。多 flag 题请逐个上报。",
         {
@@ -4061,6 +4088,8 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         note_scan_coverage, lease_workspace, coverage_mark,
         # P67-M2 黑板情报总线 / P67-F3 payload 差异评估 / P69 知识库检索
         intel_share, intel_read, payload_probe, kb_search,
+        # P75 交接（下一片靠它恢复现场）
+        write_handoff,
     ]
     # P44：内网工具按局面门控（托管 run-54863 的「媒体内容平台」退化就是被内网工具带偏）
     if _allow["scan"]:
@@ -4158,6 +4187,27 @@ def _auto_flag_candidates(text: str, limit: int = 20) -> list[str]:
     return out
 
 
+# 读"我们自己的东西"不算证据：台账/简报/系统提示/落盘回读/知识卡/技能文档。
+# 实测（2026-12-04 mock 端到端）：模型 read_file 回读自己早先落的 raw-*.txt，
+# 里面是它自己写的示例旗，自动提交就把它当真旗交了。rui 的做法同理——
+# 旗只从"靶场真实返回"上扫，不从自己的笔记里扫。
+_INTERNAL_ARTIFACT_RE = re.compile(
+    r"(?:FINDINGS|BRIEF)\.md|\.pi-system|blackboard|campaign|ledger|"
+    r"/raw/raw-|raw-[0-9a-f]{6,}\.txt|/playbooks/|\.agents/skills|_shims",
+    re.I,
+)
+
+
+async def _flag_accepted_elsewhere(value: str) -> bool:
+    """这面旗是不是已经在**别的题**上被接受过（跨题台账串味的护栏）。"""
+    try:
+        row = await db.fetchone(
+            "SELECT 1 AS ok FROM flags WHERE value=? AND correct=1 LIMIT 1", (value,))
+        return bool(row)
+    except Exception:
+        return False
+
+
 def _args_blob(args) -> str:
     """把工具入参拼成一段文本，用来判断旗是不是模型自己 echo 出来的。"""
     try:
@@ -4197,6 +4247,8 @@ async def _auto_submit_flags(ctx, submitter, text: str, args=None) -> str:
     # 代码当成真旗交上去，等于把"编旗"从模型手里搬到了代码手里。rui 的做法是
     # provenance=call_input 不交、之后真出现在返回里再升级；这里简化为"入参有就不交"。
     typed = _args_blob(args)
+    if _INTERNAL_ARTIFACT_RE.search(typed):
+        return ""  # 读自己的台账/落盘/知识卡不算证据
     fresh = [c for c in _auto_flag_candidates(text)
              if c not in seen and c not in captured and c not in typed]
     queue_now: list[str] = []
@@ -4217,6 +4269,10 @@ async def _auto_submit_flags(ctx, submitter, text: str, args=None) -> str:
     still_pending: list[str] = []
     for c in queue_now:
         if c in seen:
+            continue
+        if await _flag_accepted_elsewhere(c):
+            seen.add(c)
+            lines.append(f"【旗·自动】{c[:60]} → 这面旗在别的题上已经验过（跨题串味），本题不再重交")
             continue
         try:
             res = await submitter({"flag": c, "host": getattr(ctx, "active_host", "") or "",
@@ -4431,4 +4487,6 @@ def tool_names(objective: str | None = None, *, project_cfg: dict | None = None,
     names.append("payload_probe")
     # P69：知识库检索（主动查，而不是只能被动注入）
     names.append("kb_search")
+    # P75：交接（模型可主动写；不写由代码按事件轨迹自动生成）
+    names.append("write_handoff")
     return names

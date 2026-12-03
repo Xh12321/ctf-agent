@@ -292,3 +292,33 @@ def test_auto_submit_skips_values_the_model_typed_in_args(tmpdb, tmp_path):
     # 同一面旗真出现在返回里（且不在入参里）时才交
     _run(T._auto_submit_flags(ctx, sub, "server says flag{real-from-body}", {"command": "curl /"}))
     assert [c["flag"] for c in sub.calls] == ["flag{real-from-body}"]
+
+
+def test_auto_submit_skips_reading_our_own_artifacts(tmpdb, tmp_path):
+    """读自己的台账/落盘回读/系统提示不算证据（实测：模型回读自己落的 raw-*.txt，
+    里面的示例旗被自动提交当真旗交了）。"""
+    ctx = _ctx(tmp_path)
+    sub = _Submitter()
+    for args in (
+        {"command": "cat FINDINGS.md"},
+        {"command": "sed -n '1,40p' raw/raw-3cb6a351.txt"},
+        {"path": "/opt/ctf-agent/backend/data/workspaces/p_1/raw/raw-ab12cd34.txt"},
+        {"command": "cat .pi-system-lead.txt"},
+        {"command": "grep flag /opt/ctf-agent/playbooks/cards/*.md"},
+    ):
+        out = _run(T._auto_submit_flags(ctx, sub, "hint: flag{from_own_notes}", args))
+        assert out == "", args
+    assert sub.calls == [], sub.calls
+
+
+def test_auto_submit_skips_flag_already_accepted_elsewhere(tmpdb, tmp_path):
+    """同一面旗在别的题上已经验过，本题不再重交（跨题台账/邻题串味护栏）。"""
+    ctx = _ctx(tmp_path)
+    _run(tmpdb.execute(
+        "INSERT INTO flags(id, project_id, unique_code, flag_index, value, submitted,"
+        " correct, awarded, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        ("fl_x", "p_other", "mk-other", 1, "flag{shared-flag}", 1, 1, 200.0, 1.0)))
+    sub = _Submitter()
+    note = _run(T._auto_submit_flags(ctx, sub, "server: flag{shared-flag}"))
+    assert sub.calls == [], "别的题已验过的旗不该在这题重交"
+    assert "跨题串味" in note
