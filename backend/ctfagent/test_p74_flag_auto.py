@@ -57,9 +57,13 @@ def _close_loop_at_end():
 def tmpdb(tmp_path, monkeypatch):
     d = db_mod.Database(str(tmp_path / "t.db"))
     _run(d.connect())
-    orig = db_mod.db
+    # 注意：不能只挑 `db is db_mod.db` 的模块——前一个测试文件可能在 fixture 生效
+    # 期间才 import 某个模块，于是它把**当时的临时库**绑死了；按类型替换才不漏。
     for name, mod in list(sys.modules.items()):
-        if name.startswith("backend.ctfagent") and getattr(mod, "db", None) is orig:
+        if not name.startswith("backend.ctfagent"):
+            continue
+        cur = getattr(mod, "db", None)
+        if isinstance(cur, db_mod.Database) and cur is not d:
             monkeypatch.setattr(mod, "db", d, raising=False)
     yield d
     _run(d.close())
@@ -113,6 +117,7 @@ def test_auto_submits_flag_found_in_output(tmpdb, tmp_path):
     sub = _Submitter()
     note = _run(T._auto_submit_flags(ctx, sub, "HTTP/1.1 200\nflag{easy-0001}\n"))
     assert [c["flag"] for c in sub.calls] == ["flag{easy-0001}"]
+    assert sub.calls[0].get("auto") is True, "自动扫旗要能被统计出来（事件里 auto=true）"
     assert "【旗·自动】" in note and "flag{easy-0001}" in note
     assert "flag{easy-0001}" in ctx._auto_flag_seen
 
@@ -270,3 +275,20 @@ def test_correct_flag_feedback(tmpdb, tmp_path, monkeypatch):
     res = _submit_one(tools, ctx, "flag{right-0001}", tmpdb)
     text = res["content"][0]["text"]
     assert ("得分" in text) or ("已齐" in text), text
+
+
+def test_auto_submit_skips_values_the_model_typed_in_args(tmpdb, tmp_path):
+    """只出现在命令入参里的值不交：`echo flag{fake}` 不能被代码当成真旗。
+
+    这条对齐 rui-ctf-agent 的 provenance 分级（flags.py:74-88）：证据必须来自
+    工具**输出**；模型自己敲进去的串只能算"输入"，之后真出现在返回里才升级。
+    没有这道闸，自动提交会把"编旗"从模型手里搬到代码手里。
+    """
+    ctx = _ctx(tmp_path)
+    sub = _Submitter()
+    text = "flag{fake-in-args}   <- 命令回显\n其他输出\n"
+    note = _run(T._auto_submit_flags(ctx, sub, text, {"command": "echo flag{fake-in-args}"}))
+    assert sub.calls == [], note
+    # 同一面旗真出现在返回里（且不在入参里）时才交
+    _run(T._auto_submit_flags(ctx, sub, "server says flag{real-from-body}", {"command": "curl /"}))
+    assert [c["flag"] for c in sub.calls] == ["flag{real-from-body}"]

@@ -29,20 +29,45 @@ from backend.ctfagent.benchmark import BenchmarkError  # noqa: E402
 PID = "p74_sem"
 
 
+# 全程共用一个事件循环：aiosqlite 的连接绑在创建它的事件循环上，每个断言各起一个
+# asyncio.run 会让它的工作线程回调到已关闭的循环（表现：测试绿但结尾挂住，
+# 或者 emit 静默失败）。同目录 test_p74_flag_auto.py 有同样的处理。
+_LOOP = None
+
+
+def _run(coro):
+    global _LOOP
+    if _LOOP is None or _LOOP.is_closed():
+        _LOOP = asyncio.new_event_loop()
+    return _LOOP.run_until_complete(coro)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _close_loop_at_end():
+    yield
+    global _LOOP
+    if _LOOP is not None and not _LOOP.is_closed():
+        _LOOP.close()
+
+
 @pytest.fixture()
 def tmpdb(tmp_path, monkeypatch):
     d = db_mod.Database(str(tmp_path / "t.db"))
-    asyncio.run(d.connect())
-    orig = db_mod.db
+    _run(d.connect())
+    # 注意：不能只挑 `db is db_mod.db` 的模块——前一个测试文件可能在 fixture 生效
+    # 期间才 import 某个模块，于是它把**当时的临时库**绑死了；按类型替换才不漏。
     for name, mod in list(sys.modules.items()):
-        if name.startswith("backend.ctfagent") and getattr(mod, "db", None) is orig:
+        if not name.startswith("backend.ctfagent"):
+            continue
+        cur = getattr(mod, "db", None)
+        if isinstance(cur, db_mod.Database) and cur is not d:
             monkeypatch.setattr(mod, "db", d, raising=False)
     yield d
-    asyncio.run(d.close())
+    _run(d.close())
 
 
 def _project(tmpdb, pid: str = PID, *, config: dict | None = None, parent_id=None) -> None:
-    asyncio.run(tmpdb.execute(
+    _run(tmpdb.execute(
         "INSERT INTO projects(id, name, kind, target, ports, scope, config, status, parent_id,"
         " created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         (pid, pid, "single", None, None, "{}", json.dumps(config or {}),
@@ -51,7 +76,7 @@ def _project(tmpdb, pid: str = PID, *, config: dict | None = None, parent_id=Non
 
 
 def _cfg(tmpdb, pid: str = PID) -> dict:
-    row = asyncio.run(tmpdb.fetchone("SELECT config FROM projects WHERE id=?", (pid,)))
+    row = _run(tmpdb.fetchone("SELECT config FROM projects WHERE id=?", (pid,)))
     return json.loads((row or {})["config"] or "{}") if row else {}
 
 
@@ -157,7 +182,7 @@ def test_submit_invalid_state_does_not_close_env(tmpdb, monkeypatch):
 
     _project(tmpdb)
     _patch_client(monkeypatch, _Client(exc=_err("invalid_state", "task already finished")))
-    res = asyncio.run(bm.submit_flag(
+    res = _run(bm.submit_flag(
         {"id": PID, "parent_id": None, "config": {"benchmark": {"unique_code": "mk-1"}}},
         "flag{x-1}"))
     assert res.get("error") == "invalid_state"
@@ -171,10 +196,10 @@ def test_submit_success_resets_streak(tmpdb, monkeypatch):
     _project(tmpdb)
     _patch_client(monkeypatch, _Client(exc=_err("invalid_state", "task already finished")))
     sub = {"id": PID, "parent_id": None, "config": {"benchmark": {"unique_code": "mk-1"}}}
-    asyncio.run(bm.submit_flag(sub, "flag{x-1}"))
+    _run(bm.submit_flag(sub, "flag{x-1}"))
     assert bm.ended_signal_count(PID) == 1
     _patch_client(monkeypatch, _Client(res={"correct": True, "awarded": 100}))
-    asyncio.run(bm.submit_flag(sub, "flag{x-2}"))
+    _run(bm.submit_flag(sub, "flag{x-2}"))
     assert bm.ended_signal_count(PID) == 0, "平台正常应答后结束计数必须清零"
 
 
@@ -183,7 +208,7 @@ def test_hint_invalid_state_does_not_close_env(tmpdb, monkeypatch):
 
     _project(tmpdb)
     _patch_client(monkeypatch, _Client(exc=_err("invalid_state", "already finished")))
-    res = asyncio.run(bm.fetch_hint(
+    res = _run(bm.fetch_hint(
         {"id": PID, "parent_id": None, "config": {"benchmark": {"unique_code": "mk-1"}}}))
     assert res.get("error") == "invalid_state"
     assert not _cfg(tmpdb).get("env_closed"), "取提示失败不该停整场（平台上这常表示已通关）"
@@ -224,10 +249,10 @@ def test_abort_run_only_halts_on_second_signal(tmpdb, monkeypatch):
     monkeypatch.setattr(loop_mod, "emit", _fake_emit)
     project = {"id": PID, "parent_id": "p74_parent", "config": {}}
     err = _err("invalid_state", "task task_x already finished")
-    assert asyncio.run(loop_mod._abort_run_on_platform_error(
+    assert _run(loop_mod._abort_run_on_platform_error(
         err, project=project, project_id=PID, rid="r1")) is True
     assert halted == [], "第一次结束信号就把整场 halt 了"
     assert statuses[-1].get("reason") == "platform_suspect"
-    assert asyncio.run(loop_mod._abort_run_on_platform_error(
+    assert _run(loop_mod._abort_run_on_platform_error(
         err, project=project, project_id=PID, rid="r2")) is True
     assert len(halted) == 1 and "env_closed" in halted[0]

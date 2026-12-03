@@ -28,13 +28,34 @@ from backend.ctfagent import db as db_mod  # noqa: E402
 PID = "p73_attach"
 
 
+# 全程共用一个事件循环：aiosqlite 的连接绑在创建它的事件循环上，每个断言各起一个
+# asyncio.run 会让它的工作线程回调到已关闭的循环（表现：测试绿但结尾挂住，
+# 或者 emit 静默失败）。同目录 test_p74_flag_auto.py 有同样的处理。
+_LOOP = None
+
+
+def _run(coro):
+    global _LOOP
+    if _LOOP is None or _LOOP.is_closed():
+        _LOOP = asyncio.new_event_loop()
+    return _LOOP.run_until_complete(coro)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _close_loop_at_end():
+    yield
+    global _LOOP
+    if _LOOP is not None and not _LOOP.is_closed():
+        _LOOP.close()
+
+
 @pytest.fixture()
 def tmpdb(tmp_path, monkeypatch):
     d = db_mod.Database(str(tmp_path / "t.db"))
-    asyncio.run(d.connect())
+    _run(d.connect())
     _rebind_db(monkeypatch, d)
     yield d
-    asyncio.run(d.close())
+    _run(d.close())
 
 
 def _rebind_db(monkeypatch, d) -> None:
@@ -45,15 +66,20 @@ def _rebind_db(monkeypatch, d) -> None:
     于是「测试单独跑绿、全量跑红」这种诡异失败就来了（真踩过）。
     """
     orig = db_mod.db
+    del orig
     for name, mod in list(sys.modules.items()):
         if not name.startswith("backend.ctfagent"):
             continue
-        if getattr(mod, "db", None) is orig:
+        # 不能只挑 `db is db_mod.db` 的模块：前一个测试文件可能在它自己的 fixture
+        # 生效期间才 import 某个模块，那个模块就把**当时的临时库**绑死了；
+        # 按类型替换才不漏（否则 emit 静默写到已关闭的库，测试莫名其妙变红）。
+        cur = getattr(mod, "db", None)
+        if isinstance(cur, db_mod.Database) and cur is not d:
             monkeypatch.setattr(mod, "db", d, raising=False)
 
 
 def _project(tmpdb) -> None:
-    asyncio.run(tmpdb.execute(
+    _run(tmpdb.execute(
         "INSERT INTO projects(id, name, kind, target, ports, scope, config, status, created_at, updated_at)"
         " VALUES(?,?,?,?,?,?,?,?,?,?)",
         (PID, "mk-attach", "single", None, None, "{}",
@@ -62,7 +88,7 @@ def _project(tmpdb) -> None:
 
 
 def _logs(tmpdb) -> list[str]:
-    rows = asyncio.run(tmpdb.fetchall(
+    rows = _run(tmpdb.fetchall(
         "SELECT payload FROM events WHERE project_id=? AND type='log'", (PID,)))
     out = []
     for r in rows or []:
@@ -74,7 +100,7 @@ def _logs(tmpdb) -> list[str]:
 
 
 def _desc(tmpdb) -> str:
-    row = asyncio.run(tmpdb.fetchone("SELECT config FROM projects WHERE id=?", (PID,)))
+    row = _run(tmpdb.fetchone("SELECT config FROM projects WHERE id=?", (PID,)))
     return str((json.loads((row or {})["config"] or "{}")).get("description") or "")
 
 
@@ -82,7 +108,7 @@ def test_warn_when_no_attachments(tmpdb):
     from backend.ctfagent.benchmark import _warn_no_attachments
 
     _project(tmpdb)
-    asyncio.run(_warn_no_attachments({"id": PID}))
+    _run(_warn_no_attachments({"id": PID}))
     msgs = _logs(tmpdb)
     assert any("没有下发任何附件" in m for m in msgs), msgs
     assert "警告" in _desc(tmpdb)
@@ -92,9 +118,9 @@ def test_warn_is_idempotent(tmpdb):
     from backend.ctfagent.benchmark import _warn_no_attachments
 
     _project(tmpdb)
-    asyncio.run(_warn_no_attachments({"id": PID}))
+    _run(_warn_no_attachments({"id": PID}))
     first = _desc(tmpdb)
-    asyncio.run(_warn_no_attachments({"id": PID}))
+    _run(_warn_no_attachments({"id": PID}))
     assert _desc(tmpdb) == first, "重复 restart 不该把警告重复追加到描述里"
 
 

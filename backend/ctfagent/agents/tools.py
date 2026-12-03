@@ -2766,7 +2766,8 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             )
         if not correct:
             await emit(ctx.project_id, "flag",
-                       {"value": flag[:120], "correct": False, "awarded": 0, "flag_index": idx},
+                       {"value": flag[:120], "correct": False, "awarded": 0, "flag_index": idx,
+                        "auto": bool((args or {}).get("auto"))},
                        run_id=ctx.run_id)
             wrong_n = await _count_wrong_flags(ctx.project_id)
             # P74：诱饵识别（抄 rui-ctf-agent 的 tally 做法）。
@@ -2874,6 +2875,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         await emit(ctx.project_id, "flag",
                    {"value": flag[:120], "correct": True, "awarded": awarded, "flag_index": idx,
                     "host": host, "node_key": (args.get("node_key") or "").strip(),
+                    "auto": bool((args or {}).get("auto")),
                     "progress": f"{ctx.flags_correct}/{ctx.flags_needed}"}, run_id=ctx.run_id)
         cfg = (ctx.project or {}).get("config") or {}
         full = ctf_full_score(
@@ -4156,7 +4158,18 @@ def _auto_flag_candidates(text: str, limit: int = 20) -> list[str]:
     return out
 
 
-async def _auto_submit_flags(ctx, submitter, text: str) -> str:
+def _args_blob(args) -> str:
+    """把工具入参拼成一段文本，用来判断旗是不是模型自己 echo 出来的。"""
+    try:
+        if isinstance(args, dict):
+            return " ".join(str(v) for v in args.values()
+                            if isinstance(v, (str, int, float)) and str(v))
+        return str(args or "")
+    except Exception:
+        return ""
+
+
+async def _auto_submit_flags(ctx, submitter, text: str, args=None) -> str:
     """代码在工具输出上扫旗并直接提交（复用 `report_flag` 同一套闸门）。
 
     动机（P74，抄 rui-ctf-agent）：旗的提交权不该在模型手里。模型可能没注意到、
@@ -4180,7 +4193,12 @@ async def _auto_submit_flags(ctx, submitter, text: str) -> str:
     seen: set[str] = set(getattr(ctx, "_auto_flag_seen", None) or set())
     captured = {str(x.get("value") or "").strip() for x in (getattr(ctx, "flags_captured", None) or [])}
     pending: list[str] = list(getattr(ctx, "_auto_flag_pending", None) or [])
-    fresh = [c for c in _auto_flag_candidates(text) if c not in seen and c not in captured]
+    # 只出现在命令入参里的值（模型自己 echo 的）不交 —— 否则 `echo flag{fake}` 会被
+    # 代码当成真旗交上去，等于把"编旗"从模型手里搬到了代码手里。rui 的做法是
+    # provenance=call_input 不交、之后真出现在返回里再升级；这里简化为"入参有就不交"。
+    typed = _args_blob(args)
+    fresh = [c for c in _auto_flag_candidates(text)
+             if c not in seen and c not in captured and c not in typed]
     queue_now: list[str] = []
     for c in pending + fresh:
         if c in seen or c in captured or c in queue_now:
@@ -4202,7 +4220,7 @@ async def _auto_submit_flags(ctx, submitter, text: str) -> str:
             continue
         try:
             res = await submitter({"flag": c, "host": getattr(ctx, "active_host", "") or "",
-                                   "evidence": "代码自动扫描工具输出"})
+                                   "auto": True, "evidence": "代码自动扫描工具输出"})
         except Exception as e:  # 闸门/平台异常都不能把工具调用打崩
             still_pending.append(c)
             lines.append(f"【旗·自动】{c[:60]} 提交异常（{type(e).__name__}），稍后重试。")
@@ -4238,6 +4256,14 @@ def _with_evidence_record(ctx, fn, submitter=None):
 
     async def wrapper(args):
         out = await fn(args)
+        if scan:
+            try:
+                _t = _content_text(out)
+                note = (await _auto_submit_flags(ctx, submitter, _t, args)) if _t else ""
+            except Exception:
+                note = ""
+            if note:
+                out = _append_tool_text(out, note)
         try:
             text = _content_text(out)
             if record and text:
@@ -4249,13 +4275,6 @@ def _with_evidence_record(ctx, fn, submitter=None):
                 }, run_id=getattr(ctx, "run_id", None))
         except Exception:
             pass
-        if scan:
-            try:
-                note = _content_text(out) and await _auto_submit_flags(ctx, submitter, _content_text(out))
-            except Exception:
-                note = ""
-            if note:
-                out = _append_tool_text(out, note)
         return out
 
     wrapper._ctfagent_name = name
