@@ -210,6 +210,9 @@ async def _tool_output_blob(ctx, *, limit_events: int = 120) -> str:
             v = p.get(k)
             if isinstance(v, str) and v:
                 parts.append(v)
+        _hits = p.get("flag_hits")
+        if isinstance(_hits, list):
+            parts.extend(str(x) for x in _hits if x)
     # 原始输出文件
     try:
         import os as _os
@@ -225,6 +228,29 @@ async def _tool_output_blob(ctx, *, limit_events: int = 120) -> str:
     except Exception:
         pass
     return "\n".join(parts)
+
+
+_FLAG_LIKE_RE = re.compile(r"[A-Za-z0-9_]{2,16}\{[ -~]{4,200}?\}")
+
+
+def flag_hits(text: str, limit: int = 40) -> list[str]:
+    """从工具输出里挑出"像 flag 的串"。
+
+    为什么要单独的字段（P73）：证据锚/旗闸门只认「工具输出里出现过」，但桥接层
+    落 events 时对超长输出会截断；旗在 20KB 之后就可能被截掉，于是真旗被闸门误拒。
+    把候选串单独存一份（每条都短），截断就不再影响判定。
+    """
+    out: list[str] = []
+    try:
+        for m in _FLAG_LIKE_RE.finditer(str(text or "")):
+            s = m.group(0)
+            if s not in out:
+                out.append(s)
+            if len(out) >= int(limit or 40):
+                break
+    except Exception:
+        return []
+    return out
 
 
 async def _evidence_anchored(ctx, evidence: str) -> bool:
@@ -362,8 +388,10 @@ async def _flag_already_rejected(project_id: str, flag: str) -> bool:
             continue
         if p.get("error"):
             continue
-        if not bool(p.get("correct")):
-            return True
+        # rows 已按 id DESC，这里遇到的第一条就是这个值**最新**的判定；
+        # 只看它。（旧实现继续往前翻，会把"后来改判成功"的值仍判成错误，
+        # 于是同一面旗再也交不上去。）
+        return not bool(p.get("correct"))
     return False
 
 
@@ -897,7 +925,7 @@ def _oos_hint(hosts: list[str]) -> str:
 
 
 def _out_of_scope_hosts(ctx: AgentContext, *texts: str) -> list[str]:
-    """当前入口以外的私网 IP，以及作业对象注册域以外的公网 FQDN，视为越界。
+    """当前入口���外的私网 IP，以及作业对象注册域以外的公网 FQDN，视为越界。
 
     网段标识（末段为 0）不当主机。节点检查应只传 key/host 标签，避免 init.sql 诱饵 IP 拦掉已扩容资产。
     """
@@ -1741,9 +1769,13 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             _explore_note = ""
         res = await ctx.http(url, method=method, headers=headers, data=data)
         _cached = bool(res.get("cached"))
+        _body = str(res.get("body") or res.get("text") or "")
         await emit(ctx.project_id, "tool_result", {
             "tool": "http_request", "url": url, "status": res.get("status"),
             "error": res.get("error"), "cached_http": _cached,
+            # P73：响应体也要进证据语料。此前只记 url/status，旗闸门只能靠
+            # outsum 落盘的 raw 文件兜底；一旦没落盘（缓存命中/大响应）真旗会被误拒。
+            "body": _body[:4000], "flag_hits": flag_hits(_body),
         }, run_id=ctx.run_id)
         if res.get("blocked"):
             return _text(res["error"], is_error=True)
@@ -4003,7 +4035,66 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         _cfg = (ctx.project or {}).get("config") if isinstance(ctx.project, dict) else None
         if not hint_tool_removed(_cfg):
             tools.insert(7, request_hint)
-    return tools
+    return [_with_evidence_record(ctx, t) for t in tools]
+
+
+# P73：这些工具的返回文本此前**完全不落 events**，而证据锚/旗闸门只认
+# 「工具输出里出现过」。后果：用 read_file 从附件里读到的真旗、用
+# interactive_session 在 gdb/nc 里回显的旗，都会被闸门当成"模型编的"拒掉。
+# 实测（2026-12-03 本地验证矩阵）：read_file 返回里有 flag{...}，events 是空的。
+# run_cmd / http_request / channel_request 自己会 emit，不在这里重复包。
+EVIDENCE_TOOLS = frozenset({
+    "read_file", "write_file", "edit_file", "interactive_session",
+    "fscan_run", "lan_sweep", "payload_probe", "kb_search",
+})
+
+
+def _content_text(out) -> str:
+    """从工具返回值里取回给模型看的文本。"""
+    if isinstance(out, dict):
+        content = out.get("content")
+        if isinstance(content, list):
+            return "\n".join(
+                str(c.get("text") or "") for c in content if isinstance(c, dict)
+            )
+        for k in ("text", "stdout", "output"):
+            v = out.get(k)
+            if isinstance(v, str):
+                return v
+        return ""
+    return str(out or "")
+
+
+def _with_evidence_record(ctx, fn):
+    """把「工具输出」落一条 tool_result，供证据锚/旗闸门回查。
+
+    放在工具构造处（而不是 HTTP 桥接层）是因为：所有调用路径——
+    Pi 经 /agent-tools、复核角色经 mcp_tool_map、测试直接调 handler——
+    都从 `build_ctfagent_tools` 拿工具；包在这里就不会有漏网的通道。
+    """
+    name = str(getattr(fn, "_ctfagent_name", "") or "")
+    if name not in EVIDENCE_TOOLS:
+        return fn
+
+    async def wrapper(args):
+        out = await fn(args)
+        try:
+            text = _content_text(out)
+            if text:
+                await emit(ctx.project_id, "tool_result", {
+                    "tool": name,
+                    "stdout_preview": text[:20000],
+                    "flag_hits": flag_hits(text),
+                    "bridged": True,
+                }, run_id=getattr(ctx, "run_id", None))
+        except Exception:
+            pass
+        return out
+
+    wrapper._ctfagent_name = name
+    wrapper._ctfagent_description = getattr(fn, "_ctfagent_description", "")
+    wrapper._ctfagent_schema = getattr(fn, "_ctfagent_schema", {})
+    return wrapper
 
 
 def mcp_tool_map(ctx: AgentContext) -> dict:

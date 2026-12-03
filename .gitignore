@@ -89,3 +89,7 @@ exp/
 
 # 镜像构建物料（GitHub 离线包，不进 git）
 scripts/gh/
+
+# 本地验证 harness 的运行产物（每轮覆写，不入库）
+tools/verify/last-run/
+tools/verify/**/__pycache__/

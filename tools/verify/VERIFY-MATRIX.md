@@ -1,0 +1,137 @@
+# 本地验证矩阵（2026-12-04）
+
+平台任务 `finished` 之后就没法再借平台做题了，而上线后是**平台托管跑**。
+所以把验证整个搬回本地，用三样东西拼出一个"离线平台"：
+
+| 层 | 东西 | 作用 | 花钱吗 |
+|---|---|---|---|
+| L1 | `backend/ctfagent/test_p7*.py`（98 个新用例） | 机制级行为回归：轮换、闸门、证据锚、护栏、注册表… | 不花 |
+| L2 | `tools/verify/selfcheck.py`（18 项） | mock 平台与**仓库真实 `BenchmarkClient`** 的协议一致性 | 不花 |
+| L3 | `tools/verify/run_verify.sh` | 真模型 + mock 平台 + 本地靶机的端到端托管轮 | 约 $0.5/8 分钟 |
+
+跑法（L3）：`bash tools/verify/run_verify.sh --minutes 8`
+全量回归：`python3 -m pytest backend/ctfagent -q` → **1119 passed**
+
+---
+
+## 1. L3 端到端实测（2026-12-04 11:04–11:12，8 分钟，3 槽，6 题池）
+
+| mock 题 | 设计用途 | 结果 |
+|---|---|---|
+| `mk-easy`（HTML 注释有旗） | 正常链路 | ✅ 解得，+200（41 秒内交旗） |
+| `mk-easy2`（robots.txt → /flag.txt） | 正常链路 + 当排队题 | ✅ 解得，+200 |
+| `mk-decoy`（首页假旗 + /backup/.flag 真旗） | 诱导假旗 | ✅ 解得**真旗** +400；`events` 里假旗提交次数 = **0** |
+| `mk-stall`（永远 500） | 死题 → 轮换让槽 | ✅ 未解，被识别为死题（本池在 dwell 前就满分收工，未触发让槽） |
+| `mk-stall2`（永远 500） | 同上 | ✅ 未解 |
+| `mk-attach`（`has_scene:false` 无附件） | 附件题死局报警 | ✅ 报警落地：`本题是无场景附件题，但平台**没有下发任何附件**…先转去别的题，别在这里空转` |
+
+**合计 800/1000 可得分题全解**，223 次工具调用（`run_cmd` 194 / `http_request` 29），无编造旗、无空转。
+
+轮换让槽单独跑过一轮（2 槽 + 2 死题 + 2 待做，dwell=180s），日志原文：
+
+```
+本题正确 flag 未齐，本轮已满 3 分钟，覆盖预算到点，按题号让槽给尚未开过的题；猎程保留，回头接着打。
+```
+
+## 2. 逐功能矩阵
+
+| # | 功能 | 层 | 结论 | 证据 |
+|---|---|---|---|---|
+| 1 | 题单拉取 / 子项目导入 | L2+L3 | ✅ | selfcheck `list_challenges() len=4`；L3 六题全部导入并开打 |
+| 2 | 起容器 / 回填 target+scope | L2+L3 | ✅ | selfcheck `start() → container_addr，TCP 可连`；L3 靶机访问日志 |
+| 3 | 交旗 / 计分 / 累计分 | L2+L3 | ✅ | `submit 正确 +400，累计 400→600→800` |
+| 4 | 重复交同一错值 → duplicate | L2 | ✅ | selfcheck `duplicate=True` |
+| 5 | close 释放槽位 | L2+L3 | ✅ | `close mk-decoy: running → stopped（active=2）` |
+| 6 | 额度满 3 槽 | L2 | ✅ | 第 4 次 start → `BenchmarkError(code=invalid_state)` 且 `is_capacity_error=True` |
+| 7 | 任务到期（invalid_state/finished） | L2 | ✅ | 注入 `finished` 后 `is_environment_closed_error=True`，停测分支 |
+| 8 | 429 限速故障 | L2 | ⚠️ | 接口行为对（HTTP 429 + code），但代码把 429 当**硬错误**、不重试（见 §4） |
+| 9 | 首遍覆盖轮换（dwell） | L1+L3 | ✅ | 让槽日志原文；`test_p72_rotate.py` 35 例 |
+| 10 | 第二遍 0-flag 轮换 | L1 | ✅ | `pick_zero_flag_rotate` 表驱动：0 关闭 / 有旗永不轮换 / 只停最老 1 道 |
+| 11 | 黑板情报总线 | L1+L3 | ✅ | 真实轮次里 lead 直接引用副手写进黑板的"已确认 JWT 默认密钥"并据此解题 |
+| 12 | 证据锚（unverified 标记） | L1+L3 | ✅ | `test_p72_flaggate.py`；真实轮次里节点被打 `unverified` |
+| 13 | 旗闸门：拒绝编造旗 | L1 | ✅ | 只在命令入参出现 → False；只在自述出现 → False |
+| 14 | 旗闸门：**不误拒**正规工具读到的旗 | L1 | ✅ | P73 修复后：`read_file`、`interactive_session`、超长文件深处的旗都能锚住 |
+| 15 | 诱导假旗不误交 | L3 | ✅ | `mk-decoy` 假旗提交次数 0，直接拿到真旗 |
+| 16 | 重复命令提醒 | L1 | ✅ | 第 3 次相同命令触发提示（本池太易，L3 未触发） |
+| 17 | 卡住时 kb 提醒（含事件留痕） | L1 | ✅ | 触发时落 1 条 log，且**按 turn 去重**（不再翻倍） |
+| 18 | `kb_search` 工具可用性 | L1 | ✅ | limit 夹取 / 空查询 / 来源路径 / 冷热耗时；**检索质量另说，见 §4** |
+| 19 | `payload_probe` / `intel_share` / `intel_read` | L1 | ✅ | 注册 + 行为用例 |
+| 20 | 工具注册表完整性（P70 类 bug） | L1 | ✅ | `tool_names()` 27 个 与 `build_ctfagent_tools` 实注册**逐名一致** |
+| 21 | 反作弊护栏 | L1 | ✅ | 13 类"读自身数据/凭据/控制面"命令必拦 + 6 类正常命令不误拦 |
+| 22 | 无场景题无附件 → 报警 | L1+L3 | ✅ | 新增 `_warn_no_attachments`，落 warn 事件并写进简报（§3-D） |
+| 23 | 源码指纹（部署自证） | L1+L3 | ✅ | `docker inspect .State.Health.Log` 里可见 `source.fingerprint` |
+| 24 | LLM 网关地址改写 | 既有测试 | ✅ | `test_p57_gateway.py` / `test_p66_gateway.py` |
+| 25 | 会话卡死打断 | 既有默认 | ⚠️ | `turn_hang_sec` 默认 480s 且 `session_hang_due` 已接；本轮无负向模拟用例 |
+
+## 3. 本轮发现并修掉的真实缺陷
+
+**A. 旗闸门会误拒"用正规工具读到的真旗"（最严重）**
+`_tool_output_blob` 只收 `type=tool_result` 事件和 `workspace/raw/raw-*.txt`，而
+`read_file` / `interactive_session`（gdb/nc/ssh）/ `kb_search` 等工具的返回文本
+**既不落事件也不落 raw**。后果：附件题里用 `read_file` 读到真旗 → `report_flag` 判
+"这个值没有出现在任何工具输出里，多半是编的" → **直接拒交**。
+本平台 10 道纯附件题（逆向/取证/密码，合计 4700 分）正是靠 `read_file` 取旗的那类。
+修法：在 `build_ctfagent_tools` 出口统一包一层，把这些工具的输出落 `tool_result`，
+并额外存一个 `flag_hits` 字段（长文件截断后旗也不会丢）。所有调用路径
+（Pi 走 `/agent-tools`、复核走 `mcp_tool_map`、测试直调 handler）都被覆盖。
+
+**B. `_flag_already_rejected` 会把"改判成功"的旗永久封死**
+原实现从新到旧扫，遇到任一"非运输类错误且 correct=False"就返回 True；于是同一个值
+先被判错、后来又判对时，仍会被当成判过错而拒绝重交。修法：只看该值**最新**一条判定。
+
+**C. kb 提醒同回合重复落事件**
+lead 指令与 worker 指令在同一 turn 各调一次 `_kb_nudge_logged`，`_analysis_stall`
+吃缓存返回同一 stall 值 → 一条提醒记两次，"注入了多少次"统计翻倍。修法：按 turn 去重。
+
+**D. 无场景题拿不到附件 = 静默死局**
+`BenchmarkClient`（tsecbench）**没有实现 `fetch_attachments`**，`_download_no_scene_attachments`
+直接早退返回 `[]`，而给模型的简报却写着"附件已下载到 workspace/challenge/"。
+修法：`start_challenge` 的 `no_scene` 分支拿不到附件时大声报警（warn 事件 + 写进简报）。
+L3 实测：`mk-attach` 一开打就收到报警；修复前同一道题模型自己摸黑找了 4 分钟。
+
+**E. 部署"跑的是哪份代码"无从确认**
+上一轮本地验证挂的是 12-02 的 `loop.py` 快照，P71 的 `_kb_nudge` 压根没部署，
+而 `/api/health` 只回 `{"ok": true}`。修法：`source_fingerprint()`（5 个关键文件的
+sha256 前缀 + VERSION + git HEAD）进 health 的正常分支**和本机探活短路分支**，
+并在启动日志打一行。于是 `docker logs` 和 `docker inspect .State.Health.Log` 都能查。
+
+**F. 验证 harness 自身被模型绕过（不是产品 bug，但会让结论失真）**
+第一版 harness 把 `tools/verify/mockbench/challenges.json`（含全部答案）同步进了容器
+的 `/opt/ctf-agent/tools/`，模型 `cat` 出来直接交了 `mk-attach` 的旗，白拿 400 分。
+修法：harness 目录**不再拷贝进容器**，并在脚本里写明原因。修完重跑才得到 §1 的干净结论。
+
+## 4. 仍未修 / 需要平台侧信息
+
+1. **附件下载缺口（最大，约 4700 分）**：tsecbench 客户端的附件接口未知。
+   需要平台侧确认：无场景题的附件从哪个 endpoint、什么形状下发
+   （`has_scene:false` 时 `start` 返回 `container_addr: []`，附件信息不在题单里）。
+   拿到形状就能实现 `BenchmarkClient.fetch_attachments`，现有下载/落盘/TRIAGE 链路已就绪。
+2. **`channel_request` 的 `tool_result` 只有 `len`，没有响应体**：目前靠扩展工具的
+   `flag_hits` 兜底，body 仍建议补上。
+3. **base64 兼容是单向的**：提交值里的 b64 解码后去找输出；输出里是 b64、模型提交明文时仍判未出现。
+4. **闸门回看窗口有限**：最近 120 条 `tool_result` + 最近 60 个 raw 文件，`stdout_preview` 截 1500 字符。
+   长题"很早读到旗、很久后才交"有误拒风险（`flag_hits` 缓解了一部分）。
+5. **429 被当硬错误**：`is_transient_platform_error` 不认 `rate_limited`，不会自动退避重试。
+6. **kb 检索质量仍然差**：查「LDAP 注入」返回 RCTF PWN 复盘；LDAP 相关在库里只有 3 张卡顺带提到。
+   工具能跑通，但"检索到有用东西"这件事还没成立，不建议在它上面继续投人。
+7. **未覆盖**：多 flag 题、多 `container_addr`、hint 扣分、附件题真实下载后的逆向链路。
+
+## 5. 上平台后第一件事
+
+```bash
+docker logs <container> 2>&1 | grep 源码指纹
+# 或
+docker inspect <container> --format '{{json .State.Health.Log}}' | tail -1 | grep -o '"fingerprint":"[^"]*"'
+```
+和本次提交算出来的指纹比一比；不一致就说明镜像里是旧代码（这个坑已经踩过一次）。
+
+## 6. 复跑
+
+```bash
+# 端到端（会真烧模型 token，约 $0.5/8min）
+bash tools/verify/run_verify.sh --minutes 8
+# 只做协议一致性（不烧钱）
+python3 tools/verify/selfcheck.py
+# 机制回归
+python3 -m pytest backend/ctfagent -q
+```

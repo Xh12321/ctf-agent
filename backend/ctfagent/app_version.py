@@ -182,3 +182,65 @@ def check_latest(*, force: bool = False) -> dict[str, Any]:
     _cache["at"] = now
     _cache["payload"] = dict(payload)
     return payload
+
+
+# ---- 源码指纹（托管部署自证）------------------------------------------------
+# 动机（2026-12-03 实测）：本地验证轮挂的是 12-02 的 loop.py 快照，P71 的
+# _kb_nudge 压根没进容器；而 /api/health 只回 "ok" + 版本号，看不出来跑的是旧代码。
+# 托管平台上「我这次提交的代码真的生效了吗」必须一眼能答，所以把关键源文件的
+# sha256 前 12 位拼成一个指纹放进 health，并在启动时打一行日志。
+_SRC_FILES = (
+    "backend/ctfagent/agents/tools.py",
+    "backend/ctfagent/agents/prompts.py",
+    "backend/ctfagent/engine/loop.py",
+    "backend/ctfagent/benchmark.py",
+    "backend/ctfagent/kb.py",
+)
+
+
+def _git_snapshot() -> dict:
+    """不调 git 二进制的 HEAD 快照（镜像里通常没有 .git，那就只报 None）。"""
+    git_dir = REPO_ROOT / ".git"
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return {"git_head": None, "git_dirty": None}
+    sha = None
+    if head.startswith("ref:"):
+        ref = head.split(":", 1)[1].strip()
+        try:
+            sha = (git_dir / ref).read_text(encoding="utf-8").strip()[:12]
+        except OSError:
+            packed = git_dir / "packed-refs"
+            try:
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    if line.endswith(" " + ref):
+                        sha = line.split(" ", 1)[0][:12]
+                        break
+            except OSError:
+                sha = None
+    else:
+        sha = head[:12]
+    return {"git_head": sha, "git_dirty": None}
+
+
+def source_fingerprint() -> dict:
+    """关键源文件指纹 + VERSION + git HEAD（有 .git 时）。"""
+    import hashlib
+
+    files: dict[str, str] = {}
+    parts: list[str] = []
+    for rel in _SRC_FILES:
+        p = REPO_ROOT / rel
+        try:
+            data = p.read_bytes()
+        except OSError:
+            files[rel.rsplit("/", 1)[-1]] = "missing"
+            continue
+        h = hashlib.sha256(data).hexdigest()[:12]
+        files[rel.rsplit("/", 1)[-1]] = h
+        parts.append(f"{rel}:{h}")
+    fp = hashlib.sha256("|".join(sorted(parts)).encode()).hexdigest()[:12] if parts else ""
+    out: dict[str, Any] = {"fingerprint": fp, "version": local_version(), "files": files}
+    out.update(_git_snapshot())
+    return out

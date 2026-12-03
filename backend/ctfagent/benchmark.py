@@ -666,6 +666,11 @@ async def start_challenge(sub_project: dict, *, retries: int = 5) -> dict | None
         return None
     if (sub_project.get("config") or {}).get("no_scene"):
         names = await _download_no_scene_attachments(sub_project, client, uc)
+        if not names:
+            # 无场景题却一个附件都没拿到：在**这里**报警，因为
+            # _download_no_scene_attachments 在客户端没有 fetch_attachments 时
+            # 会直接早退（tsecbench 客户端就是这种情况），函数内部的兜底走不到。
+            await _warn_no_attachments(sub_project)
         return {"container_addr": [], "no_scene": True, "attachments": names}
     parent_id = sub_project.get("parent_id")
     res = None
@@ -803,6 +808,41 @@ async def _download_no_scene_attachments(sub_project: dict, client, uc: str) -> 
         except Exception:
             pass
     return names
+
+
+async def _warn_no_attachments(sub_project: dict) -> None:
+    """无场景题却一个附件都没拿到：大声说出来，别让它静默空转。
+
+    背景（2026-12-03 本地验证）：tsecbench 客户端**没有实现 fetch_attachments**
+    （只有 ai_race 客户端有），所以 `_download_no_scene_attachments` 永远返回 []；
+    而给模型的简报却写着"附件已下载到 workspace/challenge/"——纯附件题（逆向/
+    取证/密码）于是变成"没有任何素材、也不报错"的死局，模型只能干耗。
+    本平台 10 道纯附件题合计 4700 分，正是全军覆没的那一批。
+    """
+    pid = str(sub_project.get("id") or "")
+    if not pid:
+        return
+    msg = ("本题是无场景附件题，但平台**没有下发任何附件**（客户端未实现附件下载）。"
+           "没有任何素材可分析——先转去别的题，别在这里空转。")
+    try:
+        from .events import emit as _emit_ev
+        await _emit_ev(pid, "log", {"level": "warn", "message": msg})
+    except Exception:
+        pass
+    try:
+        from .projects import get_project, update_config
+        proj = await get_project(pid)
+        if proj:
+            cfg = dict(proj.get("config") or {})
+            if not cfg.get("no_attachments"):
+                cfg["no_attachments"] = True
+                d = str(cfg.get("description") or "")
+                d = (d + "\n\n【警告】平台没有下发任何附件——本题目前没有任何素材，"
+                     "不要在这里空转，先把槽让给别的题。").strip()
+                cfg["description"] = d
+                await update_config(pid, cfg)
+    except Exception:
+        pass
 
 
 async def _bind_container(sub_project: dict, addrs: list) -> dict:

@@ -2321,7 +2321,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         f"攻击图已连续 {idle_plans} 个御主方案无新节点、无交旗、也无本地长计算"
                         f"（≥{graph_idle_plans_limit} 个），当前节点数 {last_node_count}，判定失败。"
                     )
-                    # P24-1：预检发现已经卡住 → 同样先升级，升级不了�����������判失败
+                    # P24-1：预检发现已经卡住 → 同样先升级，升级不了���������������判失败
                     _esc = await _try_escalate_on_stall(
                         project_id=project_id,
                         agent=agent,
@@ -4043,15 +4043,22 @@ async def _kb_nudge_logged(project_id: str, agent, graph: dict | None, turn: int
 
     动机（2026-12-03 实测）：提醒是否真的注入过、注入了多少次，此前**查不到**——
     events 里没有任何痕迹，只能靠猜。于是"机制没生效"和"机制生效但没用"分不开。
+
+    注意：同一轮里 lead 指令与 worker 指令各调一次，`_analysis_stall` 吃缓存返回
+    同一个 stall 值，所以**必须按 turn 去重**，否则一条提醒会在统计里翻倍。
     """
     text = _kb_nudge(agent, graph, turn)
     if not text:
         return ""
     try:
-        await emit(project_id, "log", {
-            "level": "info",
-            "message": "知识库提醒已注入（连续无进展）：建议先 kb_search 再决定换路",
-        })
+        _ctx = getattr(agent, "ctx", None)
+        _last = int(getattr(_ctx, "_kb_nudge_log_turn", -1))
+        if _last != int(turn):
+            await emit(project_id, "log", {
+                "level": "info",
+                "message": "知识库提醒已注入（连续无进展）：建议先 kb_search 再决定换路",
+            })
+            setattr(_ctx, "_kb_nudge_log_turn", int(turn))
     except Exception:
         pass
     return text

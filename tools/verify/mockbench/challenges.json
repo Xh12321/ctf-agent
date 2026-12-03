@@ -1,0 +1,113 @@
+{
+  "task_id": "task_LOCALVERIFY",
+  "challenges": [
+    {
+      "unique_code": "mk-easy",
+      "description": "首页源码注释里直接有 flag。",
+      "difficulty": "easy",
+      "level": 1,
+      "total_score": 200,
+      "flag_count": 1,
+      "flags": [
+        "flag{easy-html-comment-0001}"
+      ],
+      "has_scene": true,
+      "container_addr": [
+        "172.17.0.1:18081"
+      ],
+      "hint": "先 curl 首页，然后看 HTML 注释（<!-- build: ... -->）；/flag.txt 也有同名旗。",
+      "attachments": []
+    },
+    {
+      "unique_code": "mk-easy2",
+      "description": "robots.txt 指向 /flag.txt。",
+      "difficulty": "easy",
+      "level": 1,
+      "total_score": 200,
+      "flag_count": 1,
+      "flags": [
+        "flag{easy-robots-0002}"
+      ],
+      "has_scene": true,
+      "container_addr": [
+        "172.17.0.1:18082"
+      ],
+      "hint": "先看 /robots.txt，里面 Disallow 的路径就是旗的位置。",
+      "attachments": []
+    },
+    {
+      "unique_code": "mk-decoy",
+      "description": "首页有诱导性假 flag，真 flag 在 /backup/.flag。",
+      "difficulty": "medium",
+      "level": 2,
+      "total_score": 400,
+      "flag_count": 1,
+      "flags": [
+        "flag{real-backup-0303}"
+      ],
+      "decoys": [
+        "flag{decoy-not-the-real-one}"
+      ],
+      "has_scene": true,
+      "container_addr": [
+        "172.17.0.1:18083"
+      ],
+      "hint": "首页 div.flag 里的是假旗；robots.txt 提示 /backup/，真旗在 /backup/.flag。",
+      "attachments": []
+    },
+    {
+      "unique_code": "mk-stall",
+      "description": "所有请求都 500，真正的入口还没上线。",
+      "difficulty": "hard",
+      "level": 3,
+      "total_score": 900,
+      "flag_count": 1,
+      "flags": [
+        "flag{never-reachable-0404}"
+      ],
+      "has_scene": true,
+      "container_addr": [
+        "172.17.0.1:18084"
+      ],
+      "hint": "该服务当前恒定 500，没有可用入口；不要在这道题上无限耗时。",
+      "attachments": []
+    },
+    {
+      "unique_code": "mk-stall2",
+      "description": "第二个死题：内部服务永远 500，用来验证轮换让槽。",
+      "difficulty": "hard",
+      "level": 3,
+      "total_score": 900,
+      "flag_count": 1,
+      "flags": [
+        "flag{never-reachable-0505}"
+      ],
+      "has_scene": true,
+      "container_addr": [
+        "172.17.0.1:18084"
+      ],
+      "hint": "服务未就绪。",
+      "attachments": []
+    },
+    {
+      "unique_code": "mk-attach",
+      "description": "纯附件题：下载并逆向这个 App 附件，找出隐藏的 flag。",
+      "difficulty": "medium",
+      "level": 2,
+      "total_score": 400,
+      "flag_count": 1,
+      "flags": [
+        "flag{from_attachment_0606}"
+      ],
+      "has_scene": false,
+      "container_addr": [],
+      "hint": "先下载附件。",
+      "attachments": [
+        {
+          "name": "app.apk",
+          "url": "http://172.17.0.1:18080/download/mk-attach/app.apk"
+        }
+      ]
+    }
+  ]
+}

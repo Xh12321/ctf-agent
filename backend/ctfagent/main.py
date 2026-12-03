@@ -145,6 +145,13 @@ async def lifespan(app: FastAPI):
             pass
     autopilot_task = asyncio.create_task(_benchmark_autopilot_loop())
     try:
+        from .app_version import source_fingerprint as _sfp
+        _fp = _sfp()
+        print(f"[startup] 源码指纹 {_fp.get('fingerprint')} v{_fp.get('version')} "
+              f"git={_fp.get('git_head')} files={_fp.get('files')}")
+    except Exception as e:
+        print(f"[startup] 源码指纹读取失败：{e}")
+    try:
         from .review.jobs import resume_pending_reviews
         asyncio.create_task(resume_pending_reviews())
     except Exception as e:

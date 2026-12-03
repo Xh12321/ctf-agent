@@ -258,7 +258,14 @@ async def health(request: Request):
 
     if not await auth_ok(request):
         if is_loopback_peer(peer_host(request)):
-            return {"ok": True}
+            # 本机探活（docker healthcheck 走这条）：带上版本 + 源码指纹。
+            # healthcheck.py 会把响应体打到 stdout，于是
+            # `docker inspect .State.Health.Log[-1].Output` 就能看到「跑的是哪份代码」。
+            try:
+                from ..app_version import source_fingerprint as _sfp
+                return {"ok": True, "version": local_version(), "source": _sfp()}
+            except Exception:
+                return {"ok": True}
         raise HTTPException(401, "login-required")
 
     from ..agents.pi_runtime import llm_api_key_configured
@@ -282,9 +289,11 @@ async def health(request: Request):
         else:
             claude_sdk = {"state": "unavailable", "label": "Pi 不可用", "error": str(exc)[:160]}
     from ..agents.brief_creds import CREDS_MODE
+    from ..app_version import source_fingerprint
     return {
         "ok": True,
         "version": local_version(),
+        "source": source_fingerprint(),
         "creds_mode": CREDS_MODE,
         "claude_sdk": claude_sdk,
         "proxy": _proxy_snap(),
