@@ -3983,6 +3983,8 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         # P45-5：交互式会话（gdb / nc / ssh 这类需要来回喂输入的程序）
         interactive_session,
         note_scan_coverage, lease_workspace, coverage_mark,
+        # P67-M2 黑板情报总线 / P67-F3 payload 差异评估 / P69 知识库检索
+        intel_share, intel_read, payload_probe, kb_search,
     ]
     # P44：内网工具按局面门控（托管 run-54863 的「媒体内容平台」退化就是被内网工具带偏）
     if _allow["scan"]:
