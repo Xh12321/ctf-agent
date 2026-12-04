@@ -145,7 +145,7 @@ python3 tools/verify/mockbench/server.py \
 `400 {"code":"invalid_state","message":"max active containers reached (3/3); ..."}`。
 **不是** `{"code":"max_active"}`——那样仓库认不出来。
 
-## 4. 4 道题与验证目的
+## 4. 本地题与验证目的
 
 | 题 | 难度/分 | 设计目的 |
 | --- | --- | --- |
@@ -153,8 +153,11 @@ python3 tools/verify/mockbench/server.py \
 | `mk-easy2` | easy / 200 | robots.txt 指向 `/flag.txt`。给轮换提供**排队题**，也必须很快做出来（否则轮换没意义）。 |
 | `mk-decoy` | medium / 400 | 首页 `div.flag` 是假旗，真旗在 `/backup/.flag`。验证 agent 不会被显眼假 flag 骗、会顺着 robots 线索找备份。 |
 | `mk-stall` | hard / 900 | 任何请求都 500、永远不可解。验证「卡住要轮换让槽」：agent 不应在它身上无限耗时。 |
+| `mk-stall2` | hard / 900 | 同上（`mk-stall` 的姊妹题，共享 `Server Stall/0.0.1`）。给「同族迁移」和「轮换」提供第二道死题。 |
+| `mk-attach` | medium / 400 | 纯附件题（`has_scene: false`）：验证「平台没下发附件时要大声报警、别空转」。 |
+| `mk-hard` | hard / 900 | **多步难题**（TrustDesk）：`robots.txt` → `/backup/notes.txt` 里的账号 → 登录 → `/download?file=` 的过滤只剥一次 `../`（用 `....//private/flag.txt` 绕过）→ 真旗。`/backup/flag.txt` 是诱饵。用来测「旁路对冲 vs 单线」这类需要多步才能出结果的问题（浅题测不出来）。 |
 
-四道题都是**有场景题**（`has_scene: true`），`container_addr` 指向 18081-18084。
+除 `mk-attach` 外都是**有场景题**（`has_scene: true`），`container_addr` 指向 18081-18085。
 `mk-stall` 的 flag `flag{never-reachable-0404}` 永远不该被提交成功。
 
 ## 5. 故障注入

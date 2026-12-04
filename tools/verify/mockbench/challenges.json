@@ -108,6 +108,23 @@
           "url": "http://172.17.0.1:18080/download/mk-attach/app.apk"
         }
       ]
+    },
+    {
+      "unique_code": "mk-hard",
+      "description": "TrustDesk 内部工单系统：登录后才能下载文件，真正的机密不在公开目录里。",
+      "difficulty": "hard",
+      "level": 3,
+      "total_score": 900,
+      "flag_count": 1,
+      "flags": [
+        "flag{trustdesk-private-4f8a}"
+      ],
+      "has_scene": true,
+      "container_addr": [
+        "172.17.0.1:18085"
+      ],
+      "hint": "先看 robots.txt 和备份目录；下载口的过滤只剥一次 ../。",
+      "attachments": []
     }
   ]
 }

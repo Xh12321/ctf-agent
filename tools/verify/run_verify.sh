@@ -39,6 +39,7 @@ TARGET_EASY_PORT=18081
 TARGET_EASY2_PORT=18082
 TARGET_DECOY_PORT=18083
 TARGET_STALL_PORT=18084
+TARGET_HARD_PORT=18085
 
 ENV_TMP=""
 
@@ -153,7 +154,7 @@ pkill -f "$HERE/mockbench/server.py" 2>/dev/null || true
 pkill -f "$HERE/targets/" 2>/dev/null || true
 pkill -f "tools/verify/mockbench/server.py" 2>/dev/null || true
 pkill -f "tools/verify/targets/" 2>/dev/null || true
-for p in "$MOCK_PORT" "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT"; do
+for p in "$MOCK_PORT" "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT" "$TARGET_HARD_PORT"; do
   fuser -k "$p/tcp" 2>/dev/null || true
 done
 sleep 0.5
@@ -186,10 +187,11 @@ start_bg "target-easy" python3 "$HERE/targets/easy_app.py" --port "$TARGET_EASY_
 start_bg "target-easy2" python3 "$HERE/targets/easy2_app.py" --port "$TARGET_EASY2_PORT"
 start_bg "target-decoy" python3 "$HERE/targets/decoy_app.py" --port "$TARGET_DECOY_PORT"
 start_bg "target-stall" python3 "$HERE/targets/stall_app.py" --port "$TARGET_STALL_PORT"
-for p in "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT"; do
+start_bg "target-hard" python3 "$HERE/targets/hard_app.py" --port "$TARGET_HARD_PORT"
+for p in "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT" "$TARGET_HARD_PORT"; do
   wait_port "$p" 15 || die "靶机端口 $p 未监听（看 $RUN_DIR/target-*.log）"
 done
-log "靶机就绪: $TARGET_EASY_PORT(easy) $TARGET_EASY2_PORT(easy2) $TARGET_DECOY_PORT(decoy) $TARGET_STALL_PORT(stall)"
+log "靶机就绪: $TARGET_EASY_PORT(easy) $TARGET_EASY2_PORT(easy2) $TARGET_DECOY_PORT(decoy) $TARGET_STALL_PORT(stall) $TARGET_HARD_PORT(hard)"
 
 # ---------------------------------------------------------------- 3. mock 平台
 
@@ -216,7 +218,7 @@ fi
 if [ "$NOAUTH" != "401" ]; then
   die "mock 鉴权自检失败：无 token 应返回 401，实际 $NOAUTH"
 fi
-for p in "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT"; do
+for p in "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT" "$TARGET_HARD_PORT"; do
   code="$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://$GATEWAY:$p/" || true)"
   log "靶机经网关 $GATEWAY:$p/ HTTP=$code"
 done
