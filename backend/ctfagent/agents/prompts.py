@@ -383,7 +383,8 @@ SYSTEM_PROMPT_TMPL = """你是 ctf-agent 的主智能体（从者），运行在
 - **kb_search 的使用时机（不是可选，是纪律）**：
   · 你准备写第一版利用假设之前 → 先查一次同题型的实战 writeup（1049 篇）；
   · 连续两轮没拿到新事实/新节点 → 必须查一次，别硬扛；
-  · 认出产品/框架/漏洞类型（CVE 号）→ 查一次有没有现成打法。
+  · 认出产品/框架/中间件/**版本号或 CVE 号** → 先 `vuln_search` 查本地漏洞情报
+    （3836 个 CVE、3843 份 PoC 文档，返回 PoC 文件路径），必要时再 `kb_search` 找打法。
   查询词用**技术点**（如 "php 反序列化 gadget"、"jwt alg none"、"zip 明文攻击"），
   不要用题号。查到的 payload/命令**照抄前先核对目标是否对得上**，对不上就当线索别当答案。
   实测：你的决策与执行要隔一个回合才闭环，等一次就是几分钟。
@@ -1635,6 +1636,8 @@ def build_subagents(objective: str = "getshell", *, raw_capability: bool = False
         "**写利用假设之前先 `kb_search` 查一次**（1049 篇实战 writeup + 56 篇手册 + 81 张战术卡）："
         "查询词用技术点，别用题号。例如 'php 反序列化 gadget'、'ssti 绕过'、"
         "'jwt alg none'、'zip 明文攻击'、'shiro 记住我'。查完照抄前先核对目标是否对得上；"
+        "**认出产品/版本/CVE 就先用 `vuln_search`**（本地有 3836 个 CVE、3843 份 PoC 文档，"
+        "直接给 PoC 路径）：给了准确漏洞信息，利用率能从约一半提到九成，别凭记忆手搓利用链；"
         "别凭记忆硬猜；"
         "**判断 payload 是否生效用 `payload_probe`**（同 URL 打基线+各 payload，比响应差异），"
         "别靠猜、别堆同族变体；"

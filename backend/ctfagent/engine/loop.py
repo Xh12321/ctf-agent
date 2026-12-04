@@ -4066,9 +4066,10 @@ def _kb_nudge(agent, graph: dict | None, turn: int) -> str:
         if not need or stall < need:
             return ""
         return (
-            "【本轮提醒】连续多轮没有新事实/新节点了——**先 `kb_search` 查一次**"
-            "（同题型的实战 writeup/手册/战术卡，查询词用技术点），"
-            "再决定换哪条路；不要在同一条死路上继续加请求。"
+            "【本轮提醒】连续多轮没有新事实/新节点了——**先查库再决定换哪条路**："
+            "产品/版本/CVE 用 `vuln_search`（本地 3836 个 CVE + 3843 份 PoC 文档），"
+            "打法/payload 用 `kb_search`（同题型 writeup/手册/战术卡）。"
+            "别在同一条死路上继续加请求。"
         )
     except Exception:
         return ""

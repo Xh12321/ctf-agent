@@ -176,3 +176,14 @@ python3 -m pytest backend/ctfagent -q
 | **续跑时全局 turn 不为 0** | `turn=4, completed_turn=3` 要注入；`turn=4, completed_turn=0` 不注入 | ✅（第一版按全局 turn 判断，端到端一次没注入，被这条钉住） |
 | loop 钩子真的拼进指令并记日志 | 调 `loop._handoff_note` 后查 log 事件 | ✅ |
 | **端到端**：slots=1、2 题池、dwell 90s | 每题跑出 2 个 run：`已注入上一片交接（1833 字符）`，两次；模型亲笔 handoff 3 次 | ✅ |
+
+### C.4 P76 vuln_search（CVE → 本地现成 PoC）
+
+| 验的是什么 | 怎么验 | 结果 |
+|---|---|---|
+| 索引可用（9593 条模板/文档、3836 个 CVE） | `test_p76_vuln.py` 读 `vuln.stats()` | ✅ |
+| 按产品查、按 CVE 号查，返回的 PoC 路径**真实存在** | 断言 `(REPO / path).exists()` | ✅ |
+| 噪声查询返回空（不硬凑 topn） | `zzzz-not-exist-xyz` → 0 条（`MIN_SCORE=0.25`；cve.lookup 噪声分 0.17~0.19、真命中 0.43+） | ✅ |
+| 二次查询走进程内倒排索引 | 3.6s 冷 → **1.6ms** 热（本地）/ 13.3s 冷 → **29ms** 热（容器内，经 HTTP 桥） | ✅ |
+| 工具注册 + 空参数报错 | `tool_names()` 与实注册一致（29 个）；`{}` → "需要 query 或 cve" | ✅ |
+| **容器内实调**（模拟模型经 `/agent-tools` 调用） | `POST …/vuln_search {"query":"spring boot actuator"}` → 200，返回 2 条带 PoC 路径；`{"query":"weblogic"}` → 29ms | ✅ |

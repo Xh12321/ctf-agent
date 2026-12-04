@@ -3490,6 +3490,36 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         return _text(_fmt(res))
 
     @tool(
+        "vuln_search",
+        "查本地漏洞情报库：5750 条 nuclei 模板 + 3843 份 PoC 文档（3836 个 CVE 编号），"
+        "返回 CVE 号、名称、严重度、**本地 PoC 文件路径**（用 read_file 读原文）。"
+        "认出产品/中间件/框架或拿到版本号时先用它；也可用 cve 参数按编号精确查。"
+        "给了准确漏洞信息，利用率能从约一半提到九成——别凭记忆手搓利用链。",
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string",
+                          "description": "指纹/产品/版本/观察文本，如 'Spring Boot 2.3 actuator'、'weblogic'"},
+                "cve": {"type": "string", "description": "按 CVE 编号精确查，如 CVE-2021-44228"},
+                "limit": {"type": "integer", "description": "最多几条，默认 6，上限 20"},
+            },
+        },
+    )
+    async def vuln_search(args: dict) -> dict:
+        from ..vuln import fmt as _fmt, search as _search
+
+        q = str(args.get("query") or "").strip()
+        c = str(args.get("cve") or "").strip()
+        if not q and not c:
+            return _text("vuln_search 需要 query（产品/版本/指纹）或 cve（编号）之一。",
+                         is_error=True)
+        try:
+            res = _search(query=q, cve=c, topn=int(args.get("limit") or 6))
+        except Exception as e:
+            return _text(f"vuln_search 失败：{e}", is_error=True)
+        return _text(_fmt(res, query=q, cve=c))
+
+    @tool(
         "intel_share",
         "把一条侦察/分析结论写进**黑板**（情报总线），主智能体下一轮就能看到。"
         "副手（信息收集角色）用它回传：结论 + 证据（命令/关键输出）+ 置信度。"
@@ -4087,7 +4117,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         interactive_session,
         note_scan_coverage, lease_workspace, coverage_mark,
         # P67-M2 黑板情报总线 / P67-F3 payload 差异评估 / P69 知识库检索
-        intel_share, intel_read, payload_probe, kb_search,
+        intel_share, intel_read, payload_probe, kb_search, vuln_search,
         # P75 交接（下一片靠它恢复现场）
         write_handoff,
     ]
@@ -4487,6 +4517,8 @@ def tool_names(objective: str | None = None, *, project_cfg: dict | None = None,
     names.append("payload_probe")
     # P69：知识库检索（主动查，而不是只能被动注入）
     names.append("kb_search")
+    # P76：漏洞情报检索（CVE → 本地现成 PoC）
+    names.append("vuln_search")
     # P75：交接（模型可主动写；不写由代码按事件轨迹自动生成）
     names.append("write_handoff")
     return names
