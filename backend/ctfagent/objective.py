@@ -483,7 +483,9 @@ def flag_progress_line(project: dict | None, flags_correct: int = 0,
                    if str(x).strip().isdigit()]
         got_idx = sorted(set(got_idx))
         if got_idx and len(got_idx) < needed:
-            miss = [i for i in range(1, needed + 1) if i not in got_idx]
+            # 平台序号有 0 起也有 1 起：只在见到 0 时才按 0 起算（否则默认 1 起）
+            base = 0 if min(got_idx) == 0 else 1
+            miss = [i for i in range(base, needed + base) if i not in got_idx]
             idx_note = (f"（平台序号：已得 {'、'.join(map(str, got_idx))}；"
                         f"还缺 {'、'.join(map(str, miss[:8]))}）")
     except Exception:

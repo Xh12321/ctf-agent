@@ -1269,10 +1269,26 @@ async def submit_flag(sub_project: dict, flag: str) -> dict:
     # 多旗题常常一面在低权限处、一面要提权之后，知道缺哪面才知道往哪层找。
     cache = {
         key: res[key]
-        for key in ("cumulative_score", "correct_flag_count",
-                    "matched_flag_index", "total_flag_count")
+        for key in ("cumulative_score", "correct_flag_count", "total_flag_count")
         if res.get(key) is not None
     }
+    # P87-1：matched_flag_index **累加**——平台每次只回"这一面"的序号，
+    # 不累加的话"已得 / 还缺"永远只剩最后一面（实测 b-02 第二面后只剩 1）。
+    if res.get("matched_flag_index") is not None:
+        new_idx = {int(x) for x in str(res.get("matched_flag_index")).replace("，", ",").split(",")
+                   if str(x).strip().lstrip("-").isdigit()}
+        if new_idx:
+            from .projects import update_config
+
+            cfg = sub_project.get("config") or {}
+            bm = cfg.setdefault("benchmark", {})
+            prev = {int(x) for x in str(bm.get("matched_flag_index") or "").replace("，", ",").split(",")
+                    if str(x).strip().lstrip("-").isdigit()}
+            cache["matched_flag_index"] = ",".join(str(i) for i in sorted(prev | new_idx))
+            cfg["benchmark"] = bm
+            bm.update(cache)
+            await update_config(sub_project["id"], cfg)
+            cache = {k: v for k, v in cache.items() if k != "matched_flag_index"}
     if cache:
         from .projects import update_config
         cfg = sub_project.get("config") or {}
@@ -1518,6 +1534,12 @@ def schedule_fill_ids(
     def seq(s: dict) -> tuple:
         return (int(s.get("focus_rank") or 10_000), unique_code_seq(str(s.get("unique_code") or "")))
 
+    def _flag_count(s: dict) -> int:
+        try:
+            return max(0, int((s.get("config") or {}).get("flag_count") or 0))
+        except (TypeError, ValueError):
+            return 0
+
     def _score(s: dict) -> int:
         if scores and s["id"] in scores:
             try:
@@ -1543,6 +1565,9 @@ def schedule_fill_ids(
     continues.sort(key=seq)
     zeros.sort(key=lambda s: (
         0 if int(att.get(s["id"], 0) or 0) <= 0 else 1,
+        # P87-2（借 rui rank_key）：同档内多旗题优先——一面旗顶一道小题，
+        # 但只有 max_multiflag_concurrent 这一道闸，所以先排进来不会挤爆并发。
+        -_flag_count(s),
         -_score(s),
         seq(s),
     ))

@@ -4549,7 +4549,19 @@ def _flag_progress(project: dict | None, agent) -> str:
     try:
         from ..objective import flag_progress_line
         got = int(getattr(getattr(agent, "ctx", None), "flags_correct", 0) or 0)
-        return flag_progress_line(project, got)
+        line = flag_progress_line(project, got)
+        if not line:
+            return ""
+        # P87-2（借 rui 兜底派活的"剩余旗"）：拿到第一面之后，**本回合的第一优先级
+        # 就是下一面**——不要开新面、不要做收尾报告。多旗题的成绩差就差在这里。
+        cfg = (project or {}).get("config") or {}
+        try:
+            needed = int(cfg.get("flag_count") or 0)
+        except (TypeError, ValueError):
+            needed = 0
+        if got >= 1 and needed > got:
+            return "【本回合第一优先：剩余旗（还差 %d 面）】%s" % (needed - got, line)
+        return line
     except Exception:
         return ""
 
