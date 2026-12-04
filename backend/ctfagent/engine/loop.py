@@ -2952,6 +2952,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
             _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
             _methods_text = _methods_note(agent)
+            _bypass_text = _bypass_note(agent)
             _family_text = await _family_note(project, project_id, rid, turn, completed_turn)
             instruction = _build_instruction(
                 turn, target, graph, open_intents, steering, objective,
@@ -2969,6 +2970,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 coverage=(_coverage(project, agent, graph, turn)
                          + (("\n" + _probe_text) if _probe_text else "")
                          + (("\n" + _handoff_text) if _handoff_text else "")
+                         + (("\n" + _bypass_text) if _bypass_text else "")
                          + (("\n" + _methods_text) if _methods_text else "")
                          + (("\n" + _family_text) if _family_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
@@ -3069,6 +3071,23 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                                 }, run_id=getattr(agent.ctx, "run_id", None))
                     except Exception:
                         pass
+                    # P82 首轮快攻片：第 1 遍的第一回合只派 bypass，协调者不指挥它。
+                    try:
+                        from ..agents.prompts import bypass_first_turn as _bypass_ok
+
+                        _pcfg2 = (project or {}).get("config") or {}
+                        agent.ctx.bypass_active = _bypass_ok(
+                            enabled=bool(getattr(settings, "bypass_first_turn", True)),
+                            pass_n=int(pass_n or 1),
+                            turn=int(turn or 0),
+                            completed_turn=int(completed_turn or 0),
+                            allows_flag=bool(objective_allows_flag(objective)),
+                            no_scene=bool(_pcfg2.get("no_scene")),
+                        )
+                        if agent.ctx.bypass_active and "bypass" in set(agent._roles):
+                            subs = ["bypass"]
+                    except Exception:
+                        agent.ctx.bypass_active = False
                     agent.ctx.fanout_roles = subs
                     agent.ctx.keep_path_enum = bool(getattr(bind, "keep_path_enum", False))
                 except Exception:
@@ -3098,6 +3117,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
                 _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
                 _methods_text = _methods_note(agent)
+                _bypass_text = _bypass_note(agent)
                 _family_text = await _family_note(project, project_id, rid, turn, completed_turn)
                 try:
                     worker_instruction = _build_instruction(
@@ -3118,6 +3138,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         coverage=(_coverage(project, agent, graph, turn)
                          + (("\n" + _probe_text) if _probe_text else "")
                          + (("\n" + _handoff_text) if _handoff_text else "")
+                         + (("\n" + _bypass_text) if _bypass_text else "")
                          + (("\n" + _methods_text) if _methods_text else "")
                          + (("\n" + _family_text) if _family_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
@@ -4115,6 +4136,17 @@ async def _family_note(project, project_id: str, rid: str, turn: int,
             except Exception:
                 pass
         return text
+    except Exception:
+        return ""
+
+
+def _bypass_note(agent) -> str:
+    """首轮快攻片在打时，给协调者的一句纪律（P82）。"""
+    try:
+        if not getattr(agent.ctx, "bypass_active", False):
+            return ""
+        return ("【首轮快攻片在打】这一轮你只做两件事：看它的回报、为下一轮留方向。"
+                "不要自己下场打洞，也不要中途改它的方向——等它结束或卡住了再介入。")
     except Exception:
         return ""
 

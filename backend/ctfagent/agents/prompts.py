@@ -1725,6 +1725,24 @@ def build_subagents(objective: str = "getshell", *, raw_capability: bool = False
                     "DNS 用系统解析器，不要把查询钉死在 8.8.8.8。"
                     + recon_nmap + common_tail + kit_hint),
         },
+        # P82 旁路快攻（借 rui-ctf-agent 的 bypass）：首轮那一片，协调者不指挥它。
+        # 它的定位不是"多一个工人"，而是"一个不背协调职责、只管冲的执行者"：
+        # 不写计划、不做长报告、读入口→打题面功能→拿旗→写交接。
+        "bypass": {
+            "description": "首轮快攻：自己判断、自己动手，尽快拿旗（不规划、不做长报告）。",
+            "prompt": ("你是**快攻片**：这一道题现在只有你在打，没有人会给你方向。\n"
+                       "打法（按顺序，别绕）：\n"
+                       "1. 先把题面给的入口/路径/账号各打一次（http_request 或 run_cmd），看清它是什么；\n"
+                       "2. 题面提到什么功能就直接用那个功能：搜索、上传、渲染、导入、模板、导出、登录；\n"
+                       "3. 输入进了哪里就往哪里打（SQL/模板/命令/路径/SSRF/反序列化/越权）；\n"
+                       "4. 输入是被过滤的，先试编码/大小写/双重编码/参数名变体，一次只改一个维度；\n"
+                       "5. 见到形如 flag{...} 的东西立刻 report_flag（代码会自动扫，但你报了更快）；\n"
+                       "6. 拿到立足点/命令执行就往 /flag、环境变量、数据库、同链路内网找旗。\n"
+                       "节奏：一次工具调用要看得到新信息；同一条命令不要连打三次以上。"
+                       "本轮结束时用一两句话写清「做到哪、下一步、别做什么」。"
+                       "不要写计划、不要复述题面、不要做长报告。"
+                       "\n\n" + _WORKER_CAP_BLOCK_MARKER + "\n"),
+        },
         "web-exploit": {
             "description": "Web 漏洞利用：SQLi/XSS/SSRF/SSTI/XXE/LFI/上传/命令注入/反序列化/越权。",
             "prompt": ("你是 Web 漏洞利用专家。先读入口 HTML，打开其中的同站内容页（详情、条目、文章、图片、下载），"
@@ -1875,4 +1893,25 @@ def build_subagents(objective: str = "getshell", *, raw_capability: bool = False
                 _WORKER_CAP_BLOCK_MARKER,
                 worker_capability_block(_role, limit=24),
             )
+    if not allows_flag:
+        # 快攻片是"夺旗"专用的：红队/SRC 赛道不派（那边目标是 getshell/报告）
+        agents.pop("bypass", None)
     return agents
+
+def bypass_first_turn(*, enabled: bool, pass_n: int, turn: int, completed_turn: int,
+                      allows_flag: bool, no_scene: bool) -> bool:
+    """首轮是否只派「快攻片」。
+
+    借 rui-ctf-agent 的 bypass：它的定位是"首轮那一片，协调者不指挥它"，
+    依据是实测「首轮做完的 27 道题中位数 3.4 分钟——简单的题一个人最快」。
+    我们只在**第 1 遍的第一回合**用一次；第二轮起照常并行。
+    附件题（无靶机）不适用：它的打法是逆向/取证，不是"快攻打入口"。
+    """
+    try:
+        return bool(
+            enabled and int(pass_n) == 1 and allows_flag and not no_scene
+            and int(turn) == int(completed_turn) + 1
+        )
+    except (TypeError, ValueError):
+        return False
+
