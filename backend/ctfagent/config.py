@@ -295,6 +295,11 @@ class Settings(BaseSettings):
     # 实测教训：invalid_state 是**通用的状态冲突**（启动=槽位满、提示=已通关、提交=冲突），
     # 一次就收官会让一场 8 小时的任务在 68 分钟停掉。2 = 连续两次读题单都报结束才收场。
     benchmark_ended_polls: int = 2
+    # P77：开局探测（代码在靶场起来后先把入口认一遍：TCP/HTTP 标题/SSH banner）。
+    # 确定性的事不该花模型的回合去摸；结果作为"已确认事实"进图。
+    entry_probe_enabled: bool = True
+    entry_probe_timeout_sec: int = 8
+    entry_probe_connect_timeout_sec: int = 2
     # P74：代码在工具输出上自动扫旗并直接提交，不等模型主动 report_flag。
     auto_scan_flags: bool = True
     # 自动扫旗用的正则（默认只认 flag{...}；换比赛格式时改这里，不用改代码）。

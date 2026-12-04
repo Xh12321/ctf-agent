@@ -2950,6 +2950,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             agent.ctx.intent_closed = False
             _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
             _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
+            _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
             instruction = _build_instruction(
                 turn, target, graph, open_intents, steering, objective,
                 assigned=assigned, brief=brief, postex_phase=agent.ctx.postex_phase,
@@ -2964,6 +2965,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 flag_progress=_flag_progress(project, agent),
                 flag_closure=_flag_closure(project, agent, graph),
                 coverage=(_coverage(project, agent, graph, turn)
+                         + (("\n" + _probe_text) if _probe_text else "")
                          + (("\n" + _handoff_text) if _handoff_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
@@ -3090,6 +3092,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 worker_view = "worker"
                 _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
                 _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
+                _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
                 try:
                     worker_instruction = _build_instruction(
                         turn, target, graph, open_intents, steering, objective,
@@ -3107,6 +3110,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         flag_progress=_flag_progress(project, agent),
                         flag_closure=_flag_closure(project, agent, graph),
                         coverage=(_coverage(project, agent, graph, turn)
+                         + (("\n" + _probe_text) if _probe_text else "")
                          + (("\n" + _handoff_text) if _handoff_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
@@ -4071,6 +4075,41 @@ def _kb_nudge(agent, graph: dict | None, turn: int) -> str:
             "打法/payload 用 `kb_search`（同题型 writeup/手册/战术卡）。"
             "别在同一条死路上继续加请求。"
         )
+    except Exception:
+        return ""
+
+
+async def _entry_probe_note(project, project_id: str, rid: str, turn: int,
+                           completed_turn: int = 0) -> str:
+    """开局探测（P77）：只在本片开头、入口没探过时跑一次。
+
+    与 handoff 同理：只用"本片走过几回合"判断时机（续跑的全局 turn 不为 0）。
+    """
+    try:
+        if not bool(getattr(settings, "entry_probe_enabled", True)):
+            return ""
+        # 实测：循环里第一次拼指令时 turn 已经是 1（不是 0），所以"首回合"要按 <=1 判。
+        # 与 handoff 用同一个量（本片走过几回合），别再踩一次。
+        if max(0, int(turn) - int(completed_turn or 0)) > 1:
+            return ""
+        from ..entry_probe import probe_and_record, signature
+
+        sig = signature(project)
+        if not sig or sig == "[]":
+            return ""
+        cfg = (project or {}).get("config") or {}
+        if str(cfg.get("entry_probe_sig") or "") == sig:
+            return ""
+        text = await probe_and_record(project, project_id, rid)
+        if text:
+            try:
+                await emit(project_id, "log", {
+                    "level": "info",
+                    "message": "开局探测结果已注入（服务/标题/banner 作为已确认事实）",
+                }, run_id=rid or None)
+            except Exception:
+                pass
+        return text
     except Exception:
         return ""
 

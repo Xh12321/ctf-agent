@@ -187,3 +187,19 @@ python3 -m pytest backend/ctfagent -q
 | 二次查询走进程内倒排索引 | 3.6s 冷 → **1.6ms** 热（本地）/ 13.3s 冷 → **29ms** 热（容器内，经 HTTP 桥） | ✅ |
 | 工具注册 + 空参数报错 | `tool_names()` 与实注册一致（29 个）；`{}` → "需要 query 或 cve" | ✅ |
 | **容器内实调**（模拟模型经 `/agent-tools` 调用） | `POST …/vuln_search {"query":"spring boot actuator"}` → 200，返回 2 条带 PoC 路径；`{"query":"weblogic"}` → 29ms | ✅ |
+
+### C.5 P77 开局探测（代码先认入口）
+
+| 验的是什么 | 怎么验 | 结果 |
+|---|---|---|
+| 只探 scope 里的 host:port（不扩范围） | `entries_from_project`：targets+ports / `host:port` / 上限 6 | ✅ |
+| HTTP 取状态码 + Server + title；SSH 读 banner；连不上不抛 | 本地起 HTTP/横幅服务器实测 | ✅ |
+| 中文标题按 utf-8 解（不是乱码） | `内部审批台` 用例 | ✅ |
+| 总时长有上限（慢入口不拖开局） | `probe_project(total_timeout=0.5)` → [] 且 <2s | ✅ |
+| 结果进图（service 节点）+ 落日志 | 临时库断言 node 事件 | ✅ |
+| 同一入口只探一次（同回合 lead+worker 各调一次也不重探） | 并发两次 `probe_and_record` → 只探 1 次 | ✅ |
+| **端到端**（4 分钟、3 题池） | 每题**恰好 1 个** probe 节点：`HTTP 200，Server BackupPortal/1.0，title Backup Portal` / `Acme 内部门户` / `HTTP 500，Server Stall/0.0.1` | ✅ |
+
+> 踩到的坑（值得记）：循环里第一次拼回合指令时 `turn` 已经是 **1**，不是 0——按 `turn==0` 判"开局"
+> 会永远不触发（交接注入也踩过同一形态，见 C.3）。现在两处统一用"本片走过几回合 = turn - completed_turn"，
+> 且门限是 `<=1`。
