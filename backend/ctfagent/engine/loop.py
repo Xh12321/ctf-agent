@@ -2951,6 +2951,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
             _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
             _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
+            _methods_text = _methods_note(agent)
             instruction = _build_instruction(
                 turn, target, graph, open_intents, steering, objective,
                 assigned=assigned, brief=brief, postex_phase=agent.ctx.postex_phase,
@@ -2967,6 +2968,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 coverage=(_coverage(project, agent, graph, turn)
                          + (("\n" + _probe_text) if _probe_text else "")
                          + (("\n" + _handoff_text) if _handoff_text else "")
+                         + (("\n" + _methods_text) if _methods_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
@@ -3093,6 +3095,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
                 _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
                 _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
+                _methods_text = _methods_note(agent)
                 try:
                     worker_instruction = _build_instruction(
                         turn, target, graph, open_intents, steering, objective,
@@ -3112,6 +3115,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         coverage=(_coverage(project, agent, graph, turn)
                          + (("\n" + _probe_text) if _probe_text else "")
                          + (("\n" + _handoff_text) if _handoff_text else "")
+                         + (("\n" + _methods_text) if _methods_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
@@ -4075,6 +4079,19 @@ def _kb_nudge(agent, graph: dict | None, turn: int) -> str:
             "打法/payload 用 `kb_search`（同题型 writeup/手册/战术卡）。"
             "别在同一条死路上继续加请求。"
         )
+    except Exception:
+        return ""
+
+
+def _methods_note(agent) -> str:
+    """方法卡（P78）：代码验收过的可执行打法，每回合带一小段。"""
+    try:
+        from ..methods import render as _render
+
+        ws = str(getattr(agent, "workspace_dir", "") or "")
+        if not ws:
+            return ""
+        return _render(ws)
     except Exception:
         return ""
 

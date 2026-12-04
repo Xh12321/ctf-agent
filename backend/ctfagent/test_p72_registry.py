@@ -13,7 +13,7 @@ payload_probe / kb_search 只在 tool_names 里列了，实际清单只有 19 �
 测试构造：两个最小 AgentContext（Same scope/guard，``project={"config": {}}``）：
 - objective="flag" → 清单含 report_flag/request_hint，不含内网扫描三件套；
 - 默认 objective（getshell）→ 清单含 fscan_run/lan_sweep/channel_request，不含夺旗两件套。
-两次构造的并集应恰好等于 ``tool_names()`` 的全部 29 个名字，
+两次构造的并集应恰好等于 ``tool_names()`` 的全部 30 个名字，
 这样每个工具定义都能被检查到 name/description/inputSchema 三要素。
 """
 from __future__ import annotations
@@ -54,9 +54,9 @@ def _built(objective: str) -> dict[str, object]:
 
 
 def test_tool_names_count_and_key_tools():
-    """无 objective 时清单共 29 条，且包含 P69/P67/P75 新增的工具。"""
+    """无 objective 时清单共 30 条，且包含 P69/P67/P75 新增的工具。"""
     names = tool_names()
-    assert len(names) == 29, names
+    assert len(names) == 30, names
     assert len(set(names)) == len(names), "工具名不得重复"
     for name in KEY_TOOLS:
         assert name in names, f"{name} 不在 tool_names() 里"

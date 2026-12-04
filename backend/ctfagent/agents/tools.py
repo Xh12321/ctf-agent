@@ -3520,6 +3520,66 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         return _text(_fmt(res, query=q, cve=c))
 
     @tool(
+        "submit_methods",
+        "把**查到并核对过的打法**交成方法卡（下一回合起所有角色都能看到）。"
+        "代码会验收：必须有可执行内容（命令/URL/参数/路径/k=v）；标了 verified 必须"
+        "附核对时工具返回里的原话（quote）；给了 poc 路径必须真实存在；同名去重。"
+        "不合格会被逐条退回并说明原因。查 `kb_search`/`vuln_search` 之后用它。",
+        {
+            "type": "object",
+            "properties": {
+                "methods": {
+                    "type": "array",
+                    "description": "方法卡列表（1~6 条）",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "description": "这是什么打法（≤80 字）"},
+                            "steps": {
+                                "type": "array",
+                                "description": "可照抄的步骤：命令/请求/payload，一行一步",
+                                "items": {"type": "string"},
+                            },
+                            "verified": {"type": "boolean",
+                                         "description": "是否已对着靶标核对过（核对过才填 true）"},
+                            "quote": {"type": "string",
+                                      "description": "verified=true 时必填：核对时工具返回里的原话"},
+                            "poc": {"type": "string",
+                                    "description": "本地 PoC/模板路径（来自 vuln_search）"},
+                            "source": {"type": "string", "description": "来源（kb/vuln/自测）"},
+                        },
+                        "required": ["title", "steps"],
+                    },
+                },
+            },
+            "required": ["methods"],
+        },
+    )
+    async def submit_methods(args: dict) -> dict:
+        from ..methods import add as _add
+
+        items = args.get("methods")
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list) or not items:
+            return _text("methods 需要 1~6 条方法卡（数组）。", is_error=True)
+        try:
+            blob = await _tool_output_blob(ctx, limit_events=40)
+        except Exception:
+            blob = ""
+        res = _add(getattr(ctx, "workspace_dir", "") or "", items[:6], quote_blob=blob)
+        lines = []
+        for c in res.get("accepted") or []:
+            lines.append(f"✅ 收下：{c['title']}（{'已核对' if c['verified'] else '未核对'}）")
+        for c in res.get("rejected") or []:
+            lines.append(f"⛔ 退回：{c.get('title')} —— {c.get('reason')}")
+        for t in res.get("existing") or []:
+            lines.append(f"· 已有同名卡，跳过：{t}")
+        lines.append(f"共 {res.get('total', 0)} 张方法卡；下一回合起会带进指令。")
+        ok = bool(res.get("accepted")) or not res.get("rejected")
+        return _text("\n".join(lines), is_error=not ok)
+
+    @tool(
         "intel_share",
         "把一条侦察/分析结论写进**黑板**（情报总线），主智能体下一轮就能看到。"
         "副手（信息收集角色）用它回传：结论 + 证据（命令/关键输出）+ 置信度。"
@@ -4118,6 +4178,8 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         note_scan_coverage, lease_workspace, coverage_mark,
         # P67-M2 黑板情报总线 / P67-F3 payload 差异评估 / P69 知识库检索
         intel_share, intel_read, payload_probe, kb_search, vuln_search,
+        # P78 方法卡（代码验收后的可执行打法）
+        submit_methods,
         # P75 交接（下一片靠它恢复现场）
         write_handoff,
     ]
@@ -4519,6 +4581,8 @@ def tool_names(objective: str | None = None, *, project_cfg: dict | None = None,
     names.append("kb_search")
     # P76：漏洞情报检索（CVE → 本地现成 PoC）
     names.append("vuln_search")
+    # P78：方法卡（验收过的可执行打法）
+    names.append("submit_methods")
     # P75：交接（模型可主动写；不写由代码按事件轨迹自动生成）
     names.append("write_handoff")
     return names
