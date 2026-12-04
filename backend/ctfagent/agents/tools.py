@@ -3228,6 +3228,25 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         halted = halt_if_full_score(ctx)
         if halted:
             return halted
+        raw_ref = str((args or {}).get("path") or "")
+        # 证据收据把手：`ev:<sha>` / 裸 sha 前缀 / evidence/... 都按收据回读（P80）
+        _looks_ev = (
+            raw_ref.lower().startswith(("ev:", "evidence:"))
+            or (re.fullmatch(r"[0-9a-fA-F]{6,64}", raw_ref.strip() or "") is not None)
+        )
+        if _looks_ev:
+            try:
+                from ..evidence import read as _ev_read
+
+                off = int(args.get("offset") or 1)
+                lim = int(args.get("limit") or 400)
+                _t = _ev_read(str(ctx.workspace_dir), raw_ref, offset=off, limit=lim)
+                if _t:
+                    return _text(_t)
+                return _text(f"⛔ 没有这条证据收据：{raw_ref}（把手形如 ev:ab12cd34）",
+                             is_error=True)
+            except Exception:
+                pass
         path, why = _ws_path(args.get("path"))
         if path is None:
             return _text(f"⛔ {why}", is_error=True)
@@ -4225,6 +4244,20 @@ def _content_text(out) -> str:
     return str(out or "")
 
 
+def _set_tool_text(out, text: str):
+    """把工具返回的文本整体换掉（用于折叠重复输出），保持 dict 形状。"""
+    if isinstance(out, dict):
+        content = out.get("content")
+        if isinstance(content, list) and content:
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    item["text"] = text
+                    return out
+        return {"content": [{"type": "text", "text": text}],
+                "is_error": bool(out.get("is_error"))}
+    return text
+
+
 def _append_tool_text(out, extra: str):
     """把一段反馈追加到工具返回文本末尾（保持原有 dict 形状）。"""
     if not extra:
@@ -4242,6 +4275,27 @@ def _append_tool_text(out, extra: str):
 
 
 # P74：这些工具的输出可以扫旗（提交权在代码手里）。
+# 证据收据（P80）：哪些工具的输出值得落盘并折叠
+EVIDENCE_TOOLS_FOR_RECEIPT = frozenset({
+    "run_cmd", "http_request", "channel_request", "read_file",
+    "interactive_session", "payload_probe", "fscan_run", "lan_sweep",
+})
+
+# sha -> 本片内出现次数（按项目共享，跨角色也算）
+_EV_SEEN: dict[str, dict[str, int]] = {}
+
+
+def _ev_bump(project_id: str, sha: str) -> int:
+    d = _EV_SEEN.setdefault(str(project_id or ""), {})
+    n = int(d.get(sha, 0)) + 1
+    d[sha] = n
+    if len(d) > 800:
+        # 只留最近的：清一半，避免长跑把内存吃满
+        for k in list(d)[: len(d) // 2]:
+            d.pop(k, None)
+    return n
+
+
 FLAG_SCAN_TOOLS = frozenset({
     "run_cmd", "http_request", "channel_request",
     "read_file", "write_file", "edit_file", "interactive_session",
@@ -4399,26 +4453,44 @@ def _with_evidence_record(ctx, fn, submitter=None):
     name = str(getattr(fn, "_ctfagent_name", "") or "")
     record = name in EVIDENCE_TOOLS
     scan = name in FLAG_SCAN_TOOLS and submitter is not None
-    if not record and not scan:
+    receipt = name in EVIDENCE_TOOLS_FOR_RECEIPT
+    if not record and not scan and not receipt:
         return fn
 
     async def wrapper(args):
         out = await fn(args)
-        if scan:
+        raw = _content_text(out)
+        # ① 扫旗（必须在折叠之前：折叠过的正文里旗可能已经被截掉）
+        if scan and raw:
             try:
-                _t = _content_text(out)
-                note = (await _auto_submit_flags(ctx, submitter, _t, args)) if _t else ""
+                note = await _auto_submit_flags(ctx, submitter, raw, args)
             except Exception:
                 note = ""
             if note:
                 out = _append_tool_text(out, note)
+        # ② 证据收据 + 重复输出折叠
+        if receipt and raw:
+            try:
+                from ..evidence import fold as _fold, marker as _marker, save as _save
+
+                ws = str(getattr(ctx, "workspace_dir", "") or "")
+                if ws:
+                    rec = _save(ws, raw)
+                    seen = _ev_bump(getattr(ctx, "project_id", ""), rec["sha"])
+                    folded = _fold(raw, rec, seen)
+                    if folded != raw:
+                        out = _set_tool_text(out, folded)
+                    else:
+                        out = _append_tool_text(out, "\n" + _marker(rec))
+            except Exception:
+                pass
+        # ③ 事件里存**原始文本**（证据语料要全，不能存折叠后的）
         try:
-            text = _content_text(out)
-            if record and text:
+            if record and raw:
                 await emit(ctx.project_id, "tool_result", {
                     "tool": name,
-                    "stdout_preview": text[:20000],
-                    "flag_hits": flag_hits(text),
+                    "stdout_preview": raw[:20000],
+                    "flag_hits": flag_hits(raw),
                     "bridged": True,
                 }, run_id=getattr(ctx, "run_id", None))
         except Exception:
