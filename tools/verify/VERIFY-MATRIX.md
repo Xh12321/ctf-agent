@@ -428,3 +428,17 @@ slug 命中 ×3、正文命中 ×1、分数 ≥3 才算命中；技术词按"具
 
 顺带修正 P85 的结论：多回合题里 `delegate` **会**下发（本轮 `主手指派已下发 3`）——
 "空排"只发生在单回合就解决的题上。
+
+### E.6 scout / sweep 代码角色（P90/P91）
+
+| 角色 | 实现 | 纪律（抄 rui） |
+|---|---|---|
+| **scout** | `backend/ctfagent/scout.py`，开局探测后自动跑 | 只打平台给的地址；`QUICK_CREDS` **六组封顶**（root/root、root/toor、admin/admin、admin/password、ubuntu/ubuntu、test/test）；**三态判定**（`uid=` 成功 / `permission denied` 才算口令不行 / 连不上只记 note 不记死路）；**每主机整场一次**（靠图节点判重）；命中即停并把 `cred` 节点写进攻击图 |
+| **sweep** | `backend/ctfagent/sweep.py` + 工具 `sweep_host(name)` | 9 条只读命令（身份/网卡路由/hosts邻居/监听端口/用户家目录/env/定时任务/找旗文件/找旗内容），单条超时 14s、总预算 120s；结果自动扫旗；工具表 31 → **32** |
+
+单元测试：`test_p90_scout.py`（4 例：六组封顶、命中记 cred、拒绝记 negative 且只记一次、连不上不记死路）、
+`test_p91_sweep.py`（4 例：9 条且全只读、逐条回显、摘要计数、空会话提示）。全量 1251 passed。
+
+> **真实平台验证没做成**：这次 token 的 task（`task_202612p44cvlue4p`）在本轮准备验证时被平台标记
+> `already finished`（HTTP 409），无法再起靶场。最终成绩停在 **19/63 完成、5650 分**
+> （另 b-01 2/4、b-02 2/6、b-03 0/4 旗）；参考成绩是 22380 分 / 73 旗。

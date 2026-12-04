@@ -3539,6 +3539,41 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         return _text(_fmt(res, query=q, cve=c))
 
     @tool(
+        "sweep_host",
+        "立足点只读侦察：通过一个活动会话把 9 条固定命令一次跑完"
+        "（身份/网卡路由/hosts邻居/监听端口/用户家目录/env/定时任务/找旗文件/找旗内容）。"
+        "拿到 shell 或 webshell 会话后先跑它，别自己一条条敲。",
+        {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string",
+                         "description": "活动会话名（interactive_session action=start 时用的 name，默认 s1）"},
+            },
+            "required": [],
+        },
+    )
+    async def sweep_host(args: dict) -> dict:
+        from .interactive import registry_for
+        from ..sweep import render as _render, run_through as _run_through, summarize as _summ
+
+        name = str((args or {}).get("name") or "s1").strip() or "s1"
+        reg = registry_for(ctx)
+        sess = reg.get(name)
+        if sess is None:
+            return _text(f"没有活动会话 {name}：先用 interactive_session action=start 起一个，"
+                         f"再 sweep_host。", is_error=True)
+        items = await _run_through(sess)
+        text = _render(items)
+        try:
+            await emit(ctx.project_id, "log", {
+                "level": "info",
+                "message": f"sweep 完成（会话 {name}）：{_summ(items)}",
+            }, run_id=ctx.run_id)
+        except Exception:
+            pass
+        return _text(text)
+
+    @tool(
         "delegate",
         "把一件具体的活排给某个工人，**下一回合**它会拿到这条指派去做。"
         "你每回合自己动手的次数有限（预算），超了就用它把下一步交出去——"
@@ -4245,6 +4280,8 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         submit_methods,
         # P85 主手把活排给工人（配合 lead 动手预算）
         delegate,
+        # P91 立足点只读侦察（9 条固定命令一次跑完）
+        sweep_host,
         # P75 交接（下一片靠它恢复现场）
         write_handoff,
     ]
@@ -4343,6 +4380,7 @@ def _ev_bump(project_id: str, sha: str) -> int:
 
 
 FLAG_SCAN_TOOLS = frozenset({
+    "sweep_host",
     "run_cmd", "http_request", "channel_request",
     "read_file", "write_file", "edit_file", "interactive_session",
     "fscan_run", "lan_sweep", "payload_probe",
@@ -4721,6 +4759,8 @@ def tool_names(objective: str | None = None, *, project_cfg: dict | None = None,
     names.append("submit_methods")
     # P85：主手把活排给工人（配合 lead 动手预算）
     names.append("delegate")
+    # P91：立足点只读侦察
+    names.append("sweep_host")
     # P75：交接（模型可主动写；不写由代码按事件轨迹自动生成）
     names.append("write_handoff")
     return names

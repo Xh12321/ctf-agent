@@ -4286,6 +4286,17 @@ async def _entry_probe_note(project, project_id: str, rid: str, turn: int,
         if str(cfg.get("entry_probe_sig") or "") == sig:
             return ""
         text = await probe_and_record(project, project_id, rid)
+        # P90 scout：入口探完，顺手把 SSH 常见口令试掉（代码做，不占主手注意力）。
+        try:
+            if bool(getattr(settings, "scout_ssh_quick", True)):
+                from ..scout import probe_and_record as _scout_probe
+
+                _ports = [int(x) for x in str(getattr(settings, "scout_ssh_ports", "22,2222")).split(",")
+                          if str(x).strip().isdigit()] or [22]
+                await _scout_probe(project, ssh_ports=_ports,
+                                   budget_sec=float(getattr(settings, "scout_budget_sec", 40) or 40))
+        except Exception:
+            pass
         if text:
             try:
                 await emit(project_id, "log", {
