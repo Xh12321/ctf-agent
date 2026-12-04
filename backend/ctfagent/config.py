@@ -295,6 +295,12 @@ class Settings(BaseSettings):
     # 实测教训：invalid_state 是**通用的状态冲突**（启动=槽位满、提示=已通关、提交=冲突），
     # 一次就收官会让一场 8 小时的任务在 68 分钟停掉。2 = 连续两次读题单都报结束才收场。
     benchmark_ended_polls: int = 2
+    # P86：知识库自动供给——代码按局面（题面技术词 + 开局探测的产品指纹）主动查库，
+    # 把命中的战术卡/已知漏洞+本地 PoC **路径**注入回合指令。实测：模型自己调 kb_search
+    # 的次数是 0（12 道真实题、含 1panel/TCP pwn/JS 沙箱/反序列化），提示词路线无效。
+    knowledge_auto_supply: bool = True
+    knowledge_auto_cards: int = 2
+    knowledge_auto_vulns: int = 2
     # P84：lead 每回合最多自己执行几次「动手类」工具（run_cmd/http_request/…）。
     # 0=不限（旧行为）。目的：把连续的工具循环交回工人，lead 只做规划与收口。
     # 默认 2 来自 2026-12-04 在 mk-hard（多步难题）上的 A/B：

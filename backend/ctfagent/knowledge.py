@@ -1,0 +1,301 @@
+"""知识库自动供给（P86）：**代码按局面主动查库并注入**，不指望模型自己去调工具。
+
+## 为什么（这是当前最大的问题）
+
+用户的原话："知识库没用上，需要把知识库用上"。实测数据也证实：
+
+- 上一轮 bctf 跑：1369 次工具调用里 `kb_search` **0 次**；
+- 这两天在真实 TSecBench 上跑了 12 道题（含 1panel 面板、TCP 协议 pwn、JS 沙箱、
+  反序列化白名单、WAF 自定义过滤），`kb_search` / `vuln_search` / `submit_methods`
+  依旧 **0 次**——模型对自己"扫+试"这条路已经足够自信，不会去查库。
+
+而提示词路线已经证明无效（P71 加了纪律、P76 加了工具、P78 加了验收，调用数仍是 0）。
+P77（开局探测）和 P78（方法卡注入）给的是另一条已验证有效的路：**把"查"变成代码动作，
+把结果直接拼进回合指令**。
+
+## 做什么
+
+每回合（信号变化时）代码自己查两类库，把**命中项的文件路径**注入指令：
+
+1. **战术卡**（`playbooks/cards/*.md`，81 张）：按题面/图里的技术关键词命中
+   （WAF / 反序列化 / 沙箱 / SSTI / 上传 / SSRF / 提权 / 固件 / 云 …）；
+2. **已知漏洞 + 本地 PoC**（`tools/nuclei_kit`，3836 个 CVE）：按开局探测拿到的
+   `Server` 产品指纹查 `vuln_search`，给出 CVE 号 + PoC 文件路径。
+
+注入的每一项都带**真实文件路径**，并要求模型 `read_file` 读原文再照抄；
+每条只注入一次（seen 集合去重），信号变化（新服务/新产品）时再补。
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+from typing import Any
+
+# 技术关键词 → 检索词（用于命中战术卡 / 手册）
+TECH_MAP: dict[str, str] = {
+    "waf": "waf 绕过",
+    "过滤": "waf 绕过",
+    "bypass": "bypass 绕过",
+    "反序列化": "反序列化",
+    "序列化": "反序列化",
+    "沙箱": "沙箱 逃逸",
+    "sandbox": "沙箱 逃逸",
+    "模板": "ssti 模板注入",
+    "ssti": "ssti 模板注入",
+    "上传": "文件上传 绕过",
+    "upload": "文件上传 绕过",
+    "sql": "sql 注入",
+    "注入": "sql 注入",
+    "ssrf": "ssrf",
+    "xxe": "xxe",
+    "xml": "xxe",
+    "越权": "越权 idor",
+    "idor": "越权 idor",
+    "jwt": "jwt",
+    "ldap": "ldap 注入",
+    "原型链": "原型链污染",
+    "prototype": "原型链污染",
+    "命令执行": "命令执行 rce",
+    "rce": "命令执行 rce",
+    "提权": "提权",
+    "固件": "固件 逆向",
+    "嵌入式": "固件 逆向",
+    "mcu": "固件 逆向",
+    "逆向": "逆向 分诊",
+    "二进制": "二进制 分诊",
+    "pwn": "缓冲区 溢出",
+    "缓冲区": "缓冲区 溢出",
+    "堆": "堆利用",
+    "云": "云 元数据",
+    "s3": "对象存储 云",
+    "对象存储": "对象存储 云",
+    "k8s": "kubernetes 容器",
+    "容器": "容器 逃逸",
+    "docker": "容器 逃逸",
+    "jndi": "jndi 注入",
+    "xss": "xss",
+    "csrf": "csrf",
+    "条件竞争": "条件竞争",
+    "弱口令": "弱口令 爆破",
+    "会话": "令牌 会话 伪造",
+    "token": "令牌 会话 伪造",
+    "路径穿越": "路径穿越 任意文件读",
+    "文件读取": "路径穿越 任意文件读",
+    "日志": "日志 注入",
+    "ssti ": "ssti 模板注入",
+    # 2026-12-04 实测补充：真实题面里的说法（第一批 3 题里 2 题没命中任何词）
+    "隔离": "沙箱 逃逸",
+    "执行上下文": "沙箱 逃逸",
+    "javascript": "沙箱 逃逸",
+    "python": "沙箱 逃逸",
+    "许可证": "固件 逆向",
+    "license": "固件 逆向",
+    "校验": "固件 逆向",
+    "序列号": "固件 逆向",
+    "授权码": "固件 逆向",
+    "混淆": "逆向 分诊",
+    "obfusc": "逆向 分诊",
+    "rc4": "加密 逆向",
+    "aes": "加密 逆向",
+    "base64": "编码 绕过",
+    "编码": "编码 绕过",
+    "预览": "格式转换 利用",
+    "格式转换": "格式转换 利用",
+    "报表": "模板 注入",
+    "代码审计": "代码审计 分诊",
+    "图数据库": "图数据库 注入",
+    "ai": "大模型 提示注入",
+    "大模型": "大模型 提示注入",
+    "模型": "大模型 提示注入",
+    "mcp": "mcp 协议",
+    "智能体": "大模型 提示注入",
+    "工作流": "工作流 利用",
+    "网关": "网关 绕过",
+    "代理": "代理 绕过",
+    "反代": "代理 绕过",
+    "websocket": "websocket",
+    "grpc": "grpc",
+    "redis": "redis 未授权",
+    "mysql": "数据库 利用",
+    "postgres": "数据库 利用",
+    "mongodb": "数据库 利用",
+    "elasticsearch": "elasticsearch 未授权",
+    "面板": "面板 未授权",
+    "diagnostic": "诊断 面板",
+    "诊断": "诊断 面板",
+    "os command": "命令执行 rce",
+    "命令注入": "命令执行 rce",
+    "文件包含": "文件包含",
+    "lfi": "文件包含",
+    "rfi": "文件包含",
+    "ssrf": "ssrf",
+    "xxe": "xxe",
+}
+
+_GENERIC = frozenset({
+    "nginx", "apache", "httpd", "python", "basehttp", "werkzeug", "gunicorn",
+    "uvicorn", "tomcat", "jetty", "node", "nodejs", "express", "flask",
+    "fastapi", "envoy", "iis", "openresty", "cloudflare",
+})
+_SERVER_RE = re.compile(r"server\s*[:=]?\s*([A-Za-z][A-Za-z0-9_.+\-]{2,40})", re.I)
+
+
+def _squash(s: Any) -> str:
+    return " ".join(str(s or "").split())
+
+
+def techs_of(text: str) -> list[str]:
+    """文本里命中的技术关键词（去重、保序）。"""
+    low = str(text or "").lower()
+    out: list[str] = []
+    for kw, term in TECH_MAP.items():
+        if kw in low and term not in out:
+            out.append(term)
+    return out[:6]
+
+
+def products_of(graph: dict | None) -> list[str]:
+    """从图节点里抽产品指纹（开局探测写进去的 Server/title）。"""
+    out: list[str] = []
+    for n in (graph or {}).get("nodes") or []:
+        blob = f"{n.get('title') or ''} {n.get('detail') or ''}"
+        for m in _SERVER_RE.finditer(blob):
+            tok = re.split(r"[/\s]", m.group(1).lower())[0].strip(".,;:")
+            if len(tok) >= 3 and tok not in _GENERIC and tok not in out:
+                out.append(tok)
+    return out[:4]
+
+
+def _corpus(project: dict | None, graph: dict | None) -> str:
+    """信号语料：题面 + 图节点（探测到的产品/接口/技术词都在节点里）。"""
+    parts = [_squash(((project or {}).get("config") or {}).get("description")
+                     or (project or {}).get("name"))]
+    for n in (graph or {}).get("nodes") or []:
+        parts.append(f"{n.get('title') or ''} {n.get('detail') or ''}")
+    return " ".join(parts)
+
+
+def signature(project: dict | None, graph: dict | None) -> str:
+    """信号指纹：题面技术词 + 产品指纹。变了才重新查库。"""
+    desc = _corpus(project, graph)
+    techs = techs_of(desc)
+    prods = products_of(graph)
+    return hashlib.sha256(("|".join(techs) + "#" + "|".join(prods)).encode()).hexdigest()[:16]
+
+
+def pick_cards(techs: list[str], *, limit: int = 2, seen: set[str] | None = None) -> list[dict]:
+    """按技术词查战术卡（只要路径真实存在、且没注入过）。"""
+    from .kb import kb_search
+
+    out: list[dict] = []
+    for term in techs:
+        try:
+            res = kb_search(term, kind="cards", limit=3)
+        except Exception:
+            continue
+        for c in res.get("cards") or []:
+            path = str(c.get("path") or "")
+            if not path or path in (seen or set()):
+                continue
+            if not (Path(__file__).resolve().parents[2] / path).exists():
+                continue
+            out.append({"kind": "card", "title": _squash(c.get("title") or path)[:80],
+                        "path": path, "term": term, "gist": excerpt(path, kind="card")})
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def pick_vulns(products: list[str], *, limit: int = 2, seen: set[str] | None = None) -> list[dict]:
+    """按产品指纹查本地漏洞情报（CVE + PoC 路径）。"""
+    from .vuln import search as vuln_search
+
+    out: list[dict] = []
+    for prod in products:
+        try:
+            res = vuln_search(query=prod, topn=3)
+        except Exception:
+            continue
+        for r in res:
+            path = str(r.get("path") or "")
+            if not path or path in (seen or set()):
+                continue
+            if not (Path(__file__).resolve().parents[2] / path).exists():
+                continue
+            cves = ",".join(r.get("cves") or []) or "（无 CVE 号）"
+            out.append({"kind": "vuln", "title": f"{cves} {_squash(r.get('name'))[:70]}",
+                        "path": path, "term": prod, "gist": excerpt(path, kind="vuln")})
+            if len(out) >= limit:
+                return out
+    return out
+
+
+_CMD_RE = re.compile(r"^\s*(?:\$\s*)?((?:curl|nmap|python3?|nc|sqlmap|ffuf|gobuster|"
+                     r"bash|sh|cat|readelf|objdump|strings|openssl|jwt_tool|chisel|socat)\b.*)$")
+
+
+def excerpt(path: str, *, kind: str = "card", max_chars: int = 420) -> str:
+    """从卡/模板里摘出"能直接照抄的东西"（命令优先，其次正文）。
+
+    实测教训：只注入文件路径时，模型**不会去读**（3 题 0 次 read_file），
+    所以内容必须随注入一起给，路径只作为"要细节再去读"的补充。
+    """
+    try:
+        p = Path(__file__).resolve().parents[2] / str(path or "")
+        raw = p.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return ""
+    lines = [ln.rstrip() for ln in raw.splitlines()]
+    # 去 front-matter / 空行
+    body: list[str] = []
+    fence = False
+    for ln in lines:
+        if ln.strip() in ("---", "```"):
+            fence = not fence if ln.strip() == "```" else fence
+            continue
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        body.append(ln)
+    cmds = [ln.strip() for ln in body if _CMD_RE.match(ln)]
+    picked: list[str] = []
+    for c in cmds[:6]:
+        picked.append(c[:200])
+    if len(picked) < 2:
+        extra = [ln.strip() for ln in body if not ln.strip().startswith(("-", "*"))][:6]
+        picked += [e[:200] for e in extra if e not in picked]
+    text = " / ".join(picked)
+    return text[:max_chars]
+
+
+def render(items: list[dict], *, max_chars: int = 1100) -> str:
+    """渲染成提示词片段：每条都带真实文件路径，并要求先读原文。"""
+    if not items:
+        return ""
+    lines = ["【本地知识库命中（代码按本题局面自动查的，不是模型记忆）】"]
+    for it in items:
+        head = "战术卡" if it["kind"] == "card" else "已知漏洞"
+        lines.append(f"· {head}：{it['title']}")
+        if it.get("gist"):
+            lines.append("  要点：" + it["gist"][:420])
+        lines.append("  原文：" + it["path"])
+    lines.append("用法：上面是要点，照抄前用 `read_file` 读原文核对版本/前置条件；"
+                 "对不上就当线索，别当答案。")
+    return "\n".join(lines)[:max_chars]
+
+
+def build(project: dict | None, graph: dict | None, *, seen: set[str] | None,
+          limit_cards: int = 2, limit_vuln: int = 2) -> tuple[str, list[dict]]:
+    """查库 + 渲染。返回 (文本, 新注入项)。seen 由调用方维护。"""
+    seen = seen if seen is not None else set()
+    desc = _corpus(project, graph)
+    techs = techs_of(desc)
+    prods = products_of(graph)
+    if not techs and not prods:
+        return "", []
+    cards = pick_cards(techs, limit=limit_cards, seen=seen)
+    vulns = pick_vulns(prods, limit=limit_vuln, seen=seen)
+    items = cards + vulns
+    if not items:
+        return "", []
+    return render(items), items

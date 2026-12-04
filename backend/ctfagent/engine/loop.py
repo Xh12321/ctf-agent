@@ -2986,6 +2986,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
             _methods_text = _methods_note(agent)
             _bypass_text = _bypass_note(agent)
+            _kb_auto_text = await _knowledge_note(project, project_id, agent, rid, graph)
             _family_text = await _family_note(project, project_id, rid, turn, completed_turn)
             instruction = _build_instruction(
                 turn, target, graph, open_intents, steering, objective,
@@ -3003,6 +3004,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 coverage=(_coverage(project, agent, graph, turn)
                          + (("\n" + _probe_text) if _probe_text else "")
                          + (("\n" + _handoff_text) if _handoff_text else "")
+                         + (("\n" + _kb_auto_text) if _kb_auto_text else "")
                          + (("\n" + _bypass_text) if _bypass_text else "")
                          + (("\n" + _methods_text) if _methods_text else "")
                          + (("\n" + _family_text) if _family_text else "")
@@ -3175,6 +3177,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
                 _methods_text = _methods_note(agent)
                 _bypass_text = _bypass_note(agent)
+                _kb_auto_text = await _knowledge_note(project, project_id, agent, rid, graph)
                 _family_text = await _family_note(project, project_id, rid, turn, completed_turn)
                 try:
                     worker_instruction = _build_instruction(
@@ -3195,6 +3198,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         coverage=(_coverage(project, agent, graph, turn)
                          + (("\n" + _probe_text) if _probe_text else "")
                          + (("\n" + _handoff_text) if _handoff_text else "")
+                         + (("\n" + _kb_auto_text) if _kb_auto_text else "")
                          + (("\n" + _bypass_text) if _bypass_text else "")
                          + (("\n" + _methods_text) if _methods_text else "")
                          + (("\n" + _family_text) if _family_text else "")
@@ -4192,6 +4196,45 @@ async def _family_note(project, project_id: str, rid: str, turn: int,
                 _FAMILY_LOGGED.add(str(rid or ""))
             except Exception:
                 pass
+        return text
+    except Exception:
+        return ""
+
+
+async def _knowledge_note(project, project_id: str, agent, rid: str,
+                         graph) -> str:
+    """知识库自动供给（P86）：信号（题面技术词 / 产品指纹）变了就查一次库并注入。
+
+    为什么不是提示词：实测 12 道真实题里模型自己调 `kb_search` 0 次。P77/P78 已经证明
+    "代码查完直接拼进指令"这条路有效，这里照同一个套路做。
+    """
+    try:
+        if not bool(getattr(settings, "knowledge_auto_supply", True)):
+            return ""
+        from ..knowledge import build as _kb_build, signature as _kb_sig
+
+        sig = _kb_sig(project, graph)
+        if sig and sig == str(getattr(agent.ctx, "_kb_auto_sig", "") or ""):
+            return ""
+        seen = set(getattr(agent.ctx, "_kb_auto_seen", None) or set())
+        text, items = _kb_build(
+            project, graph, seen=seen,
+            limit_cards=int(getattr(settings, "knowledge_auto_cards", 2) or 2),
+            limit_vuln=int(getattr(settings, "knowledge_auto_vulns", 2) or 2),
+        )
+        agent.ctx._kb_auto_sig = sig
+        if not items:
+            return ""
+        seen |= {str(it.get("path") or "") for it in items if it.get("path")}
+        agent.ctx._kb_auto_seen = seen
+        kinds = ("卡", "洞")
+        counts = (sum(1 for i in items if i.get("kind") == "card"),
+                  sum(1 for i in items if i.get("kind") == "vuln"))
+        await emit(project_id, "log", {
+            "level": "info",
+            "message": "知识库自动命中：" + "、".join(f"{k}{v} 条" for k, v in zip(kinds, counts) if v)
+                       + "（已注入回合指令，含文件路径）",
+        }, run_id=rid or None)
         return text
     except Exception:
         return ""

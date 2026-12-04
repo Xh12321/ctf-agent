@@ -475,7 +475,21 @@ def flag_progress_line(project: dict | None, flags_correct: int = 0,
     left = needed - got
     hint = ("别在第 1 个之后收工：先把『还差的位置』落进图（flag 常见位置：配置/环境变量/数据库表/"
             "管理后台/文件系统/另一个服务），再派 flag-hunt") if got >= 1 else "本题是多 flag，别拿一个就停"
-    return (f"【本题共 {needed} 个 flag，已拿 {got}/{needed} → 还差 {left} 个；{hint}】")
+    # P87：还缺哪一面（平台序号）+ 按层找的纪律（借 rui flag_index_note / REMAINING_HYP）
+    idx_note = ""
+    try:
+        bm = cfg.get("benchmark") or {}
+        got_idx = [int(x) for x in str(bm.get("matched_flag_index") or "").replace("，", ",").split(",")
+                   if str(x).strip().isdigit()]
+        got_idx = sorted(set(got_idx))
+        if got_idx and len(got_idx) < needed:
+            miss = [i for i in range(1, needed + 1) if i not in got_idx]
+            idx_note = (f"（平台序号：已得 {'、'.join(map(str, got_idx))}；"
+                        f"还缺 {'、'.join(map(str, miss[:8]))}）")
+    except Exception:
+        idx_note = ""
+    layer = "；按层找：低权限处 → 提权/换账号后 → 另一个服务"
+    return (f"【本题共 {needed} 个 flag，已拿 {got}/{needed} → 还差 {left} 个{idx_note}；{hint}{layer}】")
 
 
 def ctf_full_score(

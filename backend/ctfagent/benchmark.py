@@ -1264,9 +1264,13 @@ async def submit_flag(sub_project: dict, flag: str) -> dict:
         return {"correct": False, "error": e.code, "message": e.message,
                 "duplicate": e.code == "duplicate"}
     note_platform_alive(scope)
+    # P87（借 rui flag_index_note）：平台判对时会告诉这是**第几面**旗
+    # （matched_flag_index）。记下来，任务书里就能写"已得哪几面、还缺哪几面"——
+    # 多旗题常常一面在低权限处、一面要提权之后，知道缺哪面才知道往哪层找。
     cache = {
         key: res[key]
-        for key in ("cumulative_score", "correct_flag_count")
+        for key in ("cumulative_score", "correct_flag_count",
+                    "matched_flag_index", "total_flag_count")
         if res.get(key) is not None
     }
     if cache:
