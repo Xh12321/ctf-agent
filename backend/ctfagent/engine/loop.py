@@ -2952,6 +2952,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
             _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
             _methods_text = _methods_note(agent)
+            _family_text = await _family_note(project, project_id, rid, turn, completed_turn)
             instruction = _build_instruction(
                 turn, target, graph, open_intents, steering, objective,
                 assigned=assigned, brief=brief, postex_phase=agent.ctx.postex_phase,
@@ -2969,6 +2970,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                          + (("\n" + _probe_text) if _probe_text else "")
                          + (("\n" + _handoff_text) if _handoff_text else "")
                          + (("\n" + _methods_text) if _methods_text else "")
+                         + (("\n" + _family_text) if _family_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
@@ -3096,6 +3098,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
                 _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
                 _methods_text = _methods_note(agent)
+                _family_text = await _family_note(project, project_id, rid, turn, completed_turn)
                 try:
                     worker_instruction = _build_instruction(
                         turn, target, graph, open_intents, steering, objective,
@@ -3116,6 +3119,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                          + (("\n" + _probe_text) if _probe_text else "")
                          + (("\n" + _handoff_text) if _handoff_text else "")
                          + (("\n" + _methods_text) if _methods_text else "")
+                         + (("\n" + _family_text) if _family_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
@@ -4079,6 +4083,38 @@ def _kb_nudge(agent, graph: dict | None, turn: int) -> str:
             "打法/payload 用 `kb_search`（同题型 writeup/手册/战术卡）。"
             "别在同一条死路上继续加请求。"
         )
+    except Exception:
+        return ""
+
+
+_FAMILY_LOGGED: set[str] = set()
+
+
+async def _family_note(project, project_id: str, rid: str, turn: int,
+                       completed_turn: int = 0) -> str:
+    """同族迁移（P79）：只在本片开头算一次（要查同父项目下每题的节点，不便宜）。
+
+    同族判定与可迁移内容见 family.py；这里只负责时机、注入与留痕。
+    """
+    try:
+        if max(0, int(turn) - int(completed_turn or 0)) > 1:
+            return ""
+        from ..family import note as _family_note_text, siblings as _sibs
+
+        text = await _family_note_text(project)
+        if text and str(rid or "") not in _FAMILY_LOGGED:
+            try:
+                n = len(await _sibs(project))
+                await emit(project_id, "log", {
+                    "level": "info",
+                    "message": f"同族迁移：{n} 道同族题，已把可复用打法/凭据/脚本注入本片",
+                }, run_id=rid or None)
+                if len(_FAMILY_LOGGED) > 4000:
+                    _FAMILY_LOGGED.clear()
+                _FAMILY_LOGGED.add(str(rid or ""))
+            except Exception:
+                pass
+        return text
     except Exception:
         return ""
 
