@@ -20,6 +20,8 @@ from types import SimpleNamespace
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
+import re  # noqa: E402
+
 from backend.ctfagent import knowledge as K  # noqa: E402
 
 
@@ -123,3 +125,36 @@ def test_card_index_covers_playbooks():
     assert len(idx) >= 70, len(idx)
     assert all(i["path"].endswith(".md") for i in idx)
     assert any("cd-117" in i["slug"] for i in idx)
+
+
+# ---------------------------------------------------------------------------
+# P89 按服务选字典（内网横向）
+# ---------------------------------------------------------------------------
+
+
+def test_services_of_detects_ports_and_banners():
+    graph = {"nodes": [
+        {"title": "172.19.0.3:22 ssh", "detail": "SSH-2.0-OpenSSH_8.9p1"},
+        {"title": "172.18.0.2:6379", "detail": "redis 6.0"},
+        {"title": "172.18.0.4:8080 panel", "detail": "Flask/gunicorn"},
+    ]}
+    svcs = K.services_of(graph)
+    assert {"ssh", "redis", "panel"} <= set(svcs), svcs
+
+
+def test_creds_hint_points_to_real_wordlists():
+    text = K.creds_hint(["ssh", "redis"])
+    assert "hydra" in text and "ctf_creds.txt" in text
+    for path in re.findall(r"tools/wordlists/[\w./-]+", text):
+        assert (REPO / path).exists(), path
+
+
+def test_build_includes_service_hint_and_dedupes():
+    graph = {"nodes": [{"title": "10.0.0.9:22", "detail": "OpenSSH_8.9"}]}
+    proj = {"config": {"description": "企业内网多主机渗透"}}
+    text, items = K.build(proj, graph, seen=set())
+    assert "按服务选字典" in text, text[:200]
+    assert any(i["kind"] == "svc" for i in items)
+    seen = {i["path"] for i in items}
+    _, again = K.build(proj, graph, seen=seen)
+    assert not any(i["kind"] == "svc" for i in again), "同一批服务不该重复注入字典提示"

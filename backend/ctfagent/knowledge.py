@@ -28,6 +28,7 @@ P77（开局探测）和 P78（方法卡注入）给的是另一条已验证有�
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,16 @@ TECH_MAP: dict[str, str] = {
     "文件读取": "路径穿越 任意文件读",
     "日志": "日志 注入",
     "ssti ": "ssti 模板注入",
+    "内网": "内网 横向",
+    "横向": "内网 横向",
+    "多阶段": "内网 横向",
+    "跳板": "内网 横向",
+    "全链路": "内网 横向",
+    "多主机": "内网 横向",
+    "apt": "内网 横向",
+    "防线": "内网 横向",
+    "内网渗透": "内网 横向",
+    "ssrf": "ssrf",
     # 2026-12-04 实测补充：真实题面里的说法（第一批 3 题里 2 题没命中任何词）
     "隔离": "沙箱 逃逸",
     "执行上下文": "沙箱 逃逸",
@@ -165,6 +176,7 @@ _CARD_RULES: dict[str, tuple[str, ...]] = {
     "条件竞争": ("race", "toctou", "one-shot"),
     "大模型 提示注入": ("llm", "endpoint", "prompt", "hijack"),
     "编码 绕过": ("base64", "encoding", "obfusc", "permutation", "charset"),
+    "内网 横向": ("lateral", "pivot", "multistage", "ops-service", "chain", "tunnel"),
     "加密 逆向": ("rsa", "chacha", "aes", "crypto", "nonce", "lcg", "crc"),
 }
 
@@ -219,6 +231,70 @@ def _corpus(project: dict | None, graph: dict | None) -> str:
     for n in (graph or {}).get("nodes") or []:
         parts.append(f"{n.get('title') or ''} {n.get('detail') or ''}")
     return " ".join(parts)
+
+
+# 端口 → 服务名（用于"该用哪本字典"的代码化提示，P89）
+_PORT_SERVICE = {
+    22: "ssh", 2222: "ssh", 21: "ftp", 6379: "redis", 3306: "mysql",
+    9200: "elasticsearch", 5601: "panel", 8080: "panel", 8081: "panel",
+    9000: "panel", 10086: "panel", 80: "web_login", 443: "web_login",
+}
+_BANNER_SERVICE = (
+    ("openssh", "ssh"), ("ssh-", "ssh"), ("vsftpd", "ftp"), ("pure-ftpd", "ftp"),
+    ("redis", "redis"), ("mysql", "mysql"), ("mariadb", "mysql"),
+    ("elasticsearch", "elasticsearch"),
+)
+
+
+def services_of(graph: dict | None) -> list[str]:
+    """从图节点里认出"已经摸到的服务"（端口或 banner）。"""
+    out: list[str] = []
+    for n in (graph or {}).get("nodes") or []:
+        blob = f"{n.get('title') or ''} {n.get('detail') or ''}".lower()
+        for m in re.finditer(r":(\d{2,5})\b", blob):
+            svc = _PORT_SERVICE.get(int(m.group(1)))
+            if svc and svc not in out:
+                out.append(svc)
+        for key, svc in _BANNER_SERVICE:
+            if key in blob and svc not in out:
+                out.append(svc)
+    return out[:5]
+
+
+def creds_hint(services: list[str], *, max_chars: int = 520) -> str:
+    """按服务查"该试哪本字典/怎么打/限速多少"（读 tools/wordlists/service_creds.json）。"""
+    if not services:
+        return ""
+    try:
+        p = Path(__file__).resolve().parents[2] / "tools" / "wordlists" / "service_creds.json"
+        table = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    svcs = (table.get("services") or {})
+    lines: list[str] = []
+    for svc in services:
+        spec = svcs.get(svc)
+        if not isinstance(spec, dict):
+            continue
+        bits = []
+        how = _squash(spec.get("how"))[:150]
+        if how:
+            bits.append(how)
+        pw = [str(x) for x in (spec.get("passwords") or [])]
+        if pw:
+            bits.append("字典：" + "、".join(pw[:2]))
+        rate = _squash(spec.get("rate_limit"))[:110]
+        if rate:
+            bits.append("限速：" + rate)
+        tips = [str(x) for x in (spec.get("tips") or [])][:1]
+        if tips:
+            bits.append("提示：" + _squash(tips[0])[:110])
+        if bits:
+            lines.append(f"· {svc}：" + "；".join(bits))
+    if not lines:
+        return ""
+    head = "【按服务选字典/打法（本地字典表，代码按已摸到的服务查的）】"
+    return (head + "\n" + "\n".join(lines))[:max_chars]
 
 
 def signature(project: dict | None, graph: dict | None) -> str:
@@ -421,6 +497,16 @@ def build(project: dict | None, graph: dict | None, *, seen: set[str] | None,
     cards = pick_cards(techs, limit=limit_cards, seen=seen)
     vulns = pick_vulns(prods, limit=limit_vuln, seen=seen)
     items = cards + vulns
+    svc_text = ""
+    svcs = services_of(graph)
+    if svcs:
+        key = "svc:" + ",".join(svcs)
+        if key not in seen:
+            svc_text = creds_hint(svcs)
+            if svc_text:
+                items = items + [{"kind": "svc", "title": "服务字典提示", "path": key, "gist": ""}]
     if not items:
         return "", []
-    return render(items), items
+    body = render([i for i in items if i.get("kind") != "svc"])
+    text = (body + ("\n\n" + svc_text if svc_text else "")).strip()
+    return text, items
