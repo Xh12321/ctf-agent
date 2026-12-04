@@ -162,6 +162,34 @@ _ROLE_TACTIC_AFFINITY: dict[str, tuple[str, ...]] = {
 }
 
 
+def merge_delegated(
+    subs: list[str], splits: dict[str, str] | None, tasks: list[dict] | None,
+    *, limit: int = 5,
+) -> tuple[list[str], dict[str, str], list[dict]]:
+    """把主手用 `delegate` 排的指派并进本回合的角色表与分工（P85）。
+
+    目的：lead 的动手预算用完时，活要真的转到工人身上，而不是拖到下一回合自己再打。
+    指派**只排一次**（调用方负责清空 ctx.delegated_tasks）。
+    """
+    roles = [str(r or "").strip() for r in (subs or []) if str(r or "").strip()]
+    out = dict(splits or {})
+    used: list[dict] = []
+    for item in list(tasks or [])[: max(0, int(limit or 0))]:
+        try:
+            role = str(item.get("role") or "").strip()
+            task = " ".join(str(item.get("task") or "").split())
+        except Exception:
+            continue
+        if not role or not task:
+            continue
+        if role not in roles:
+            roles.append(role)
+        prev = str(out.get(role) or "").strip()
+        out[role] = (f"【主手指派】{task}\n" + prev).strip() if prev else f"【主手指派】{task}"
+        used.append({"role": role, "task": task})
+    return roles, out, used
+
+
 def build_worker_splits(
     assigned: list[dict] | None,
     roles: list[str],
@@ -3093,6 +3121,23 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                             subs = ["bypass"]
                     except Exception:
                         agent.ctx.bypass_active = False
+                    # P85：主手排的指派并进本回合（工人拿到"主手指派"那一行）
+                    try:
+                        _dl = list(getattr(agent.ctx, "delegated_tasks", None) or [])
+                        if _dl:
+                            agent.ctx.fanout_roles = subs
+                            _roles2, _splits2, _used = merge_delegated(subs, {}, _dl)
+                            agent.ctx.delegated_tasks = []
+                            subs = _roles2
+                            agent.ctx._delegated_splits = _splits2
+                            if _used:
+                                await emit(project_id, "log", {
+                                    "level": "info",
+                                    "message": "主手指派已下发：" + "、".join(
+                                        f"{u['role']}（{u['task'][:40]}）" for u in _used),
+                                }, run_id=rid)
+                    except Exception:
+                        pass
                     agent.ctx.fanout_roles = subs
                     agent.ctx.keep_path_enum = bool(getattr(bind, "keep_path_enum", False))
                 except Exception:
@@ -3111,6 +3156,13 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 worker_splits = build_worker_splits(
                     assigned, _fanout, peer_entries=peer_entries,
                 )
+                try:
+                    _extra = dict(getattr(agent.ctx, "_delegated_splits", None) or {})
+                    if _extra:
+                        worker_splits = {**(worker_splits or {}), **_extra}
+                        agent.ctx._delegated_splits = {}
+                except Exception:
+                    pass
                 # P26：工人拿**自己视角**的回合指令 —— 此前直接把从者的
                 # instruction 发给工人，里面有「你是从者：规划 → 调度并发角色工人」，
                 # 与分工块的「待命」直接冲突（本场 25 条 thought 在吐槽矛盾）。

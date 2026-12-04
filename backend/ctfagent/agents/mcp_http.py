@@ -319,8 +319,9 @@ def _lead_budget_block(pid: str, role: str, name: str) -> str:
         if used > budget:
             return (
                 f"⛔ 本回合你自己动手的预算（{budget} 次）已经用完。剩下的连续工具循环"
-                "交给工人（web-exploit / recon / rce-hunt）：把下一步写成一句明确指令，"
-                "让他们去打；你这一轮只做规划、看回报、交旗与收口。"
+                "交给工人：用 `delegate(role, task)` 把下一步排给 web-exploit / recon / rce-hunt "
+                "（一句话写清打哪里、要什么结果），下一回合他们就去打；"
+                "你这一轮只做规划、看回报、交旗与收口。"
             )
         ctx.lead_tools_used = used
     except Exception:

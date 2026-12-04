@@ -63,6 +63,8 @@ class AgentContext:
     # 同一目标连续探索过多且没有新信息 → 提示换角度/换打法，别在一条死路上耗。
     explore_steps: dict = field(default_factory=dict)
     task_subagents: list = field(default_factory=list)
+    # P85：主手用 delegate 排给工人的下一回合指派 [{role, task}]
+    delegated_tasks: list = field(default_factory=list)
     fanout_roles: list = field(default_factory=list)
     keep_path_enum: bool = False
     _cookies: dict = field(default_factory=dict)

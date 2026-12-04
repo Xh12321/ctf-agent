@@ -3539,6 +3539,50 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         return _text(_fmt(res, query=q, cve=c))
 
     @tool(
+        "delegate",
+        "把一件具体的活排给某个工人，**下一回合**它会拿到这条指派去做。"
+        "你每回合自己动手的次数有限（预算），超了就用它把下一步交出去——"
+        "比你自己硬打更省，也更不容易和工人重复。",
+        {
+            "type": "object",
+            "properties": {
+                "role": {"type": "string",
+                         "description": "工人角色：web-exploit / recon / rce-hunt / reverse / "
+                                        "protocol-model / privesc / lateral / flag-hunt / src-hunt"},
+                "task": {"type": "string",
+                         "description": "一句话说清要它做什么（带入口/参数/目标），越具体越好"},
+            },
+            "required": ["role", "task"],
+        },
+    )
+    async def delegate(args: dict) -> dict:
+        role = str((args or {}).get("role") or "").strip().lower()
+        task = " ".join(str((args or {}).get("task") or "").split())
+        if not role or not task:
+            return _text("delegate 需要 role 与 task。", is_error=True)
+        known = _known_roles(ctx.objective)
+        if role not in known:
+            return _text(
+                f"没有这个角色：{role}。可用：" + "、".join(sorted(known)[:12]), is_error=True)
+        if len(task) < 8:
+            return _text("task 太短：写清打哪里、用什么参数、要什么结果。", is_error=True)
+        queue = list(getattr(ctx, "delegated_tasks", None) or [])
+        if any(q.get("role") == role and q.get("task") == task for q in queue):
+            return _text("这条指派已经在队列里了，下一回合就会派出去。")
+        if len(queue) >= 5:
+            return _text("待派指派已满 5 条，先等下一回合消化。", is_error=True)
+        queue.append({"role": role, "task": task[:400]})
+        ctx.delegated_tasks = queue
+        try:
+            await emit(ctx.project_id, "log", {
+                "level": "info",
+                "message": f"主手把下一步排给工人 {role}：{task[:120]}",
+            }, run_id=ctx.run_id)
+        except Exception:
+            pass
+        return _text(f"已排给 {role}，下一回合它会拿到这条指派：{task[:160]}")
+
+    @tool(
         "submit_methods",
         "把**查到并核对过的打法**交成方法卡（下一回合起所有角色都能看到）。"
         "代码会验收：必须有可执行内容（命令/URL/参数/路径/k=v）；标了 verified 必须"
@@ -4199,6 +4243,8 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         intel_share, intel_read, payload_probe, kb_search, vuln_search,
         # P78 方法卡（代码验收后的可执行打法）
         submit_methods,
+        # P85 主手把活排给工人（配合 lead 动手预算）
+        delegate,
         # P75 交接（下一片靠它恢复现场）
         write_handoff,
     ]
@@ -4352,6 +4398,24 @@ async def _flag_accepted_elsewhere(value: str) -> bool:
         return bool(row)
     except Exception:
         return False
+
+
+_ROLE_CACHE: dict[str, frozenset] = {}
+
+
+def _known_roles(objective: str | None) -> frozenset:
+    """当前赛道可用的工人角色（带缓存：build_subagents 会拼大段提示词）。"""
+    key = str(objective or "")
+    if key in _ROLE_CACHE:
+        return _ROLE_CACHE[key]
+    try:
+        from .prompts import build_subagents
+
+        roles = frozenset(build_subagents(key or "flag", raw_capability=True).keys())
+    except Exception:
+        roles = frozenset()
+    _ROLE_CACHE[key] = roles
+    return roles
 
 
 def _args_blob(args) -> str:
@@ -4655,6 +4719,8 @@ def tool_names(objective: str | None = None, *, project_cfg: dict | None = None,
     names.append("vuln_search")
     # P78：方法卡（验收过的可执行打法）
     names.append("submit_methods")
+    # P85：主手把活排给工人（配合 lead 动手预算）
+    names.append("delegate")
     # P75：交接（模型可主动写；不写由代码按事件轨迹自动生成）
     names.append("write_handoff")
     return names
