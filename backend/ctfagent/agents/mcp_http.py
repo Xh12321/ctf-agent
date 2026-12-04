@@ -257,6 +257,22 @@ async def call_agent_tool(pid: str, name: str, request: Request):
         args = {}
     if not isinstance(args, dict):
         args = {}
+    # P84：lead 的"动手类工具"预算。用完就往回退——连续工具循环该交回工人，
+    # lead 只做规划与收口（三轮 A/B 都显示 lead 是成本大头）。
+    blocked = _lead_budget_block(pid, role, name)
+    if blocked:
+        # 留痕：否则"预算有没有真的挡住"只能靠猜（P72 的教训），A/B 也就没法归因
+        try:
+            from ..events import emit as _emit
+
+            ctx_b = _CTX.get(pid)
+            await _emit(pid, "log", {
+                "level": "warn",
+                "message": f"lead 动手预算用完（挡下 {name}）：连续工具循环交回工人",
+            }, run_id=getattr(ctx_b, "run_id", None))
+        except Exception:
+            pass
+        return {"text": blocked, "is_error": True}
     if fn is None:
         return JSONResponse({"text": f"unknown tool {name}", "is_error": True}, status_code=404)
     from ..engine.intent_gate import tool_caller_role
@@ -274,3 +290,39 @@ async def call_agent_tool(pid: str, name: str, request: Request):
             )
         return {"text": text, "is_error": bool(out.get("is_error"))}
     return {"text": str(out), "is_error": False}
+
+
+# 动手类工具（读文件/记图这类不算）：只有它们计入 lead 的预算。
+_LEAD_HANDS_ON = frozenset({
+    "run_cmd", "http_request", "interactive_session", "channel_request",
+    "payload_probe", "fscan_run", "lan_sweep",
+})
+
+
+def _lead_budget_block(pid: str, role: str, name: str) -> str:
+    """lead 本回合动手次数超预算时返回拒绝文案（不改状态，只挡这一次调用）。"""
+    if role != "lead" or name not in _LEAD_HANDS_ON:
+        return ""
+    from ..config import settings
+
+    try:
+        budget = int(getattr(settings, "lead_tool_budget_per_turn", 0) or 0)
+    except (TypeError, ValueError):
+        budget = 0
+    if budget <= 0:
+        return ""
+    ctx = _CTX.get(pid)
+    if ctx is None:
+        return ""
+    try:
+        used = int(getattr(ctx, "lead_tools_used", 0) or 0) + 1
+        if used > budget:
+            return (
+                f"⛔ 本回合你自己动手的预算（{budget} 次）已经用完。剩下的连续工具循环"
+                "交给工人（web-exploit / recon / rce-hunt）：把下一步写成一句明确指令，"
+                "让他们去打；你这一轮只做规划、看回报、交旗与收口。"
+            )
+        ctx.lead_tools_used = used
+    except Exception:
+        return ""
+    return ""

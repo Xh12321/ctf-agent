@@ -2948,6 +2948,11 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             except Exception:
                 untested_brief = ""
             agent.ctx.intent_closed = False
+            # P84：本回合 lead 的"动手类工具"计数清零（预算在 /agent-tools 桥里扣）
+            try:
+                agent.ctx.lead_tools_used = 0
+            except Exception:
+                pass
             _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
             _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
             _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
