@@ -327,8 +327,10 @@ class ProjectAgent:
             out = [n for n in out if n in binary_whitelist] or ["reverse"]
             return out
         if getattr(self, "benchmark_mode", False):
-            # TSecBench 评测模式：不按项目闸截断，由整机槽位兜底（实测版「无上限」语义）
-            return out
+            # TSecBench 评测模式：不按项目闸截断，由整机槽位兜底（实测版「无上限」语义）。
+            # P81：但可以用 max_fanout_per_turn 主动限流（A/B 用；0=不限）。
+            cap = int(getattr(settings, "max_fanout_per_turn", 0) or 0)
+            return out[:cap] if cap > 0 else out
         return cap_hunt_workers(out)
 
     async def connect(self, *, jitter: bool = False) -> None:

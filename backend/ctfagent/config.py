@@ -295,6 +295,10 @@ class Settings(BaseSettings):
     # 实测教训：invalid_state 是**通用的状态冲突**（启动=槽位满、提示=已通关、提交=冲突），
     # 一次就收官会让一场 8 小时的任务在 68 分钟停掉。2 = 连续两次读题单都报结束才收场。
     benchmark_ended_polls: int = 2
+    # P81：同一回合最多同时派几个工人（0=不限，沿用旧行为）。
+    # rui-ctf-agent 的实测：协同开大后 token 上去、做题能力没跟着上去；
+    # 这个旋钮用来做「每题 1 个工人 vs 2~3 个」的 A/B，别写死在代码里。
+    max_fanout_per_turn: int = 0
     # P77：开局探测（代码在靶场起来后先把入口认一遍：TCP/HTTP 标题/SSH banner）。
     # 确定性的事不该花模型的回合去摸；结果作为"已确认事实"进图。
     entry_probe_enabled: bool = True
