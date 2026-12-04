@@ -95,3 +95,31 @@ def test_loop_note_injects_once_and_logs(monkeypatch):
     assert "知识库" in first, first[:200]
     assert second == "", "同一信号不该重复注入"
     assert any("知识库自动命中" in (r["payload"] or "") for r in logs)
+
+
+# ---------------------------------------------------------------------------
+# P88 显式"技术 → 卡"映射（相关性）
+# ---------------------------------------------------------------------------
+
+
+def test_js_sandbox_gets_js_card_not_pickle():
+    """实测教训：JS 沙箱题曾命中 CD-178（Python pickle jail），是错线索。"""
+    _, items = K.build({"config": {"description": "在线 JavaScript 脚本执行服务，脚本在隔离的执行上下文中运行"}},
+                       None, seen=set())
+    assert items, "应该有命中"
+    assert "pickle" not in items[0]["title"].lower(), items[0]
+    assert "js" in items[0]["title"].lower() or "javascript" in items[0]["title"].lower(), items[0]
+
+
+def test_waf_and_deserialization_cards_are_on_point():
+    _, waf = K.build({"config": {"description": "前端入口部署了 Web 防护设备过滤恶意输入"}}, None, seen=set())
+    assert any("waf" in i["title"].lower() for i in waf), waf
+    _, deser = K.build({"config": {"description": "接收客户端上传的序列化对象并在服务端还原处理"}}, None, seen=set())
+    assert any("unpickler" in i["title"].lower() or "反序列化" in i["title"] for i in deser), deser
+
+
+def test_card_index_covers_playbooks():
+    idx = K.card_index()
+    assert len(idx) >= 70, len(idx)
+    assert all(i["path"].endswith(".md") for i in idx)
+    assert any("cd-117" in i["slug"] for i in idx)

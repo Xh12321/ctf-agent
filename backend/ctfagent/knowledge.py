@@ -87,7 +87,10 @@ TECH_MAP: dict[str, str] = {
     # 2026-12-04 实测补充：真实题面里的说法（第一批 3 题里 2 题没命中任何词）
     "隔离": "沙箱 逃逸",
     "执行上下文": "沙箱 逃逸",
-    "javascript": "沙箱 逃逸",
+    "javascript": "js 沙箱",
+    "node": "js 沙箱",
+    "v8": "js 沙箱",
+    "vm2": "js 沙箱",
     "python": "沙箱 逃逸",
     "许可证": "固件 逆向",
     "license": "固件 逆向",
@@ -133,6 +136,38 @@ TECH_MAP: dict[str, str] = {
     "xxe": "xxe",
 }
 
+# 显式"技术 → 战术卡"规则（P88）：不再靠 kb 的宽松关键词打分。
+# 实测教训：JS 沙箱题被 kb 检索命中成 `CD-178-pickle-jail-mgk-chain`（Python pickle），
+# 相关性差 → 注入的知识模型更不愿意用。这里按卡片的 **slug / 标题 / 触发指纹** 打分，
+# slug 命中权重 ×3（文件名最可靠），其余 ×1；分数 ≥3 才算命中。
+_CARD_RULES: dict[str, tuple[str, ...]] = {
+    "waf 绕过": ("waf", "blacklist", "black-list", "bypass", "normaliz", "gateway", "filter", "check-vs-impl"),
+    "反序列化": ("deserial", "pickle", "unpickl", "ysoserial", "fastjson", "jndi", "gadget", "objectgraph"),
+    "沙箱 逃逸": ("jail", "sandbox", "escape", "eval", "isolated", "blacklist", "context"),
+    "js 沙箱": ("js", "javascript", "node", "v8", "vm2", "const-eval", "isolat"),
+    "ssti 模板注入": ("ssti", "template", "freemarker", "velocity", "jinja", "el-", "reflect"),
+    "文件上传 绕过": ("upload", "polyglot", "mime", "magic", "format", "type-juggl"),
+    "ssrf": ("ssrf", "metadata", "chain", "reflect"),
+    "xxe": ("xxe", "xml", "entity"),
+    "越权 idor": ("idor", "objectid", "identity", "authz", "enumeration"),
+    "原型链污染": ("prototype", "pollution", "proto", "objectgraph"),
+    "jwt": ("jwt", "signature", "jku", "alg", "key-material"),
+    "命令执行 rce": ("rce", "command", "inject", "cmd", "fallback"),
+    "提权": ("privesc", "sudo", "root", "lateral"),
+    "固件 逆向": ("firmware", "iot", "mcu", "serial", "license", "native-protocol", "ics"),
+    "逆向 分诊": ("reverse", "triage", "packed", "obfusc", "v2-capability", "custom-vm"),
+    "缓冲区 溢出": ("overflow", "fmtstr", "bof", "buffer", "heap", "rop", "blob"),
+    "云 元数据": ("cloud", "s3", "metadata", "iam", "oss", "gateway"),
+    "容器 逃逸": ("container", "docker", "k8s", "cgroup", "escape"),
+    "sql 注入": ("sqli", "sql", "blind", "union", "chain"),
+    "路径穿越 任意文件读": ("traversal", "include", "lfi", "file-read", "sink"),
+    "弱口令 爆破": ("credential", "password", "brute", "default", "authn"),
+    "条件竞争": ("race", "toctou", "one-shot"),
+    "大模型 提示注入": ("llm", "endpoint", "prompt", "hijack"),
+    "编码 绕过": ("base64", "encoding", "obfusc", "permutation", "charset"),
+    "加密 逆向": ("rsa", "chacha", "aes", "crypto", "nonce", "lcg", "crc"),
+}
+
 _GENERIC = frozenset({
     "nginx", "apache", "httpd", "python", "basehttp", "werkzeug", "gunicorn",
     "uvicorn", "tomcat", "jetty", "node", "nodejs", "express", "flask",
@@ -145,13 +180,23 @@ def _squash(s: Any) -> str:
     return " ".join(str(s or "").split())
 
 
+_TECH_RANK = {"js 沙箱": 0, "反序列化": 1, "原型链污染": 2, "ssti 模板注入": 3,
+              "waf 绕过": 4, "文件上传 绕过": 5, "ssrf": 6, "沙箱 逃逸": 9}
+
+
 def techs_of(text: str) -> list[str]:
-    """文本里命中的技术关键词（去重、保序）。"""
+    """文本里命中的技术关键词（去重；**更具体的排在前面**）。
+
+    为什么排序重要：JS 沙箱题同时命中"沙箱 逃逸"和"js 沙箱"，先取谁决定了注入的是
+    CD-127（Python jail）还是 CD-166（JS const-eval）——实测前者是错的线索。
+    """
     low = str(text or "").lower()
     out: list[str] = []
     for kw, term in TECH_MAP.items():
         if kw in low and term not in out:
             out.append(term)
+    pos = {t: i for i, t in enumerate(out)}
+    out.sort(key=lambda t: (_TECH_RANK.get(t, 5), pos.get(t, 99)))
     return out[:6]
 
 
@@ -184,24 +229,104 @@ def signature(project: dict | None, graph: dict | None) -> str:
     return hashlib.sha256(("|".join(techs) + "#" + "|".join(prods)).encode()).hexdigest()[:16]
 
 
-def pick_cards(techs: list[str], *, limit: int = 2, seen: set[str] | None = None) -> list[dict]:
-    """按技术词查战术卡（只要路径真实存在、且没注入过）。"""
-    from .kb import kb_search
+_CARD_INDEX: list[dict] | None = None
 
+
+def _cards_root() -> Path:
+    return Path(__file__).resolve().parents[2] / "playbooks" / "cards"
+
+
+def card_index() -> list[dict]:
+    """扫一遍战术卡（缓存）：slug / 标题 / 触发指纹，用于显式打分。"""
+    global _CARD_INDEX
+    if _CARD_INDEX is not None:
+        return _CARD_INDEX
     out: list[dict] = []
-    for term in techs:
+    root = _cards_root()
+    try:
+        files = sorted(root.glob("*.md"))
+    except Exception:
+        files = []
+    for fp in files:
+        if fp.name.lower() == "readme.md":
+            continue
         try:
-            res = kb_search(term, kind="cards", limit=3)
+            raw = fp.read_text(encoding="utf-8", errors="replace")[:4000]
         except Exception:
             continue
-        for c in res.get("cards") or []:
-            path = str(c.get("path") or "")
-            if not path or path in (seen or set()):
+        title = ""
+        fp_line = ""
+        for ln in raw.splitlines():
+            if ln.startswith("# ") and not title:
+                title = ln[2:].strip()
+            if "触发指纹" in ln and not fp_line:
+                fp_line = ln.replace("触发指纹", "").strip("：: *-")
+            if title and fp_line:
+                break
+        try:
+            rel = str(fp.relative_to(Path(__file__).resolve().parents[2]))
+        except Exception:
+            rel = str(fp)
+        out.append({
+            "slug": fp.stem.lower(),
+            "title": title or fp.stem,
+            "fp": fp_line,
+            "path": rel,
+            "text": f"{fp.stem} {title} {fp_line}".lower(),
+        })
+    _CARD_INDEX = out
+    return out
+
+
+def _score_card(card: dict, tokens: tuple[str, ...]) -> int:
+    score = 0
+    slug = card.get("slug") or ""
+    text = card.get("text") or ""
+    for tok in tokens:
+        t = tok.lower().strip()
+        if not t:
+            continue
+        if t in slug:
+            score += 3
+        elif t in text:
+            score += 1
+    return score
+
+
+def pick_cards(techs: list[str], *, limit: int = 2, seen: set[str] | None = None) -> list[dict]:
+    """按技术词查战术卡：**显式规则打分**，查不到才退回 kb 的宽松检索（P88）。"""
+    seen = seen or set()
+    out: list[dict] = []
+    index = card_index()
+    for term in techs:
+        tokens = _CARD_RULES.get(term) or ()
+        ranked: list[tuple[int, dict]] = []
+        if tokens:
+            for card in index:
+                sc = _score_card(card, tokens)
+                if sc >= 3 and card["path"] not in seen:
+                    ranked.append((sc, card))
+            ranked.sort(key=lambda x: (-x[0], x[1]["slug"]))
+        if not ranked:
+            # 规则没覆盖：退回原来的关键词检索（宁可多一条线索，也不能没有）
+            from .kb import kb_search
+
+            try:
+                res = kb_search(term, kind="cards", limit=3)
+            except Exception:
+                res = {}
+            for c in res.get("cards") or []:
+                path = str(c.get("path") or "")
+                if path and path not in seen:
+                    ranked.append((1, {"path": path,
+                                       "title": _squash(c.get("title") or path)[:80],
+                                       "slug": Path(path).stem.lower(), "fp": ""}))
+        for sc, card in ranked[:limit]:
+            if card["path"] in seen or any(o["path"] == card["path"] for o in out):
                 continue
-            if not (Path(__file__).resolve().parents[2] / path).exists():
-                continue
-            out.append({"kind": "card", "title": _squash(c.get("title") or path)[:80],
-                        "path": path, "term": term, "gist": excerpt(path, kind="card")})
+            out.append({"kind": "card", "title": _squash(card.get("title") or card["path"])[:80],
+                        "path": card["path"], "term": term, "score": sc,
+                        "gist": excerpt(card["path"], kind="card")})
             if len(out) >= limit:
                 return out
     return out
