@@ -1,7 +1,8 @@
 """项目收口状态。
 
 CTF（含评测子题）：不限轮次、不做御主运行时审查。
-墙钟硬停按遍次：第 1 遍 40 分钟，第 2 遍 120 分钟，第 3 遍 180 分钟，之后每次 +60。
+墙钟硬停按遍次累计：第 1 遍 20 分钟、第 2 遍 40 分钟、第 3 遍 60 分钟。
+每遍预算独立计时，三遍最多累计 120 分钟；第三遍是最终遍，第四遍绝不自动开启。
 图空转：连续 6 个御主方案仍无新节点、无交旗、也无本地长计算 → 失败。
 评测覆盖期按第 1 遍墙钟让槽，全部开过一轮后再回头啃未出/未齐 flag。
 agent 测试：墙钟、连续 30 轮无新节点且无新漏洞、或手动停止。不以拿到 shell 收工。
@@ -25,6 +26,8 @@ HUNT_FAILED_REASONS = frozenset({
 HUNT_WALL_REASONS = frozenset({
     "runtime_cap", "turn_cap",
 })
+# 环境证据收口不是 goal_reached，也不是可自动重排的普通撞墙。
+ENVIRONMENT_BLOCKED_REASON = "environment_blocked"
 EMPTY_ROUND_STOP = 30
 
 
@@ -35,35 +38,53 @@ def uses_ctf_hunt_clocks(objective: str | None = None) -> bool:
 
 
 def ctf_pass_hard_stop_sec(pass_n: int | None = None) -> int:
-    """CTF 第 N 遍墙钟硬上限（秒）。1=40min，2=120，3=180，之后每次 +60。"""
+    """当前遍的独立累计硬预算：1=20min、2=40min、3=60min；4+ 一律为 0。"""
     from .config import settings
     try:
         n = max(1, int(pass_n or 1))
     except (TypeError, ValueError):
         n = 1
     try:
-        p1 = max(0, int(getattr(settings, "runtime_hard_stop_sec", 40 * 60) or 0))
+        p1 = max(0, int(getattr(settings, "runtime_hard_stop_sec", 20 * 60) or 0))
     except (TypeError, ValueError):
-        p1 = 40 * 60
+        p1 = 20 * 60
     try:
-        p2 = max(0, int(getattr(settings, "runtime_hard_stop_pass2_sec", 120 * 60) or 0))
+        p2 = max(0, int(getattr(settings, "runtime_hard_stop_pass2_sec", 40 * 60) or 0))
     except (TypeError, ValueError):
-        p2 = 120 * 60
+        p2 = 40 * 60
     try:
-        p3 = max(0, int(getattr(settings, "runtime_hard_stop_pass3_sec", 180 * 60) or 0))
+        p3 = max(0, int(getattr(settings, "runtime_hard_stop_pass3_sec", 60 * 60) or 0))
     except (TypeError, ValueError):
-        p3 = 180 * 60
-    try:
-        step = max(0, int(getattr(settings, "runtime_hard_stop_pass_step_sec", 60 * 60) or 0))
-    except (TypeError, ValueError):
-        step = 60 * 60
+        p3 = 60 * 60
     if n <= 1:
         return p1
     if n == 2:
         return p2
     if n == 3:
         return p3
-    return p3 + (n - 3) * step
+    # pass_step 仅保留配置兼容，不能制造第四遍。
+    return 0
+
+
+def pass_has_room_for_turn(elapsed_sec: float, hard_sec: float, need_sec: float) -> bool:
+    """本遍剩下的时间还够不够再开一个回合。
+
+    2026-12-10 实测：首遍 20 分钟里如果还剩 90 秒，开一个回合必然被
+    `turn_must_close_sec` 砍在半路，模型拿不到结果、上下文还被污染一次。
+    宁可提前结束本遍，把这段时间让给「收尾沉淀」，也不要开一个注定被砍的回合。
+    `hard_sec <= 0` 表示本遍不限时 → 恒为 True。
+    """
+    try:
+        hard = float(hard_sec or 0)
+        elapsed = float(elapsed_sec or 0)
+        need = float(need_sec or 0)
+    except (TypeError, ValueError):
+        return True
+    if hard <= 0:
+        return True
+    if need <= 0:
+        return elapsed < hard
+    return (hard - elapsed) >= need
 
 
 def ctf_pass_index(*, ended_real_attempts: int = 0) -> int:
@@ -73,6 +94,105 @@ def ctf_pass_index(*, ended_real_attempts: int = 0) -> int:
     except (TypeError, ValueError):
         n = 0
     return n + 1
+
+
+def resolve_pass_state(
+    cfg: dict | None,
+    *,
+    ended_real_attempts: int = 0,
+    completion_reason: str | None = None,
+    hard_restart: bool = False,
+) -> dict:
+    """解析本次 run 的遍次，新版 ``hunt.pass_*`` 是唯一权威状态。
+
+    同遍重启保留 ``pass_elapsed_sec``；持久化的 exhausted 被消费后立刻清零并只
+    前进一遍。第二遍耗尽自动进入第三遍，不再需要 targeted_retry；第三遍耗尽或
+    任何 pass_n>3 都拒绝启动。旧 DB 仅在没有任何 pass 字段时按已结束 run 数迁移。
+    返回副本，数据库由调用方在创建 run 后持久化。
+    """
+    from .engine.hunt_clock import (
+        empty_hunt, has_pass_state, parse_hunt, targeted_retry_enabled,
+    )
+
+    config = cfg if isinstance(cfg, dict) else {}
+    reason = str(completion_reason or "").strip()
+    targeted = targeted_retry_enabled(config)  # 仅保留旧 UI/日志元数据，不再是第三遍门票。
+    targeted_reason = str(config.get("targeted_retry_reason") or "").strip()
+    if hard_restart:
+        return {
+            "hunt": empty_hunt(), "advanced": False, "allowed": True,
+            "block_reason": "", "legacy": False, "targeted_retry": targeted,
+            "targeted_retry_reason": targeted_reason,
+        }
+
+    h = parse_hunt(config)
+    persisted = has_pass_state(config)
+    try:
+        ended = max(0, int(ended_real_attempts or 0))
+    except (TypeError, ValueError):
+        ended = 0
+    legacy_budget_boundary = False
+    if not persisted:
+        # ended_real_attempts 已包含上一遍，不能在 runtime_cap 上再额外 +1。
+        h["pass_n"] = max(1, ended + 1)
+        if reason == "runtime_cap":
+            # 旧短预算可能不足 real-attempt 最小时长，至少迁移到第二遍。
+            h["pass_n"] = max(2, int(h["pass_n"]))
+            h["pass_elapsed_sec"] = 0.0
+            legacy_budget_boundary = True
+        elif ended <= 0:
+            h["pass_elapsed_sec"] = max(0.0, float(h.get("elapsed_sec") or 0))
+        else:
+            h["pass_elapsed_sec"] = 0.0
+        h["pass_budget_exhausted"] = False
+    elif reason == "runtime_cap" and not h.get("pass_budget_exhausted"):
+        # 只兼容「时间确实到顶但 exhausted 未来得及落盘」的崩溃窗口。
+        # 已推进状态若还带着旧 runtime_cap，pass_elapsed=0，绝不会连跳两遍。
+        current_cap = ctf_pass_hard_stop_sec(int(h.get("pass_n") or 1))
+        if current_cap > 0 and float(h.get("pass_elapsed_sec") or 0) >= current_cap:
+            h["pass_budget_exhausted"] = True
+
+    advanced = False
+    allowed = True
+    block_reason = ""
+    current = max(1, int(h.get("pass_n") or 1))
+    if h.get("pass_budget_exhausted"):
+        if current < 3:
+            h["pass_n"] = current + 1
+            h["pass_elapsed_sec"] = 0.0
+            h["pass_budget_exhausted"] = False
+            advanced = True
+        else:
+            allowed = False
+            block_reason = "pass_budget_exhausted"
+    current = max(1, int(h.get("pass_n") or 1))
+    if current > 3:
+        allowed = False
+        block_reason = "pass_budget_exhausted"
+    if legacy_budget_boundary and allowed:
+        advanced = True
+    return {
+        "hunt": h,
+        "advanced": advanced,
+        "allowed": allowed,
+        "block_reason": block_reason,
+        "legacy": not persisted,
+        "targeted_retry": targeted,
+        "targeted_retry_reason": targeted_reason,
+    }
+
+
+def pass_state_overrides_hunt_reset(
+    pass_plan: dict | None, *, hard_restart: bool, completion_reason: str | None,
+) -> bool:
+    """新版遍次状态是否压住旧 HUNT_RESET；只有显式 hard restart 才能清零。"""
+    if hard_restart:
+        return False
+    plan = pass_plan if isinstance(pass_plan, dict) else {}
+    return bool(
+        plan.get("advanced") or plan.get("legacy") is False
+        or str(completion_reason or "") == "runtime_cap"
+    )
 
 
 def hunt_runtime_hard_stop_sec(objective: str | None = None, *, pass_n: int | None = None) -> int:
@@ -125,7 +245,7 @@ def _setting_int(name: str, default: int) -> int:
 
 
 def hunt_hard_stop_info(objective: str | None = None, *, pass_n: int | None = None, lang: str | None = None) -> dict:
-    """给 UI / 开猎日志的停猎条件：硬停记失败、暂停可再开、本 run 故障自动重试。"""
+    """给 UI / 开猎日志的停猎条件：当前遍累计硬停、暂停可再开、本 run 故障同遍续跑。"""
     from .i18n.locale import get_locale, normalize_locale
     from .i18n.strings import msg
     from .objective import FLAG, normalize_objective
@@ -189,6 +309,10 @@ def anchor_hunt_elapsed(
         elapsed = max(0.0, float(out.get("elapsed_sec") or 0))
     except (TypeError, ValueError):
         elapsed = 0.0
+    try:
+        pass_elapsed = max(0.0, float(out.get("pass_elapsed_sec") or 0))
+    except (TypeError, ValueError):
+        pass_elapsed = 0.0
     if not running:
         out["elapsed_sec"] = elapsed
         out.pop("elapsed_as_of", None)
@@ -198,17 +322,118 @@ def anchor_hunt_elapsed(
     except (TypeError, ValueError):
         as_of = 0.0
     if as_of > 0:
-        elapsed += max(0.0, now - as_of)
+        delta = max(0.0, now - as_of)
+        elapsed += delta
+        pass_elapsed += delta
     else:
         try:
             started = float(run_started_at or 0)
         except (TypeError, ValueError):
             started = 0.0
         if started > 0:
+            before = elapsed
             elapsed = max(elapsed, now - started)
+            pass_elapsed += max(0.0, elapsed - before)
     out["elapsed_sec"] = elapsed
+    out["pass_elapsed_sec"] = pass_elapsed
     out["elapsed_as_of"] = now
     return out
+
+
+def _environment_event_payload(row) -> dict:
+    import json
+    raw = row.get("payload") if isinstance(row, dict) else row
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _actionable_alternate_hosts(
+    graph: dict | None, intents: list[dict] | None, current_host: str,
+) -> list[str]:
+    """仅有明确映射到其它主机的可执行 Intent 才算仍能推进。
+
+    多画一个 target 节点并不等于还有可行路线；没有开放前沿时宁可按环境阻塞
+    收口，也不能让模型在已证明坏掉的环境里继续空转。
+    """
+    from .host_triage import intent_hosts, triage_hosts
+
+    rows = triage_hosts(graph or {})
+    known = {str(row.get("host") or "") for row in rows if row.get("host")}
+    current = str(current_host or "").strip().lower().rstrip(".")
+    if len(known) < 2:
+        return []
+    out: set[str] = set()
+    for intent in intents or []:
+        if not isinstance(intent, dict):
+            continue
+        status = str(intent.get("status") or "open").strip().lower()
+        if status not in {"open", "active"} or intent.get("paused") or intent.get("_blocked"):
+            continue
+        for host in intent_hosts(intent, graph or {}, triages=rows):
+            clean = str(host or "").strip().lower().rstrip(".")
+            if clean and clean != current:
+                out.add(clean)
+    return sorted(out)
+
+
+def environment_closure_decision(
+    events: list,
+    *,
+    graph: dict | None = None,
+    intents: list[dict] | None = None,
+    current_host: str = "",
+) -> dict:
+    """把现有 environment_integrity 事件变成路线级/整题级收口决策。
+
+    触发条件同时要求：某一类 issue 出现 ``stop_recommended``，且该类事件内至少
+    有两个不同的 ``evidence_key``。不能跨 issue 拼证据，也不能相信可伪造的计数。
+    若另有主机存在可执行 Intent，只返回 ``route_blocked``；否则返回
+    ``environment_blocked``，由 run loop 做非成功终态收口。
+    """
+    payloads = [_environment_event_payload(row) for row in (events or [])]
+    payloads = [p for p in payloads if p]
+    keys_by_kind: dict[str, set[str]] = {}
+    for payload in payloads:
+        kind = str(payload.get("kind") or "").strip()
+        key = str(payload.get("evidence_key") or "").strip()
+        if kind and key:
+            keys_by_kind.setdefault(kind, set()).add(key)
+    candidate = None
+    for payload in payloads:
+        kind = str(payload.get("kind") or "").strip()
+        if payload.get("stop_recommended") is True and len(keys_by_kind.get(kind) or ()) >= 2:
+            candidate = payload
+    if candidate is None:
+        return {"action": "continue", "recommended": False, "evidence_keys": []}
+
+    kind = str(candidate.get("kind") or "environment")
+    keys = sorted(keys_by_kind.get(kind) or ())
+    host = str(candidate.get("host") or current_host or "").strip().lower().rstrip(".")
+    evidence = " ".join(str(candidate.get("evidence") or "").split())
+    if not host and evidence:
+        from .host_triage import triage_hosts
+        for row in triage_hosts(graph or {}):
+            named = str(row.get("host") or "")
+            if named and named.lower() in evidence.lower():
+                host = named.lower()
+                break
+    alternates = _actionable_alternate_hosts(graph, intents, host)
+    base = {
+        "recommended": True,
+        "kind": kind,
+        "host": host,
+        "evidence": evidence,
+        "evidence_keys": keys,
+        "independent_evidence": len(keys),
+        "alternate_hosts": alternates,
+    }
+    if alternates:
+        return {**base, "action": "route_blocked"}
+    return {**base, "action": ENVIRONMENT_BLOCKED_REASON}
 
 
 def displayed_status(
@@ -236,7 +461,10 @@ def final_project_status(
     - `error`：图空转等"真失败"
     - `idle`：撞墙（`runtime_cap`/`turn_cap`）或其它可重排的原因
       → P45-7：撞墙不再是 error，autopilot 可以重新排队并进入下一遍。
+    - `environment_blocked`：外部依赖被独立证据判死，非成功且禁止自动重排。
     """
+    if pause_reason == ENVIRONMENT_BLOCKED_REASON:
+        return "error"
     if goal:
         return "completed"
     if pause_reason in HUNT_WALL_REASONS:

@@ -193,3 +193,44 @@ async def note_for_instruction(
         status += "，上一片已拿到旗"
     return render(parts, status=status, summary=str(prev.get("summary") or ""),
                   max_chars=max_chars)
+
+
+# ---------------------------------------------------------------- M6 交接编译
+# 清单 M6 的断言：`write_handoff` 是模型自己写散文。
+# 现有实现已经会"按事件自动整理"一份，但**没有校验**：模型写两句也能过，
+# 下一片接手时缺「恢复步骤」就只能重新摸入口。
+# 这里补两件事：① 分段校验；② 缺哪段就用代码快照补哪段。
+SECTION_KEYS: dict[str, tuple[str, ...]] = {
+    "现状": ("现状", "情况", "目前", "state"),
+    "恢复": ("恢复", "复现", "回到", "resume", "reproduce", "replay"),
+    "下一步": ("下一步", "接下来", "next", "todo"),
+    "死路": ("死路", "别再", "避开", "不要重试", "dead", "avoid"),
+}
+
+
+def missing_sections(text: str) -> list[str]:
+    """模型交接缺哪几段（按关键词判定，空串=四段都有）。"""
+    body = str(text or "")
+    return [name for name, keys in SECTION_KEYS.items()
+            if not any(k in body for k in keys)]
+
+
+async def compiled_note(project_id: str, rid: str, *, want: list[str] | None = None) -> str:
+    """只渲染指定段落的代码快照（用于补齐模型漏写的部分）。"""
+    parts = await collect(project_id, rid)
+    sections = want or ["恢复", "下一步", "死路"]
+    lines: list[str] = []
+    if "现状" in sections and parts.get("facts"):
+        lines.append("· 现状（代码快照）：" + "；".join(parts["facts"]))
+    if "恢复" in sections and parts.get("resume"):
+        lines.append("· 恢复步骤（代码快照，照抄可回到同一位置）：")
+        lines.extend(f"  - {x}" for x in parts["resume"][-6:])
+    if "下一步" in sections and parts.get("next"):
+        lines.append("· 下一步（代码快照，当时开着的方向）：")
+        lines.extend(f"  - {x}" for x in parts["next"][:4])
+    if "死路" in sections and parts.get("dead"):
+        lines.append("· 死路（代码快照，别重做）：")
+        lines.extend(f"  - {x}" for x in parts["dead"][:4])
+    if not lines:
+        return ""
+    return "【交接补齐（模型漏写，代码据事件生成）】\n" + "\n".join(lines)

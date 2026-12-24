@@ -244,6 +244,12 @@ def _submit_one(tools, ctx, flag: str, dbh):
 
 
 def test_wrong_flag_feedback_and_decoy(tmpdb, tmp_path, monkeypatch):
+    async def no_burst(*_args, **_kwargs):
+        return {"recent_60s": 0, "cooldown": 0.0, "last_error_at": 0.0,
+                "evidence_required": False}
+
+    # This case isolates decoy accounting; burst cooldown has its own behavior tests.
+    monkeypatch.setattr(T, "_flag_burst_state", no_burst)
     ctx = _ctx(tmp_path)
     _patch_submit(monkeypatch, correct=False)
     tools = _tools(ctx)

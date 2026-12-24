@@ -168,13 +168,45 @@ def test_transferable_pulls_intel_and_scripts(tmpdb, tmp_path, monkeypatch):
          "evidence": "curl -i http://t/debug → 200 堆栈", "confidence": "verified",
          "topic": "debug", "source": "bctf-s2", "cluster": "stall"},
         {"claim": "管理员口令 admin:admin 可用", "evidence": "curl -d u=admin → 302 /home",
-         "confidence": "verified", "topic": "cred", "cluster": "stall"},
+         "confidence": "verified", "topic": "cred", "cluster": "stall", "source": "bctf-s2"},
     ], ensure_ascii=False), encoding="utf-8")
     tr = F.transferable({"id": PID_B, "code": "bctf-s2", "products": ["stall"]},
                         {"stall"})
     assert any("debug" in t["claim"] for t in tr["tech"]), tr
     assert any("口令" in c["claim"] for c in tr["creds"]), tr
     assert any("replay_sqli.sh" in s for s in tr["scripts"]), tr
+
+
+def test_related_rejects_category_mismatch_and_unknown_attachment():
+    crypto = {"category": "crypto", "no_scene": True, "products": {"acme"}, "ports": set(), "desc": ""}
+    misc = {"category": "misc", "no_scene": True, "products": {"acme"}, "ports": set(), "desc": ""}
+    unknown = {"category": "", "no_scene": True, "products": {"acme"}, "ports": set(), "desc": ""}
+    assert F.related(crypto, misc) == []
+    assert F.related(crypto, unknown) == []
+    assert F.related(crypto, dict(crypto)) == ["同产品 acme"]
+
+
+def test_transferable_rejects_foreign_or_unattributed_intel(monkeypatch):
+    from backend.ctfagent import blackboard as B
+
+    monkeypatch.setattr(B, "list_global_intel", lambda limit=80: [
+        {"claim": "别题的打法", "evidence": "verified evidence", "confidence": "verified",
+         "source": "other-project", "cluster": "stall"},
+        {"claim": "没有来源的口令 password", "evidence": "verified evidence", "confidence": "verified",
+         "source": "", "cluster": "stall"},
+        {"claim": "本题已验证打法", "evidence": "verified evidence", "confidence": "verified",
+         "source": "p79_b", "cluster": "stall"},
+    ])
+    monkeypatch.setattr(F, "_replay_scripts", lambda _pid: [])
+    tr = F.transferable({"id": PID_B, "code": "bctf-s2", "products": ["stall"]}, {"stall"})
+    assert [x["claim"] for x in tr["tech"]] == ["本题已验证打法"]
+    assert tr["creds"] == []
+
+
+def test_replay_cmd_returns_full_safe_command():
+    assert F.replay_cmd("/tmp/replay_test.py") == "python3 /tmp/replay_test.py"
+    assert F.replay_cmd("/tmp/replay test.sh") == "bash '/tmp/replay test.sh'"
+    assert F.replay_cmd("/tmp/replay-test") == "/tmp/replay-test"
 
 
 def test_render_has_sibling_and_transfers():

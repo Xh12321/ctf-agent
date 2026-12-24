@@ -28,9 +28,17 @@ sys.path.insert(0, str(REPO))
 
 from backend.ctfagent import vuln  # noqa: E402
 
+def _vuln_kb_available() -> bool:
+    try:
+        from backend.ctfagent import vuln
+        return int((vuln.stats() or {}).get("files") or 0) > 0
+    except Exception:
+        return False
+
+
 pytestmark = pytest.mark.skipif(
-    not (REPO / "tools" / "cve.py").exists(),
-    reason="镜像里的漏洞情报库（tools/cve.py + nuclei_kit）不在这份 checkout 里",
+    not _vuln_kb_available(),
+    reason="镜像里的漏洞情报库（tools/cve.py + nuclei_kit 索引数据）不在这份 checkout 里",
 )
 
 

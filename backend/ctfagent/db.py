@@ -100,6 +100,17 @@ CREATE TABLE IF NOT EXISTS runs (
     ended_at     REAL
 );
 
+CREATE TABLE IF NOT EXISTS checkpoints (
+    id          TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL,
+    run_id      TEXT,
+    pass_n      INTEGER NOT NULL DEFAULT 0,
+    reason      TEXT,
+    payload     TEXT NOT NULL,
+    created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_project ON checkpoints(project_id, id DESC);
+
 CREATE TABLE IF NOT EXISTS events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id  TEXT NOT NULL,
@@ -166,6 +177,7 @@ CREATE INDEX IF NOT EXISTS idx_nodes_project ON nodes(project_id);
 CREATE INDEX IF NOT EXISTS idx_edges_project ON edges(project_id);
 CREATE INDEX IF NOT EXISTS idx_findings_project ON findings(project_id);
 CREATE INDEX IF NOT EXISTS idx_events_project ON events(project_id, id);
+CREATE INDEX IF NOT EXISTS idx_events_project_ts ON events(project_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_intents_project ON intents(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_memory_fp ON memory(target_fp);
 
@@ -343,19 +355,54 @@ class Database:
         self.path = str(path or settings.db_path)
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        # 建连/关连专用锁：与写锁分开，避免「建连时等写锁」死锁。
+        self._connect_lock = asyncio.Lock()
 
     async def connect(self) -> None:
-        self._conn = await aiosqlite.connect(self.path)
-        self._conn.row_factory = aiosqlite.Row
-        await self._conn.execute("PRAGMA journal_mode=WAL;")
-        await self._conn.execute("PRAGMA foreign_keys=ON;")
-        await self._conn.executescript(SCHEMA)
-        await self._migrate_schema()
-        await self._conn.commit()
+        """建连。并发安全：多次并发调用只会建一条连接。
 
-    async def _migrate_schema(self) -> None:
+        2026-12-10 审计复核（R1）：旧实现「先把新连接挂到 self._conn，再跑
+        `PRAGMA journal_mode=WAL`」有两个洞 ——
+        ① WAL 切换要拿写锁，此时 `busy_timeout` 还没设上，并发进来说明会立刻抛
+           `database is locked`；
+        ② 失败后 `self._conn` 已经指向那条半初始化的连接（没 busy_timeout、没建表），
+           而 `ensure_alive()` 的 `SELECT 1` 探活**会成功**，于是永远不会自愈，
+           从此任何并发写都立刻报锁 —— 只能重启。
+        现在：先设 busy_timeout → 再切 WAL → 建表/迁移 → 全部成功才挂到 self._conn；
+        任何一步失败都 close 掉，绝不留下半初始化的连接。
+        """
+        async with self._connect_lock:
+            await self._connect_locked()
+
+    async def _connect_locked(self) -> None:
+        """真正建连；调用方必须已持有 _connect_lock。已是连接状态则直接返回。"""
+        if self._conn is not None:
+            return
+        conn = await aiosqlite.connect(self.path)
+        try:
+            conn.row_factory = aiosqlite.Row
+            # busy_timeout 必须最先设：后面切 WAL 会短暂拿写锁。
+            await conn.execute("PRAGMA busy_timeout=5000;")
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("PRAGMA synchronous=NORMAL;")
+            await conn.execute("PRAGMA cache_size=-64000;")
+            await conn.execute("PRAGMA temp_store=MEMORY;")
+            await conn.execute("PRAGMA foreign_keys=ON;")
+            await conn.executescript(SCHEMA)
+            await self._migrate_schema(conn)
+            await conn.commit()
+        except BaseException:
+            try:
+                await conn.close()
+            except Exception:
+                pass
+            raise
+        self._conn = conn
+
+    async def _migrate_schema(self, conn: aiosqlite.Connection | None = None) -> None:
+        conn = conn or conn
         """为已有数据库补齐推理前沿字段，保持开发中的数据库可直接升级。"""
-        cur = await self._conn.execute("PRAGMA table_info(intents)")
+        cur = await conn.execute("PRAGMA table_info(intents)")
         columns = {row[1] for row in await cur.fetchall()}
         await cur.close()
         additions = {
@@ -373,20 +420,20 @@ class Database:
         }
         for name, definition in additions.items():
             if name not in columns:
-                await self._conn.execute(f"ALTER TABLE intents ADD COLUMN {name} {definition}")
-        await self._conn.execute(
+                await conn.execute(f"ALTER TABLE intents ADD COLUMN {name} {definition}")
+        await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_intents_frontier "
             "ON intents(project_id, status, priority DESC)"
         )
         # 无 strategy_key 的 intent 不参加去重索引。
-        await self._conn.execute(
+        await conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_intents_strategy_dedupe "
             "ON intents(project_id, strategy_key) "
             "WHERE strategy_key IS NOT NULL AND strategy_key <> ''"
         )
 
         # findings：状态与证明字段
-        cur = await self._conn.execute("PRAGMA table_info(findings)")
+        cur = await conn.execute("PRAGMA table_info(findings)")
         fcols = {row[1] for row in await cur.fetchall()}
         await cur.close()
         finding_adds = {
@@ -409,23 +456,23 @@ class Database:
         }
         for name, definition in finding_adds.items():
             if name not in fcols:
-                await self._conn.execute(f"ALTER TABLE findings ADD COLUMN {name} {definition}")
-        await self._conn.execute(
+                await conn.execute(f"ALTER TABLE findings ADD COLUMN {name} {definition}")
+        await conn.execute(
             """UPDATE findings SET verified_at=COALESCE(verified_at, created_at)
                WHERE verification_status='verified' AND verified_at IS NULL"""
         )
-        await self._conn.execute(
+        await conn.execute(
             """UPDATE findings SET verification_status='verified',
                    verified_at=COALESCE(verified_at, created_at)
                WHERE secondary_verified=1
                  AND IFNULL(verification_status,'') IN ('pending','flaky','')"""
         )
-        await self._conn.execute(
+        await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_findings_verification "
             "ON findings(project_id, verification_status)"
         )
 
-        cur = await self._conn.execute("PRAGMA table_info(projects)")
+        cur = await conn.execute("PRAGMA table_info(projects)")
         pcols = {row[1] for row in await cur.fetchall()}
         await cur.close()
         for name, definition in (
@@ -435,9 +482,9 @@ class Database:
             ("vendor_id", "TEXT"),
         ):
             if name not in pcols:
-                await self._conn.execute(f"ALTER TABLE projects ADD COLUMN {name} {definition}")
+                await conn.execute(f"ALTER TABLE projects ADD COLUMN {name} {definition}")
 
-        cur = await self._conn.execute("PRAGMA table_info(auth_users)")
+        cur = await conn.execute("PRAGMA table_info(auth_users)")
         ucols = {row[1] for row in await cur.fetchall()}
         await cur.close()
         for name, definition in (
@@ -445,13 +492,13 @@ class Database:
             ("bootstrap_login_done", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in ucols:
-                await self._conn.execute(f"ALTER TABLE auth_users ADD COLUMN {name} {definition}")
+                await conn.execute(f"ALTER TABLE auth_users ADD COLUMN {name} {definition}")
 
         # 自进化剧本改为 Claude 蒸馏；一次性清掉旧机械路线。
-        await self._conn.execute(
+        await conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)"
         )
-        cur = await self._conn.execute(
+        cur = await conn.execute(
             "SELECT v FROM schema_kv WHERE k='playbook_reset'"
         )
         kv = await cur.fetchone()
@@ -463,8 +510,8 @@ class Database:
             except Exception:
                 mark = str(kv[0] if kv else "")
         if mark != "claude_v1":
-            await self._conn.execute("DELETE FROM memory WHERE kind='lesson'")
-            await self._conn.execute(
+            await conn.execute("DELETE FROM memory WHERE kind='lesson'")
+            await conn.execute(
                 "INSERT OR REPLACE INTO schema_kv(k, v) VALUES('playbook_reset', 'claude_v1')"
             )
 
@@ -473,26 +520,38 @@ class Database:
 
         aiosqlite 的 conn 可能对象还在但底层已关闭（Cannot operate on a closed
         database），所以用 SELECT 1 探活，不能只看 _conn is None。
+
+        2026-12-10 审计复核（R1/R2）：整个「探活 → 关旧 → 建新」必须在
+        `_connect_lock` 内原子完成，否则两个调用者会同时判定失效、同时建连；
+        而且 close 与在飞查询之间没有屏障时，读者会撞上已关闭的连接
+        （实测 4 个并发读者 100% 报错，事件/旗子静默丢失）。
         """
-        conn = self._conn
-        if conn is None:
-            await self.connect()
-            return True
-        try:
-            await conn.execute("SELECT 1")
-            return False
-        except Exception:
+        async with self._connect_lock:
+            conn = self._conn
+            if conn is None:
+                await self._connect_locked()
+                return True
             try:
-                await self.close()
+                await conn.execute("SELECT 1")
+                return False
             except Exception:
-                pass
-            await self.connect()
-            return True
+                await self._close_locked()
+                await self._connect_locked()
+                return True
+
+    async def _close_locked(self) -> None:
+        """关连接；调用方必须已持有 _connect_lock。先摘引用再关，避免读者拿到半死连接。"""
+        conn, self._conn = self._conn, None
+        if conn is None:
+            return
+        try:
+            await conn.close()
+        except Exception:
+            pass
 
     async def close(self) -> None:
-        if self._conn:
-            await self._conn.close()
-            self._conn = None
+        async with self._connect_lock:
+            await self._close_locked()
 
     @property
     def conn(self) -> aiosqlite.Connection:

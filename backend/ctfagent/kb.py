@@ -173,6 +173,23 @@ def kb_search(query: str, kind: str = "all", limit: int = DEFAULT_LIMIT) -> dict
     dirs = _kb_dirs()
     t0 = time.monotonic()
     res = {"query": q, "kind": kind}
+    # 数据源整体缺失 → 标 unavailable，和"检索没命中"区分开。
+    _wp_idx = _wp_index()
+    _has_wp = bool(_wp_idx)
+    _has_docs = bool(dirs["docs"].is_dir() and any(dirs["docs"].iterdir()))
+    _has_cards = bool(dirs["cards"].is_dir() and any(dirs["cards"].iterdir()))
+    if not (_has_wp or _has_docs or _has_cards):
+        res["ok"] = False
+        res["unavailable"] = True
+        res["reason"] = (
+            "本地知识库数据未加载（"
+            f"wp_index={'有' if _has_wp else '无'}, "
+            f"docs={'有' if _has_docs else '无'}, "
+            f"cards={'有' if _has_cards else '无'}）"
+        )
+        res["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        res["counts"] = {"writeups": 0, "docs": 0, "cards": 0}
+        return res
     if kind in ("wp", "all"):
         res["writeups"] = _search_wp(q, lim)
     if kind in ("docs", "all"):
@@ -182,14 +199,42 @@ def kb_search(query: str, kind: str = "all", limit: int = DEFAULT_LIMIT) -> dict
     res["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
     res["counts"] = dict((k, len(v)) for k, v in res.items() if isinstance(v, list))
     res["ok"] = any(res.get(k) for k in ("writeups", "docs", "cards"))
+
+    # D-6（2026-12-16 审计）：数据源**部分缺失**时原来 ok=True、只是少几个 0，
+    # 模型会以为"检索没命中"而不是"库没装"。把缺掉的那几源显式标出来。
+    _missing = []
+    if kind in ("wp", "all") and not _has_wp:
+        _missing.append("writeups")
+    if kind in ("docs", "all") and not _has_docs:
+        _missing.append("docs")
+    if kind in ("cards", "all") and not _has_cards:
+        _missing.append("cards")
+    if _missing:
+        res["missing_sources"] = _missing
     return res
 
 
 def fmt_kb_result(res: dict) -> str:
-    """把 kb_search 结果渲染成给模型看的文本（带路径，可直接读全文）。"""
+    """把 kb_search 结果渲染成给模型看的文本（带路径，可直接读全文）。
+
+    数据未加载与"确实没命中"必须分开：前者是环境问题（模型会误以为没有线索
+    而去手搓/重复试错），后者才是检索结论。
+    """
     if not res or not res.get("ok"):
+        if res and res.get("unavailable"):
+            return (
+                "（知识库未加载/不可用："
+                + str(res.get("reason") or "数据缺失")[:200]
+                + "。这不是检索没命中；请改用其它路径，不要据此判断没有现成打法。）"
+            )
         return "（知识库没命中。换关键词试试。）"
     lines = ["知识库检索「%s」（%sms）" % (res.get("query"), res.get("elapsed_ms", 0))]
+    if res.get("missing_sources"):
+        lines.append(
+            "（注意：本地知识库部分数据未加载："
+            + "、".join(str(x) for x in res["missing_sources"])
+            + " —— 这几源是「查不了」不是「没命中」，不要据此判断没有现成打法）"
+        )
     for label, key in (("【writeup 实战复盘】", "writeups"),
                        ("【手册】", "docs"),
                        ("【战术卡】", "cards")):

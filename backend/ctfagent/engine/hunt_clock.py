@@ -1,7 +1,8 @@
-"""猎程时钟：轮次与墙钟跨 run 续跑，避免后端重启把第 N 轮打回第 1 轮。
+"""猎程时钟：轮次、总活跃时长与当前遍预算跨 run 续跑。
 
-新开猎（硬重启、达目标、或配置了上限并触顶）才从零计。
-人工暂停 / 进程被杀 / systemd 重启后续跑，接着上次的 turn 和 elapsed。
+人工暂停 / 进程被杀 / systemd 重启继承同一遍的 ``pass_elapsed_sec``。
+只有明确消费 ``pass_budget_exhausted`` 进入下一遍才把该字段清零；
+``elapsed_sec`` 始终保留为整题总活跃时间。硬重启才开一场全新猎程。
 """
 from __future__ import annotations
 
@@ -30,7 +31,26 @@ def empty_hunt() -> dict[str, Any]:
         "idle_sec": 0.0,
         "idle_plans": 0,
         "empty_rounds": 0,
+        "pass_n": 1,
+        "pass_elapsed_sec": 0.0,
+        "pass_budget_exhausted": False,
     }
+
+
+def has_pass_state(cfg: dict | None) -> bool:
+    """是否已有新版遍次状态；旧 hunt 只有 turn/elapsed 时必须走 legacy 回退。"""
+    raw = (cfg or {}).get("hunt") if isinstance(cfg, dict) else None
+    return isinstance(raw, dict) and any(
+        key in raw for key in ("pass_n", "pass_elapsed_sec", "pass_budget_exhausted")
+    )
+
+
+def targeted_retry_enabled(cfg: dict | None) -> bool:
+    """第三遍是显式人工策略，不是普通自动重排；reason 本身也构成明确授权。"""
+    config = cfg if isinstance(cfg, dict) else {}
+    raw = config.get("targeted_retry")
+    enabled = raw is True or str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
+    return bool(enabled or str(config.get("targeted_retry_reason") or "").strip())
 
 
 def hunt_should_reset(
@@ -78,7 +98,97 @@ def parse_hunt(cfg: dict | None) -> dict[str, Any]:
         base["empty_rounds"] = max(0, int(raw.get("empty_rounds") or 0))
     except (TypeError, ValueError):
         base["empty_rounds"] = 0
+    try:
+        base["pass_n"] = max(1, int(raw.get("pass_n") or 1))
+    except (TypeError, ValueError):
+        base["pass_n"] = 1
+    try:
+        base["pass_elapsed_sec"] = max(0.0, float(raw.get("pass_elapsed_sec") or 0))
+    except (TypeError, ValueError):
+        base["pass_elapsed_sec"] = 0.0
+    exhausted = raw.get("pass_budget_exhausted")
+    base["pass_budget_exhausted"] = bool(
+        exhausted is True or str(exhausted or "").strip().lower() in {"1", "true", "yes", "on"}
+    )
     return base
+
+
+def resolve_pass_state(
+    cfg: dict | None,
+    *,
+    ended_real_attempts: int = 0,
+    completion_reason: str | None = None,
+    hard_restart: bool = False,
+) -> dict[str, Any]:
+    """解析本次 run 的遍次；新版状态优先，只有无新版字段才回退 ended attempts。
+
+    持久化的 exhausted 至多被消费一次：第一遍可进第二遍，第二遍只有 targeted
+    retry 可进第三遍，第三遍之后不再自动延伸。返回的是副本，不写数据库。
+    """
+    reason = str(completion_reason or "").strip()
+    targeted = targeted_retry_enabled(cfg)
+    if hard_restart:
+        return {
+            "hunt": empty_hunt(), "advanced": False, "allowed": True,
+            "block_reason": "", "legacy": False, "targeted_retry": targeted,
+            "targeted_retry_reason": str((cfg or {}).get("targeted_retry_reason") or "").strip(),
+        }
+    h = parse_hunt(cfg)
+    persisted = has_pass_state(cfg)
+    try:
+        ended = max(0, int(ended_real_attempts or 0))
+    except (TypeError, ValueError):
+        ended = 0
+    legacy_budget_boundary = False
+    if not persisted:
+        # 旧版已完成 run 数已包含上一遍，不能在 runtime_cap 上再额外 +1。
+        h["pass_n"] = max(1, ended + 1)
+        if reason == "runtime_cap":
+            # 旧短预算可能不足 benchmark_min_attempt_sec；至少迁移到第二遍。
+            h["pass_n"] = max(2, int(h["pass_n"]))
+            h["pass_elapsed_sec"] = 0.0
+            legacy_budget_boundary = True
+        elif ended <= 0:
+            # 旧中断 run 的 hunt.elapsed 是当前唯一可恢复的本遍已耗时间。
+            h["pass_elapsed_sec"] = max(0.0, float(h.get("elapsed_sec") or 0))
+        else:
+            h["pass_elapsed_sec"] = 0.0
+        h["pass_budget_exhausted"] = False
+    elif reason == "runtime_cap":
+        # 兼容写过 pass 字段、尚未来得及写 exhausted 的中间版本/崩溃窗口。
+        h["pass_budget_exhausted"] = True
+
+    advanced = False
+    allowed = True
+    block_reason = ""
+    current = max(1, int(h.get("pass_n") or 1))
+    if h.get("pass_budget_exhausted"):
+        if current <= 1 or (current == 2 and targeted):
+            h["pass_n"] = current + 1
+            h["pass_elapsed_sec"] = 0.0
+            h["pass_budget_exhausted"] = False
+            advanced = True
+        else:
+            allowed = False
+            block_reason = "targeted_retry_required" if current == 2 else "pass_budget_exhausted"
+    current = max(1, int(h.get("pass_n") or 1))
+    if current > 3:
+        allowed = False
+        block_reason = "pass_budget_exhausted"
+    elif current == 3 and not targeted:
+        allowed = False
+        block_reason = "targeted_retry_required"
+    if legacy_budget_boundary and allowed:
+        advanced = True
+    return {
+        "hunt": h,
+        "advanced": advanced,
+        "allowed": allowed,
+        "block_reason": block_reason,
+        "legacy": not persisted,
+        "targeted_retry": targeted,
+        "targeted_retry_reason": str((cfg or {}).get("targeted_retry_reason") or "").strip(),
+    }
 
 
 def reconstruct_hunt(
@@ -172,6 +282,9 @@ def snapshot_hunt(
     idle_sec: float,
     idle_plans: int = 0,
     empty_rounds: int = 0,
+    pass_n: int = 1,
+    pass_elapsed_sec: float = 0.0,
+    pass_budget_exhausted: bool = False,
 ) -> dict[str, Any]:
     return {
         "turn": max(0, int(turn)),
@@ -182,6 +295,9 @@ def snapshot_hunt(
         "idle_sec": max(0.0, float(idle_sec)),
         "idle_plans": max(0, int(idle_plans or 0)),
         "empty_rounds": max(0, int(empty_rounds or 0)),
+        "pass_n": max(1, int(pass_n or 1)),
+        "pass_elapsed_sec": max(0.0, float(pass_elapsed_sec or 0)),
+        "pass_budget_exhausted": bool(pass_budget_exhausted),
     }
 
 
@@ -455,8 +571,12 @@ def note_graph_idle_plans(
     pivots: int,
     last_counted_pivots: int,
     progressed: bool,
+    count_hold: bool = False,
 ) -> tuple[int, int]:
-    """方案空转计数：有进展清零；新方案（pivots 增加）才 +1。hold 不加。"""
+    """方案空转计数：有进展清零；新方案（pivots 增加）+1。
+
+    count_hold=True 时连续 hold（无新方案、无进展）也每次 +1。**默认 False，行为不变**：
+    先用 graph_idle_count_hold 观测「真实空转里有多少是 hold」，确认不会误伤多旗攻坚后再谈阈值。"""
     try:
         n = max(0, int(idle_plans or 0))
     except (TypeError, ValueError):
@@ -473,6 +593,8 @@ def note_graph_idle_plans(
         return 0, p
     if p > last:
         n += p - last
+    elif count_hold:
+        n += 1
     return n, p
 
 

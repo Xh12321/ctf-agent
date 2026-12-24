@@ -21,6 +21,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
+from backend.ctfagent.engine import escalation as escalation_mod  # noqa: E402
 from backend.ctfagent.engine.escalation import (  # noqa: E402
     REASON_GRAPH_IDLE,
     REASON_STALL,
@@ -66,8 +67,10 @@ def test_next_escalation_model_none_at_last():
     assert next_escalation_model(cfg) is None
 
 
-def test_next_escalation_model_none_without_chain():
-    assert next_escalation_model({}) is None
+def test_default_chain_and_explicit_empty_chain(monkeypatch):
+    # 未配置 provider/链时，默认链只跟随控制台 deepseek（控制台 openai 会阻止）。
+    monkeypatch.setattr(escalation_mod, "_console_default_provider", lambda: "deepseek")
+    assert next_escalation_model({}) == "deepseek-reasoner"
     assert next_escalation_model({"model_chain": []}) is None
     # 单元素链没有"下一档"
     assert next_escalation_model({"model_chain": ["only"]}) is None
@@ -102,8 +105,9 @@ def test_escalation_refreshes_agent_model():
     src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
     assert "agent.model = project_model(new_model)" in src, \
         "升级后没刷新 agent.model（ProjectAgent 构造时取值，不刷新仍用旧模型）"
-    # 还要清掉旧的 Pi 进程池
-    assert "_pi_pool" in src, "升级后应清掉旧模型的常驻 Pi 进程"
+    # 还要通过真正的 hunt 重建入口清掉旧模型进程，保留后台 review。
+    assert "await agent.restart_hunt_sessions(connect=True)" in src, \
+        "升级后必须重建旧模型的常驻 Pi，而不是只 abort 后继续复用"
 
 
 def test_escalation_module_documented():

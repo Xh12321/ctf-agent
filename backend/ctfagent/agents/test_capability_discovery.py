@@ -11,6 +11,7 @@
 4. 共享事实台账退化成没有落盘 —— 锁死 FINDINGS.md 会被创建且不覆盖。
 """
 from __future__ import annotations
+from backend.ctfagent._testdata import require_deskb, require_kb_writeups, require_vuln_kb, require_wordlists
 
 import sys
 from pathlib import Path
@@ -257,6 +258,7 @@ class TestCtfSkills:
 
     def test_migrated_knowledge_is_reachable_via_deskb(self):
         """迁走的 15 篇知识必须能从 deskb 检索到（否则就是能力空洞）。"""
+        require_deskb()
         docs = REPO / "tools" / "deskb_data" / "docs"
         for topic in ("WAF编码绕过payload", "SSTI指纹与payload矩阵",
                       "密码原语攻击路线", "无回显RCE外带", "CTF实战配方"):

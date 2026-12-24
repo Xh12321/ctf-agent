@@ -228,7 +228,6 @@ def attack(encrypt_many, sbox: list[int], nb: int = 16, bs: int = 6,
 
 # ------------------------------------------------------------------ selftest
 def selftest() -> int:
-    import random
     fails = 0
 
     def check(name, cond, extra=""):

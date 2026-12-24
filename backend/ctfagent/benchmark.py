@@ -16,6 +16,7 @@ import re
 import httpx
 
 from .config import benchmark_slot_limit, settings
+from .hint_policy import note_hint_action, note_hint_conversion
 from .db import db, new_id, now, _dumps, _loads
 from .scope import Scope
 
@@ -93,6 +94,17 @@ def is_real_run_duration(
     except (TypeError, ValueError):
         ended = float(now_ts)
     return (ended - started) >= float(min_sec or 0)
+
+
+def launch_attempt_allowed(attempts: int) -> bool:
+    """总启动次数兜底；0=关闭，默认12，短会话也不能无限重排。"""
+    try:
+        limit = int(getattr(settings, "benchmark_max_launch_attempts", 12) or 0)
+    except (TypeError, ValueError):
+        limit = 12
+    if limit <= 0:
+        return True
+    return int(attempts or 0) < limit
 
 
 def count_real_attempts_from_runs(
@@ -371,6 +383,42 @@ def _split_hostport(addr: str) -> tuple[str, int | None]:
         if p.isdigit():
             return h.lower(), int(p)
     return a.lower(), None
+
+
+def addr_migration_pairs(old_addrs: list, new_addrs: list) -> list[tuple[str, str]]:
+    """整组换址时，旧 `host:port` → 新 `host:port` 的迁移映射（纯函数）。
+
+    规则：
+    1. **host 还在**：旧地址映射到新列表里同一个 host 的地址（端口可能变）；
+    2. **host 已消失**：剩下的旧/新地址按原顺序一一对应（位置映射，best-effort）。
+       多机题是整组同款实例被重新分配，顺序由平台分配顺序决定，实测同一题内稳定。
+
+    之所以要映射而不是直接判死：判死（deferred）会把计划全丢掉，而整组换址后
+    同款实例多半还在，重打一遍指纹比重读一条计划贵（2026-12-09：pace-24 一次丢 25 条）。
+    """
+    old = [str(a).strip().lower() for a in (old_addrs or []) if str(a or "").strip()]
+    new = [str(a).strip().lower() for a in (new_addrs or []) if str(a or "").strip()]
+    if not old or not new:
+        return []
+    out: list[tuple[str, str]] = []
+    used: set[str] = set()
+    new_by_host: dict[str, str] = {}
+    for n in new:
+        new_by_host.setdefault(n.split(":")[0], n)
+    rest_old: list[str] = []
+    for o in old:
+        n = new_by_host.get(o.split(":")[0])
+        if n and n not in used:
+            used.add(n)
+            if n != o:
+                out.append((o, n))
+        else:
+            rest_old.append(o)
+    rest_new = [n for n in new if n not in used]
+    for o, n in zip(rest_old, rest_new):
+        if o != n:
+            out.append((o, n))
+    return out
 
 
 def scope_from_addrs(addrs: list[str]) -> Scope:
@@ -669,6 +717,69 @@ async def _merge_parent_config(project_id: str, patch: dict) -> None:
 
 # ---- 编排 -------------------------------------------------------------------
 
+def challenge_ctf_category(challenge: dict | None) -> str:
+    """读取平台显式题型字段；字段缺失或不认识时返回空，绝不按题面乱猜。
+
+    Slab 的分类在摊平时的 ``group`` 字段，其它平台常见 ``category`` / ``type`` /
+    ``ctf_category``。逐字段尝试是为了让 ``category=unknown, group=Crypto`` 仍能
+    使用明确的分组信息。
+    """
+    from .agents.ctf_prompts import normalize_ctf_category
+
+    ch = challenge if isinstance(challenge, dict) else {}
+    for field in ("ctf_category", "category", "group", "type"):
+        category = normalize_ctf_category(ch.get(field))
+        if category:
+            return category
+    return ""
+
+
+NO_ATTACHMENTS_REASON = "no_attachments"
+WRONG_FLAG_CAP_REASON = "wrong_flag_cap"
+
+
+async def _arm_fresh_angle_retry(project: dict, *, pass_n: int) -> bool:
+    """第二遍启动前写入一次性项目标记；真正清理由 run loop 执行。
+
+    平台故障仍可走原有普通重排，但不进入 fresh-angle。写标记失败不阻断既有启动。
+    """
+    from .retry import should_fresh_angle_retry
+
+    cfg = _loads((project or {}).get("config")) or {}
+    if not isinstance(cfg, dict) or not should_fresh_angle_retry(
+        cfg, pass_n,
+        status=str((project or {}).get("status") or ""),
+        completion_reason=str(cfg.get("completion_reason") or ""),
+    ):
+        return False
+    updated = dict(cfg)
+    updated["retry_fresh_angle_pending"] = int(pass_n)
+    try:
+        from .projects import update_config
+        await update_config(str(project.get("id") or ""), updated)
+    except Exception as exc:
+        print(f"[autopilot] fresh-angle 标记失败 {project.get('id')}: {exc}")
+        return False
+    project["config"] = _dumps(updated) if isinstance(project.get("config"), str) else updated
+    return True
+
+
+def autopilot_block_reason(project: dict | None) -> str:
+    """返回不可再自动开题的原因；这些题不是 solved，只是不能再占槽。"""
+    cfg = _loads((project or {}).get("config")) or {}
+    if not isinstance(cfg, dict):
+        return ""
+    if cfg.get("no_attachments"):
+        return NO_ATTACHMENTS_REASON
+    reason = str(cfg.get("completion_reason") or "").strip().lower()
+    if reason == WRONG_FLAG_CAP_REASON:
+        return reason
+    if cfg.get("environment_blocked") or reason == "environment_blocked":
+        # 只冻结当前子题/路线；父任务和其它主机/子题仍由 autopilot 正常调度。
+        return "environment_blocked"
+    return ""
+
+
 async def import_challenges(project_id: str) -> dict:
     """拉题并为每道题创建 objective=flag 的子项目（去重）；题目清单缓存进父项目 config。"""
     from .projects import get_project
@@ -679,12 +790,47 @@ async def import_challenges(project_id: str) -> dict:
     challenges = await client.list_challenges()
     note_platform_alive(str(project_id or ""))
 
-    existing = await db.fetchall("SELECT config FROM projects WHERE parent_id=?", (project_id,))
+    existing = await db.fetchall("SELECT id, config FROM projects WHERE parent_id=?", (project_id,))
     have = set()
     for e in existing:
         uc = ((_loads(e["config"]) or {}).get("benchmark") or {}).get("unique_code")
         if uc:
             have.add(uc)
+
+    from .platform_stability import observe_catalog
+    parent_cfg = dict(parent.get("config") or {})
+    stability_all = dict(parent_cfg.get("platform_stability") or {})
+    cached = parent_cfg.get("challenges") if isinstance(parent_cfg.get("challenges"), list) else []
+    cached_codes = {
+        str(ch.get("unique_code") or "") for ch in cached
+        if isinstance(ch, dict) and ch.get("unique_code")
+    }
+    catalog_state, stability = observe_catalog(
+        stability_all.get("catalog"), challenges, sorted(have | cached_codes),
+    )
+    stability_all["catalog"] = catalog_state
+    # Empty/missing entries remain in the last good cache until their own third
+    # consecutive observation.  A single anomaly changes no confirmed old state.
+    effective_challenges = challenges
+    cache_preserved = False
+    if not challenges and stability.get("empty_pending") and cached:
+        effective_challenges = cached
+        cache_preserved = True
+    elif challenges and cached:
+        remote_codes = {
+            str(ch.get("unique_code") or "") for ch in challenges
+            if isinstance(ch, dict) and ch.get("unique_code")
+        }
+        confirmed_missing = set(catalog_state.get("missing_confirmed") or [])
+        preserved = [
+            ch for ch in cached
+            if isinstance(ch, dict)
+            and str(ch.get("unique_code") or "") not in remote_codes
+            and str(ch.get("unique_code") or "") not in confirmed_missing
+        ]
+        if preserved:
+            effective_challenges = list(challenges) + preserved
+            cache_preserved = True
 
     base = (_bm_cfg(parent).get("base_url") or settings.benchmark_base_url)
     created = []
@@ -695,8 +841,52 @@ async def import_challenges(project_id: str) -> dict:
         sid = await _create_challenge_subproject(project_id, ch, base, parent=parent)
         created.append({"id": sid, "unique_code": uc,
                         "description": ch.get("description"), "flag_count": ch.get("flag_count")})
-    await _merge_parent_config(project_id, {"challenges": challenges})
-    return {"total": len(challenges or []), "created": len(created), "subprojects": created}
+    remote_by_code = {
+        str(ch.get("unique_code") or ""): ch for ch in (challenges or []) if isinstance(ch, dict)
+    }
+    container_reports = []
+    for row in existing:
+        cfg = _loads(row.get("config")) or {}
+        uc = str((cfg.get("benchmark") or {}).get("unique_code") or "")
+        if uc and uc in remote_by_code:
+            container_reports.append(await _observe_sub_container(row, remote_by_code[uc]))
+    await _merge_parent_config(project_id, {
+        "challenges": effective_challenges,
+        "platform_stability": stability_all,
+    })
+    newly_missing = set(stability.get("newly_confirmed_missing") or [])
+    recovered_missing = set(stability.get("recovered_missing") or [])
+    if newly_missing or recovered_missing:
+        from .projects import update_config
+        for row in existing:
+            cfg = _loads(row.get("config")) or {}
+            uc = str((cfg.get("benchmark") or {}).get("unique_code") or "")
+            if uc in newly_missing:
+                cfg["platform_missing"] = True
+                cfg["platform_missing_confirmed"] = True
+            elif uc in recovered_missing:
+                cfg.pop("platform_missing", None)
+                cfg.pop("platform_missing_confirmed", None)
+            else:
+                continue
+            await update_config(str(row["id"]), cfg)
+    return {
+        "total": len(challenges or []),
+        "created": len(created),
+        "subprojects": created,
+        "empty_pending": bool(stability.get("empty_pending")),
+        "empty_confirmed": bool(stability.get("empty_confirmed")),
+        "empty_streak": int(stability.get("empty_streak") or catalog_state.get("empty_streak") or 0),
+        "missing_pending": stability.get("missing_pending") or {},
+        "missing_confirmed": list(catalog_state.get("missing_confirmed") or []),
+        "newly_confirmed_missing": sorted(newly_missing),
+        "recovered_missing": sorted(recovered_missing),
+        "cache_preserved": cache_preserved,
+        "reopen_suggested": [r["unique_code"] for r in container_reports if r.get("reopen_suggested")],
+        "new_reopen_suggestions": [
+            r["unique_code"] for r in container_reports if r.get("new_reopen_suggestion")
+        ],
+    }
 
 
 async def _create_challenge_subproject(parent_id: str, ch: dict, base: str, parent: dict | None = None) -> str:
@@ -710,6 +900,7 @@ async def _create_challenge_subproject(parent_id: str, ch: dict, base: str, pare
     pcfg = (parent or {}).get("config") or {}
     from .objective import cfg_is_lab_src
     lab_src = cfg_is_lab_src(pcfg)
+    no_scene = ch.get("has_scene") is False
     cfg = {
         "objective": "src" if lab_src else "flag",
         "track": "src" if lab_src else "ctf",
@@ -720,12 +911,16 @@ async def _create_challenge_subproject(parent_id: str, ch: dict, base: str, pare
         "total_score": ch.get("total_score"),
         "difficulty": ch.get("difficulty"),
         "description": ch.get("description"),
+        "ctf_category": challenge_ctf_category(ch),
+        "offline": no_scene,
     }
-    if ch.get("has_scene") is False:
+    if no_scene:
         cfg["no_scene"] = True
         desc = str(cfg.get("description") or "").strip()
-        cfg["description"] = (desc + "\n\n【本题无远程靶场】附件已下载到 workspace/challenge/，"
-                              "直接在本地分析（逆向/取证/密码/代码审计），不要等靶场、不要扫端口。").strip()
+        cfg["description"] = (
+            desc + "\n\n【本题无远程靶场】本地附件分析：只分析 workspace/challenge/ "
+            "中的附件和附加信息，不要等靶场、不要扫端口。"
+        ).strip()
     hint = ch.get("hint") or ch.get("tip") or ch.get("prompt")
     if hint:
         cfg["hint"] = hint
@@ -743,12 +938,186 @@ async def _create_challenge_subproject(parent_id: str, ch: dict, base: str, pare
     return pid
 
 
+def coverage_attempt_count(config: dict | None) -> int:
+    """覆盖调度意义上的已尝试次数；资源失败不等于真实解题 attempt。"""
+    cfg = config if isinstance(config, dict) else {}
+    bm = cfg.get("benchmark") if isinstance(cfg.get("benchmark"), dict) else {}
+    try:
+        launches = int(bm.get("attempts") or 0)
+    except (TypeError, ValueError):
+        launches = 0
+    try:
+        resource_failures = int(cfg.get("resource_failures") or 0)
+    except (TypeError, ValueError):
+        resource_failures = 0
+    return max(0, launches, resource_failures)
+
+
+def resource_retry_allowed(config: dict | None, now_ts: float | None = None) -> bool:
+    try:
+        until = float((config or {}).get("resource_next_retry_at") or 0.0)
+    except (TypeError, ValueError):
+        until = 0.0
+    return until <= float(now_ts if now_ts is not None else now())
+
+
+async def _mark_resource_unavailable(sub_project: dict, evidence: str = "") -> None:
+    """记平台资源失败；次数与原始证据同时到门槛后冻结当前子题。
+
+    这里绝不能调用 ``mark_environment_closed``：资源问题可能只影响一个容器，
+    不能把父任务或其它仍可推进的子题一起收掉，更不能写成 goal_reached。
+    """
+    cfg = dict(sub_project.get("config") or {})
+    failures = max(0, int(cfg.get("resource_failures") or 0)) + 1
+    base = max(1, int(getattr(settings, "benchmark_resource_retry_backoff_sec", 120) or 120))
+    cfg["resource_failures"] = failures
+    cfg["resource_next_retry_at"] = now() + min(600, base * failures)
+    cfg["resource_last_failure_at"] = now()
+    evidence_text = " ".join(str(
+        evidence or "platform resource_unavailable"
+    ).split())[:300]
+    evidence_key = evidence_text.lower() or "platform_resource_unavailable"
+    keys = [str(x) for x in (cfg.get("resource_failure_evidence") or []) if str(x)]
+    if evidence_key not in keys:
+        keys.append(evidence_key)
+    cfg["resource_failure_evidence"] = keys[-8:]
+    try:
+        threshold = max(2, int(getattr(settings, "benchmark_resource_block_threshold", 3) or 3))
+    except (TypeError, ValueError):
+        threshold = 3
+    if (
+        failures >= threshold and keys
+        and str(cfg.get("completion_reason") or "") != "goal_reached"
+    ):
+        cfg["environment_blocked"] = True
+        cfg["completion_reason"] = "environment_blocked"
+        cfg["autopilot"] = False
+        cfg["environment_block"] = {
+            "source": "platform_resource_unavailable",
+            "kind": "platform_resource_unavailable",
+            "failures": failures,
+            "evidence_keys": list(keys[-8:]),
+        }
+    from .projects import update_config
+    await update_config(str(sub_project.get("id") or ""), cfg)
+
+
+async def sweep_resource_blocked(parent_id: str, *, limit: int = 5) -> list[str]:
+    """把"因平台资源失败被冻结"的题重新放回队列（2026-12-12 审计 §6.1）。
+
+    背景：`pace-22` / `pace-25` 这类题会多次 503 `resource_unavailable`。
+    代码本来就有退避重试（`resource_next_retry_at`），但连续 3 次失败后
+    `environment_blocked` 会把这题**永久**关掉 —— 而这只是一次性的资源问题，
+    不是题目不可解。这类题是**白送的分数**，比优化任何提示词都直接。
+
+    所以定期扫一遍：资源冻结的题，重新清掉冻结并放回队列。
+
+    返回被放回队列的题 id。
+    """
+    from .projects import update_config
+    try:
+        rows = await db.fetchall(
+            "SELECT id, config FROM projects WHERE parent_id=?", (parent_id,),
+        )
+    except Exception:
+        return []
+    revived: list[str] = []
+    for r in rows or []:
+        cfg = dict(_loads(r.get("config")) or {})
+        if not (cfg.get("environment_blocked")
+                or cfg.get("completion_reason") == "environment_blocked"):
+            continue
+        block = cfg.get("environment_block") or {}
+        if str(block.get("kind") or "") != "platform_resource_unavailable":
+            continue   # 环境真的坏了（不是资源分配问题）→ 不动
+        # 真的跑过、有进度的不动（那不是"白送的分数"，是打了一半的题）
+        try:
+            flags = int(cfg.get("correct_flag_count") or 0)
+        except (TypeError, ValueError):
+            flags = 0
+        if flags > 0:
+            continue
+        # 2026-12-15 审计 §5.1：原来复活时把 resource_failures 清零，
+        # 等于把"连续 3 次才冻结"的计数器也一起重置 →
+        # 「失败 ×3 → 冻结 → 复活 → 再失败 ×3 → 再冻结」无限循环，
+        # 8 小时能烧掉几十次 start 请求和槽位。
+        # 现在：① 复活次数有上限（默认 2）；② 距上次失败 ≥ 冷却期才允许复活；
+        # ③ **不清零** resource_failures（保留证据，只是不再冻结）。
+        revivals = int(cfg.get("resource_revivals") or 0)
+        max_rev = max(0, int(getattr(settings, "benchmark_resource_revival_limit", 2) or 0))
+        if max_rev and revivals >= max_rev:
+            continue
+        cool = max(0, int(getattr(settings, "benchmark_resource_revival_cooldown_sec", 1800) or 0))
+        last_fail = float(cfg.get("resource_last_failure_at") or 0)
+        if cool and last_fail and (now() - last_fail) < cool:
+            continue
+        cfg["environment_blocked"] = False
+        cfg["completion_reason"] = ""
+        cfg.pop("environment_block", None)
+        cfg["autopilot"] = True
+        cfg["resource_next_retry_at"] = 0
+        cfg["resource_revivals"] = revivals + 1
+        try:
+            await update_config(str(r.get("id") or ""), cfg)
+            revived.append(str(r.get("id") or ""))
+        except Exception:
+            continue
+        if len(revived) >= max(1, int(limit)):
+            break
+    if revived:
+        print(f"[autopilot] 资源冻结题已放回队列 {len(revived)} 道：{revived}")
+    return revived
+
+
+async def _clear_resource_backoff(sub_project: dict) -> None:
+    cfg = dict(sub_project.get("config") or {})
+    if "resource_next_retry_at" not in cfg and "resource_failures" not in cfg:
+        return
+    cfg.pop("resource_next_retry_at", None)
+    cfg.pop("resource_failures", None)
+    from .projects import update_config
+    await update_config(str(sub_project.get("id") or ""), cfg)
+
+
+async def _record_successful_instance(sub_project: dict, response: dict, bound: dict) -> dict:
+    """Advance the epoch after a real platform start and invalidate old access facts."""
+    from .instance import advance_instance, mark_project_dynamic_stale
+    from .projects import get_project, update_config
+
+    pid = str(sub_project.get("id") or "")
+    latest = await get_project(pid) if pid else None
+    current = latest or sub_project
+    old_cfg = dict(current.get("config") or {})
+    try:
+        previous = int(old_cfg.get("instance_epoch") or 0)
+    except (TypeError, ValueError):
+        previous = 0
+    new_cfg = advance_instance(old_cfg, response)
+    epoch = int(new_cfg["instance_epoch"])
+    if pid:
+        await update_config(pid, new_cfg)
+    stale_nodes = await mark_project_dynamic_stale(
+        pid, epoch, previous_epoch=previous,
+    ) if pid else 0
+    sub_project["config"] = new_cfg
+    bound["instance_epoch"] = epoch
+    bound["stale_nodes"] = stale_nodes
+    if new_cfg.get("platform_instance_id"):
+        bound["platform_instance_id"] = new_cfg["platform_instance_id"]
+    return bound
+
+
 async def start_challenge(sub_project: dict, *, retries: int = 5) -> dict | None:
     """为子项目起容器，拿 container_addr 并回填 target/scope。返回 {addrs, target, scope}。
 
     平台关闭容器与释放额度存在短暂窗口；对 max-active 额度错误先清孤儿再短退避重试，
     避免本地 bench_sem 已拿到但平台仍报满时把整题打成硬错误。
+    无场景题在创建模型 agent 之前 fail-fast：缺附件不是可重试的解题失败。
     """
+    cfg = sub_project.get("config") or {}
+    if cfg.get("no_attachments"):
+        await _warn_no_attachments(sub_project)
+        raise BenchmarkError(NO_ATTACHMENTS_REASON, "缺少题目附件，已停止本题且不再自动重排。")
     client, uc = await _client_for_sub(sub_project)
     if not uc:
         return None
@@ -759,8 +1128,14 @@ async def start_challenge(sub_project: dict, *, retries: int = 5) -> dict | None
             # _download_no_scene_attachments 在客户端没有 fetch_attachments 时
             # 会直接早退（tsecbench 客户端就是这种情况），函数内部的兜底走不到。
             await _warn_no_attachments(sub_project)
+            raise BenchmarkError(
+                NO_ATTACHMENTS_REASON,
+                "无场景题需要附件，但平台未提供可用附件下载能力；已在创建模型前停止。",
+            )
         return {"container_addr": [], "no_scene": True, "attachments": names}
     parent_id = sub_project.get("parent_id")
+    if not resource_retry_allowed(cfg):
+        raise BenchmarkError("resource_backoff", "平台资源退避中，稍后再试，不重复启动。")
     res = None
     last_err: BenchmarkError | None = None
     for i in range(max(1, retries)):
@@ -770,6 +1145,11 @@ async def start_challenge(sub_project: dict, *, retries: int = 5) -> dict | None
         except BenchmarkError as e:
             last_err = e
             if is_environment_closed_error(e):
+                raise
+            if "resource_unavailable" in str(e).lower():
+                await _mark_resource_unavailable(
+                    sub_project, evidence=f"{getattr(e, 'code', '')}: {getattr(e, 'message', '') or e}",
+                )
                 raise
             if is_capacity_error(e) and i + 1 < max(1, retries):
                 # 先关掉本地未在跑却仍占槽的孤儿，再退避重试
@@ -785,11 +1165,12 @@ async def start_challenge(sub_project: dict, *, retries: int = 5) -> dict | None
             raise last_err
         return None
     assert res is not None
+    await _clear_resource_backoff(sub_project)
     note_platform_alive(str(sub_project.get("parent_id") or sub_project.get("id") or ""))
     addrs = res.get("container_addr") or []
     bound = await _bind_container(sub_project, addrs)
     bound["reused"] = False
-    return bound
+    return await _record_successful_instance(sub_project, res, bound)
 
 
 def _write_triage(dest, names: list[str]) -> None:
@@ -911,25 +1292,36 @@ async def _warn_no_attachments(sub_project: dict) -> None:
     pid = str(sub_project.get("id") or "")
     if not pid:
         return
-    msg = ("本题是无场景附件题，但平台**没有下发任何附件**（客户端未实现附件下载）。"
-           "没有任何素材可分析——先转去别的题，别在这里空转。")
+    msg = (
+        "本题是无场景附件题，但平台**没有下发任何附件**（或当前客户端未实现附件下载）。"
+        "外部依赖未满足，已 fail-fast 并让槽；需要平台提供已验证的附件下载能力，"
+        "或由人工补齐附件，不能把本题算作 solved。"
+    )
     try:
         from .events import emit as _emit_ev
         await _emit_ev(pid, "log", {"level": "warn", "message": msg})
     except Exception:
         pass
     try:
-        from .projects import get_project, update_config
+        from .projects import get_project, update_config, update_status
         proj = await get_project(pid)
         if proj:
             cfg = dict(proj.get("config") or {})
+            changed = False
             if not cfg.get("no_attachments"):
                 cfg["no_attachments"] = True
                 d = str(cfg.get("description") or "")
                 d = (d + "\n\n【警告】平台没有下发任何附件——本题目前没有任何素材，"
                      "不要在这里空转，先把槽让给别的题。").strip()
                 cfg["description"] = d
+                changed = True
+            if cfg.get("completion_reason") != NO_ATTACHMENTS_REASON:
+                cfg["completion_reason"] = NO_ATTACHMENTS_REASON
+                changed = True
+            if changed:
                 await update_config(pid, cfg)
+            # 缺素材是外部依赖/配置错误，不是 goal_reached，也不是可重排的撞墙。
+            await update_status(pid, "error")
     except Exception:
         pass
 
@@ -972,6 +1364,7 @@ async def _bind_container(sub_project: dict, addrs: list) -> dict:
             pass
     target = scope.targets[0] if scope.targets else None
     cfg = dict(sub_project.get("config") or {})
+    prev_addrs = [str(a) for a in ((_bm_cfg(sub_project).get("container_addr")) or []) if a]
     cfg.setdefault("benchmark", {})["container_addr"] = addrs
     ready_to = float(getattr(settings, "benchmark_entry_ready_sec", 0) or 0)
     if ready_to > 0:
@@ -1024,11 +1417,87 @@ async def _bind_container(sub_project: dict, addrs: list) -> dict:
         "UPDATE projects SET target=?, ports=?, scope=?, config=?, updated_at=? WHERE id=?",
         (target, _dumps(scope.ports), _dumps(scope.to_dict()), _dumps(cfg), now(), sub_project["id"]),
     )
+    # 整组换址：把 Intent 文本里的旧入口迁到新入口。
+    # 平台给多机题重新分配实例时，3 个 host:port 会整组变；不迁就只能全判死，
+    # 而判死等于把已证过的面全丢掉（2026-12-09 pace-24 一次丢 25 条）。
+    if pid and prev_addrs and addrs and set(prev_addrs) != {str(a) for a in addrs}:
+        try:
+            from .graph.store import rewrite_endpoint_in_intents as _mig_ep
+            _pairs = addr_migration_pairs(prev_addrs, addrs)
+            moved = 0
+            for _o, _n in _pairs:
+                moved += await _mig_ep(pid, _o, _n)
+            if moved:
+                from .events import emit as _emit_mig
+                await _emit_mig(
+                    pid, "log",
+                    {"level": "info",
+                     "message": (
+                         f"入口换址：{moved} 条 Intent 已按新旧地址映射迁移"
+                         f"（{len(_pairs)} 组 host:port），迁移过的面在新入口复核一次即可，"
+                         "不必整遍重打。"
+                     )},
+                )
+        except Exception:
+            pass
     return {"addrs": addrs, "target": target, "scope": scope}
 
 
 # 平台返回的"容器确实在跑"状态。除此之外（available/stopped/pending/空）都要重启。
 _CONTAINER_RUNNING_STATES = frozenset({"running", "started", "up", "healthy"})
+
+
+async def _observe_sub_container(sub_project: dict, challenge: dict) -> dict:
+    """Persist one container observation; never reopen from this sync helper."""
+    from .platform_stability import observe_container_config
+
+    raw_cfg = sub_project.get("config")
+    cfg = (_loads(raw_cfg) or {}) if isinstance(raw_cfg, str) else dict(raw_cfg or {})
+    uc = str((cfg.get("benchmark") or {}).get("unique_code") or challenge.get("unique_code") or "")
+    new_cfg, report = observe_container_config(cfg, challenge.get("container_status"))
+    pid = str(sub_project.get("id") or "")
+    if pid and new_cfg != cfg:
+        from .projects import update_config
+        await update_config(pid, new_cfg)
+    sub_project["config"] = _dumps(new_cfg) if isinstance(raw_cfg, str) else new_cfg
+    report["unique_code"] = uc
+    if report.get("new_reopen_suggestion") and pid:
+        try:
+            from .events import emit
+            await emit(pid, "log", {
+                "level": "warn",
+                "message": (
+                    f"平台容器 {uc} 连续 2 次非运行状态，建议确认后重开；"
+                    "本次仅提示，不自动重开、不清图。"
+                ),
+            })
+        except Exception:
+            pass
+    return report
+
+
+async def vpn_path_ok(timeout: float = 3.0) -> bool:
+    """本机到靶场的通道是否还通（用网段内的已知网关做探针）。
+
+    fail-open：没配探针、探针格式不对、探针自身抛错，一律返回 True。
+    只有「探针地址明确 TCP 不通」才返回 False —— 这个信号的含义是
+    **本机到靶场整段不通**，不是某一道题的容器僵尸；此时重建容器救不回来，
+    只会白烧一次 attempt 并把地址换掉。
+    """
+    raw = str(getattr(settings, "vpn_canary_addr", "") or "").strip()
+    if not raw or ":" not in raw:
+        return True
+    host, _, port_s = raw.rpartition(":")
+    try:
+        port = int(port_s)
+    except (TypeError, ValueError):
+        return True
+    if not host.strip() or not (1 <= port <= 65535):
+        return True
+    try:
+        return bool(await addrs_tcp_alive([f"{host.strip()}:{port}"], timeout=timeout))
+    except Exception:
+        return True
 
 
 async def reuse_open_container(sub_project: dict) -> dict | None:
@@ -1062,7 +1531,10 @@ async def reuse_open_container(sub_project: dict) -> dict | None:
         return None
     if not await addrs_tcp_alive(addrs):
         # 平台仍标 open、传输层已死：关掉再让 ensure/start 换新箱，避免空等僵尸。
-        await close_challenge(sub_project)
+        # 但先确认不是整条通道断了（VPN 掉线）：通道也死时关容器毫无意义，
+        # 反而白白烧掉一次 attempt，所以只放弃复用、不动容器。
+        if await vpn_path_ok():
+            await close_challenge(sub_project)
         return None
     bound = await _bind_container(sub_project, addrs)
     bound["reused"] = True
@@ -1173,6 +1645,7 @@ async def _fetch_hint_inner(sub_project: dict) -> dict:
         return {
             "hint": cached,
             "cached": True,
+            "cost": 0,
             "unique_code": bm_cfg.get("unique_code"),
         }
     client, uc = await _client_for_sub(sub_project)
@@ -1223,11 +1696,20 @@ async def _fetch_hint_inner(sub_project: dict) -> dict:
     bm_cfg["hint_fetched"] = True
     bm_cfg["hint_views"] = 1
     cfg["hint"] = hint
+    from .hint_policy import build_hint_state, evidence_baseline
+
+    cost = next((res.get(key) for key in ("cost", "penalty", "score_cost", "deduct")
+                 if res.get(key) is not None), 0)
+    # 兼容已有缓存：只有首次成功（或旧项目尚无状态）才初始化，缓存查看不重置转化测量。
+    if not isinstance(cfg.get("hint_state"), dict) or not cfg["hint_state"].get("hint_hash"):
+        cfg["hint_state"] = build_hint_state(
+            hint, cost=cost, baseline=evidence_baseline(sub_project),
+        )
     pid = sub_project.get("id")
     if pid:
         from .projects import update_config
         await update_config(pid, cfg)
-    out = {"hint": hint, "cached": False, "unique_code": uc}
+    out = {"hint": hint, "cached": False, "cost": cost, "unique_code": uc}
     for key in ("cost", "penalty", "score_cost", "deduct"):
         if res.get(key) is not None:
             out[key] = res[key]
@@ -1269,7 +1751,7 @@ async def submit_flag(sub_project: dict, flag: str) -> dict:
     # 多旗题常常一面在低权限处、一面要提权之后，知道缺哪面才知道往哪层找。
     cache = {
         key: res[key]
-        for key in ("cumulative_score", "correct_flag_count", "total_flag_count")
+        for key in ("cumulative_score", "correct_flag_count", "total_flag_count", "is_completed")
         if res.get(key) is not None
     }
     # P87-1：matched_flag_index **累加**——平台每次只回"这一面"的序号，
@@ -1294,25 +1776,285 @@ async def submit_flag(sub_project: dict, flag: str) -> dict:
         cfg = sub_project.get("config") or {}
         cfg.setdefault("benchmark", {}).update(cache)
         await update_config(sub_project["id"], cfg)
+    progress = _local_submission_progress(sub_project)
+    correct_count = _progress_count(progress.get("correct_flag_count"))
+    total_count = _progress_count(progress.get("total_flag_count"))
+    flags_complete = bool(
+        total_count is not None and total_count > 0
+        and correct_count is not None and correct_count >= total_count
+    )
+    if progress.get("is_completed") or flags_complete:
+        request_autopilot_wake(sub_project.get("parent_id"))
     return res
+
+
+def known_flag_count(cfg: dict | None) -> int | None:
+    """配置里显式且有效的总旗数；缺省/0/非法一律 None，绝不用 1 兜底。
+
+    `flag_count` 的默认 1 只是历史占位值，不能当作"本题只有一面旗"的证据。
+    """
+    if not isinstance(cfg, dict):
+        return None
+    value = cfg.get("flag_count")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return None
+    return count if count > 0 else None
+
+
+def _progress_count(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _progress_bool(value) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        raw = value.strip().lower()
+        if raw in ("1", "true", "yes", "completed", "solved"):
+            return True
+        if raw in ("0", "false", "no", "pending", "unsolved"):
+            return False
+    return None
+
+
+def _local_submission_progress(sub_project: dict) -> dict:
+    cfg = _loads((sub_project or {}).get("config")) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    bm = cfg.get("benchmark") if isinstance(cfg.get("benchmark"), dict) else {}
+    correct = _progress_count(bm.get("correct_flag_count"))
+    total = _progress_count(bm.get("total_flag_count"))
+    if total is None:
+        # 只接受显式有效的 cfg.flag_count；缺失保持 None，不用 1 兜底。
+        total = known_flag_count(cfg)
+    completed = _progress_bool(bm.get("is_completed"))
+    # 查询失败时只复述显式本地完成位，绝不根据一次失败推导完成。
+    completed = bool(completed) if completed is not None else False
+    return {
+        "unique_code": bm.get("unique_code"),
+        "correct_flag_count": correct if correct is not None else 0,
+        "total_flag_count": total,
+        "flag_count": total,
+        "is_completed": completed,
+        "status": "completed" if completed else ("partial" if (correct or 0) > 0 else "pending"),
+    }
+
+
+def _progress_error(sub_project: dict, error: str, message: str = "") -> dict:
+    out = _local_submission_progress(sub_project)
+    out.update({"refreshed": False, "error": str(error or "progress_query_failed")})
+    if message:
+        out["message"] = str(message)[:300]
+    return out
+
+
+async def refresh_submission_progress(sub_project: dict) -> dict:
+    """从平台刷新本题真实提交进度；任何查询/解析失败都保留本地状态。"""
+    try:
+        client, uc = await _client_for_sub(sub_project)
+    except Exception as exc:
+        return _progress_error(
+            sub_project, getattr(exc, "code", "client_error"),
+            getattr(exc, "message", None) or str(exc),
+        )
+    if not uc:
+        return _progress_error(sub_project, "no_unique_code", "本题未绑定评测 unique_code。")
+
+    scope = str(sub_project.get("parent_id") or sub_project.get("id") or "")
+    try:
+        challenge = None
+        if hasattr(client, "list_challenges"):
+            data = await client.list_challenges()
+            if isinstance(data, dict):
+                data = data.get("challenges") or data.get("list") or data.get("data") or []
+            for item in data or []:
+                if isinstance(item, dict) and focus_code_key(item.get("unique_code")) == focus_code_key(uc):
+                    challenge = item
+                    break
+        elif hasattr(client, "question_info"):
+            challenge = await client.question_info(uc)
+        else:
+            return _progress_error(sub_project, "progress_unavailable", "平台客户端不支持进度查询。")
+        note_platform_alive(scope)
+    except Exception as exc:
+        return _progress_error(
+            sub_project, getattr(exc, "code", "progress_query_failed"),
+            getattr(exc, "message", None) or str(exc),
+        )
+    if not isinstance(challenge, dict):
+        return _progress_error(sub_project, "challenge_not_found", "平台题单中没有本题。")
+
+    correct_raw = challenge.get("correct_flag_count")
+    if correct_raw is None:
+        correct_raw = challenge.get("current_user_solved")
+    total_raw = challenge.get("total_flag_count")
+    if total_raw is None:
+        total_raw = challenge.get("flag_count")
+    if total_raw is None:
+        total_raw = challenge.get("total_flag_num")
+
+    pid = str(sub_project.get("id") or "")
+    caller_project = sub_project
+    # ctx.project 可能是本轮开始前的快照；全量写回前必须合并 DB 最新配置，
+    # 否则会把 instance_epoch、hunt、research_state 等后写入字段覆盖掉。
+    if pid:
+        try:
+            from .projects import get_project
+            latest = await get_project(pid)
+            if isinstance(latest, dict) and latest.get("id"):
+                sub_project = latest
+        except Exception:
+            pass
+    cfg = _loads(sub_project.get("config")) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    else:
+        cfg = dict(cfg)
+    # T13：平台没给总旗数时，只允许用本地显式 cfg.flag_count 补；
+    # 缺失保持 None，绝不用 1 兜底（1 只是历史占位值）。
+    if total_raw is None:
+        total_raw = known_flag_count(cfg)
+    correct = _progress_count(correct_raw)
+    total = _progress_count(total_raw)
+    completed = _progress_bool(challenge.get("is_completed"))
+    # has_solved/current_user_solved 只表示“至少解出一面”，不能代替整题完成位。
+    # 只有显式 is_completed，或 correct>=total>0 才能认定完成。
+    if (correct_raw is not None and correct is None) or (total_raw is not None and total is None):
+        return _progress_error(sub_project, "invalid_progress", "平台返回了无效的 flag 计数。")
+    if correct is None and total is None and completed is None:
+        return _progress_error(sub_project, "invalid_progress", "平台记录不含提交进度。")
+    if completed is None:
+        completed = bool(correct is not None and total is not None and total > 0 and correct >= total)
+    # 平台字段若自相矛盾，以明确的部分进度为准，禁止 1/9 这类情况收工。
+    if completed and correct is not None and total is not None and total > 0 and correct < total:
+        completed = False
+
+    old_bm = cfg.get("benchmark") if isinstance(cfg.get("benchmark"), dict) else {}
+    bm = dict(old_bm)
+    if correct is not None:
+        bm["correct_flag_count"] = correct
+    if total is not None:
+        bm["total_flag_count"] = total
+    bm["is_completed"] = bool(completed)
+    cfg["benchmark"] = bm
+    try:
+        if pid:
+            from .projects import update_config
+            await update_config(pid, cfg)
+    except Exception as exc:
+        return _progress_error(sub_project, "progress_persist_failed", str(exc))
+    sub_project["config"] = cfg
+    caller_project["config"] = cfg
+
+    local = _local_submission_progress(sub_project)
+    local.update({"unique_code": uc, "is_completed": bool(completed), "refreshed": True})
+    local["status"] = "completed" if completed else (
+        "partial" if int(local.get("correct_flag_count") or 0) > 0 else "pending"
+    )
+    if completed:
+        # 配置已即时提交；直接唤醒补槽，不等 benchmark_autopilot_interval_sec。
+        request_autopilot_wake(sub_project.get("parent_id"))
+    return local
 
 
 async def close_challenge(sub_project: dict) -> None:
     """关闭子项目容器；失败短重试，避免静默残留占满平台 3 槽。"""
+    cfg = _loads((sub_project or {}).get("config")) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    bm = cfg.get("benchmark") if isinstance(cfg.get("benchmark"), dict) else {}
+    container_status = str(bm.get("container_status") or cfg.get("container_status") or "unknown")
     try:
-        client, uc = await _client_for_sub(sub_project)
-    except Exception:
-        return
-    if not uc:
-        return
-    for i in range(3):
         try:
-            await client.close(uc)
-            return
+            client, uc = await _client_for_sub(sub_project)
         except Exception:
-            if i + 1 >= 3:
+            return
+        if not uc:
+            return
+        for i in range(3):
+            try:
+                res = await client.close(uc)
+                container_status = str(
+                    res.get("container_status") if isinstance(res, dict) and res.get("container_status")
+                    else "stopped"
+                )
                 return
-            await asyncio.sleep(0.6 * (i + 1))
+            except Exception:
+                if i + 1 >= 3:
+                    return
+                await asyncio.sleep(0.6 * (i + 1))
+    finally:
+        await _emit_challenge_close(sub_project, container_status)
+        # T5：关题后清理带本题标记的后台/孙进程，避免平台复用 IP 后串题。
+        try:
+            pid = str((sub_project or {}).get("id") or "")
+            if pid:
+                from .process_reaper import kill_challenge_procs
+                await asyncio.to_thread(kill_challenge_procs, pid)
+        except Exception:
+            pass
+
+
+async def _emit_challenge_close(sub_project: dict, container_status: str) -> None:
+    """尽力写本地关闭审计；只复制白名单元数据，不复制配置或平台密钥。"""
+    pid = str((sub_project or {}).get("id") or "")
+    if not pid:
+        return
+    try:
+        cfg = _loads(sub_project.get("config")) or {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        reason = str(cfg.get("close_reason") or cfg.get("completion_reason") or "").strip()
+        if reason and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", reason):
+            reason = "closed"
+        hunt = cfg.get("hunt") if isinstance(cfg.get("hunt"), dict) else {}
+        try:
+            pass_n = max(1, int(hunt.get("pass_n") or 1))
+        except (TypeError, ValueError):
+            pass_n = 1
+        try:
+            from .app_version import source_fingerprint
+            raw_source = source_fingerprint()
+            source = {key: raw_source.get(key) for key in ("fingerprint", "version", "git_head", "git_dirty")
+                      if raw_source.get(key) is not None}
+        except Exception:
+            source = {}
+        model = str(cfg.get("model") or "").strip()
+        provider = str(cfg.get("provider") or "").strip()
+        try:
+            from .agents.pi_runtime import resolve_pi_route
+            provider, model = resolve_pi_route("hunt", model)
+        except Exception:
+            pass
+        status = str(container_status or "unknown")
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", status):
+            status = "unknown"
+        payload = {
+            "close_reason": reason,
+            "container_status": status,
+            "pass_n": pass_n,
+            "environment_blocked": bool(
+                cfg.get("environment_blocked") or cfg.get("completion_reason") == "environment_blocked"
+            ),
+            "source": source,
+            "source_fingerprint": source.get("fingerprint", ""),
+            "model_route": {"provider": provider, "model": model},
+        }
+        from .events import emit
+        await emit(pid, "challenge_close", payload)
+    except Exception:
+        pass
 
 
 async def reconcile_orphan_containers(parent_id: str | None = None, *, timeout: int = 8) -> dict:
@@ -1369,13 +2111,32 @@ async def reconcile_orphan_containers(parent_id: str | None = None, *, timeout: 
 
 async def record_flag(project_id: str, unique_code: str | None, value: str, *,
                       submitted: bool, correct: bool, awarded: float, flag_index) -> str:
+    """落库一条旗记录；**失败不抛**，只记 warn 事件。
+
+    2026-12-10 审计复核（R2）：旧实现没有任何 try。写库失败（磁盘满、连接被
+    close、database is locked）会直接把异常抛进 `report_flag` 工具，模型看到
+    「工具报错」→ 重试提交 → 平台侧收到重复/异常提交。旗是评测的唯一产出，
+    落库失败绝不能反过来污染提交行为。
+    """
     fid = new_id("fl_")
-    await db.execute(
-        """INSERT INTO flags(id, project_id, unique_code, flag_index, value, submitted, correct, awarded, created_at)
-           VALUES(?,?,?,?,?,?,?,?,?)""",
-        (fid, project_id, unique_code, flag_index, value, int(bool(submitted)),
-         int(bool(correct)), float(awarded or 0), now()),
-    )
+    try:
+        await db.execute(
+            """INSERT INTO flags(id, project_id, unique_code, flag_index, value, submitted, correct, awarded, created_at)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (fid, project_id, unique_code, flag_index, value, int(bool(submitted)),
+             int(bool(correct)), float(awarded or 0), now()),
+        )
+    except Exception as e:
+        try:
+            from .events import emit as _emit_flag_fail
+            await _emit_flag_fail(
+                project_id, "log",
+                {"level": "warn",
+                 "message": (f"旗记录落库失败（已提交结果不受影响，不要重复提交）："
+                             f"{type(e).__name__}: {e}")},
+            )
+        except Exception:
+            pass
     return fid
 
 
@@ -1449,6 +2210,9 @@ async def _completed_sub_ids(subs: list[dict]) -> set[str]:
     done: set[str] = set()
     for s in subs:
         cfg = _loads(s["config"]) or {}
+        if not isinstance(cfg, dict) or cfg.get("no_attachments"):
+            # 缺素材是终止失败，不允许零/陈旧的计分字段把它包装成 completed。
+            continue
         rows = await db.fetchall(
             "SELECT flag_index, awarded FROM flags WHERE project_id=? AND correct=1", (s["id"],)
         )
@@ -1458,9 +2222,17 @@ async def _completed_sub_ids(subs: list[dict]) -> set[str]:
         bm = cfg.get("benchmark") or {}
         got = int(bm["correct_flag_count"]) if bm.get("correct_flag_count") is not None else local_got
         score = float(bm["cumulative_score"]) if bm.get("cumulative_score") is not None else local_score
+        # T13b：评测题的总旗数未知时，调度层不能按默认 1 判 completed。
+        # 平台显式 total 优先；否则只接受本地显式有效 flag_count。本地非评测题不变。
+        is_eval = bool(bm.get("unique_code") or bm.get("base_url"))
+        known_total = _progress_count(bm.get("total_flag_count"))
+        if known_total is None:
+            known_total = known_flag_count(cfg)
+        if is_eval and known_total is None:
+            continue
         if ctf_full_score(
             flags_correct=got,
-            flag_count=cfg.get("flag_count"),
+            flag_count=known_total if is_eval else cfg.get("flag_count"),
             flags_score=score,
             total_score=cfg.get("total_score"),
         ):
@@ -1521,6 +2293,7 @@ def schedule_fill_ids(
     any_fresh: bool,
     real_attempts: dict[str, int] | None = None,
     scores: dict[str, int] | None = None,
+    difficulty_first: bool = False,
 ) -> list[str]:
     """空槽填充顺序：覆盖期只开未真正跑过的题号；覆盖完先续啃再 0 flag 回头。
 
@@ -1533,6 +2306,21 @@ def schedule_fill_ids(
 
     def seq(s: dict) -> tuple:
         return (int(s.get("focus_rank") or 10_000), unique_code_seq(str(s.get("unique_code") or "")))
+
+    def _difficulty_rank(s: dict) -> int:
+        """难度档位：easy=0 < medium=1 < hard=2（未知排最后，别占前面的槽）。
+
+        2026-12-12 审计 §11：8 小时任务的总旗数取决于"先啃简单题"。
+        hard 题在有限的遍次预算里大概率打不完，先占槽就等于白占。
+        """
+        raw = str((s.get("config") or {}).get("difficulty") or "").strip().lower()
+        return {"easy": 0, "medium": 1, "hard": 2}.get(raw, 3)
+
+    def _difficulty_key(s: dict) -> tuple:
+        """先易后难；同档内仍按原 seq（focus_rank / 题号）。"""
+        if not difficulty_first:
+            return seq(s)
+        return (_difficulty_rank(s),) + seq(s)
 
     def _flag_count(s: dict) -> int:
         try:
@@ -1555,21 +2343,21 @@ def schedule_fill_ids(
         # 从未 launch 的题优先占槽：短会话幽灵（attempts>0 但 real==0）不得挤掉未开过的题。
         never = [s for s in items if int(attempts.get(s["id"], 0) or 0) <= 0]
         if never:
-            never.sort(key=seq)
+            never.sort(key=_difficulty_key)
             return [s["id"] for s in never]
         fresh = [s for s in items if int(att.get(s["id"], 0) or 0) <= 0]
-        fresh.sort(key=seq)
+        fresh.sort(key=_difficulty_key)
         return [s["id"] for s in fresh]
     continues = [s for s in items if int(progress.get(s["id"], 0) or 0) > 0]
     zeros = [s for s in items if int(progress.get(s["id"], 0) or 0) <= 0]
-    continues.sort(key=seq)
+    continues.sort(key=_difficulty_key)
     zeros.sort(key=lambda s: (
         0 if int(att.get(s["id"], 0) or 0) <= 0 else 1,
         # P87-2（借 rui rank_key）：同档内多旗题优先——一面旗顶一道小题，
         # 但只有 max_multiflag_concurrent 这一道闸，所以先排进来不会挤爆并发。
         -_flag_count(s),
         -_score(s),
-        seq(s),
+        _difficulty_key(s),
     ))
     return [s["id"] for s in continues + zeros]
 
@@ -1636,8 +2424,8 @@ def hunt_idle_sec(cfg: dict | None) -> float:
 
 
 def leftover_round_dwell_sec(*, leftover_waiting: int, default_sec: int) -> int:
-    """覆盖完后：排队续啃题 > 0 时每道本轮最多 default（第 2 遍起按 120/180/…）再让槽；
-    续啃题能塞进并发槽时 dwell=0，打到 flag 数齐或该遍硬上限。"""
+    """覆盖完后：排队续啃题 > 0 时每道本轮最多 default（第二遍默认 40 分钟）再让槽；
+    续啃题能塞进并发槽时 dwell=0，打到 flag 数齐或该遍累计硬上限。"""
     if int(leftover_waiting or 0) <= 0:
         return 0
     return max(0, int(default_sec or 0))
@@ -1761,7 +2549,7 @@ def pick_zero_flag_rotate(
 
 
 async def _running_elapsed_sec(project_ids: list[str]) -> dict[str, float]:
-    """当前 running run 已持续的��数（按 MAX(started_at)）。缺 run 行视为 0。"""
+    """当前 running run 已持续的秒数（按 MAX(started_at)）。缺 run 行视为 0。"""
     if not project_ids:
         return {}
     now_ts = now()
@@ -1823,17 +2611,73 @@ async def platform_self_check(parent: dict) -> dict:
     return out
 
 
+_AUTOPILOT_WAKE_TASKS: dict[str, asyncio.Task] = {}
+_AUTOPILOT_WAKE_RUNNING: set[str] = set()
+_AUTOPILOT_WAKE_AGAIN: set[str] = set()
+
+
+async def _run_autopilot_wake(parent_id: str) -> None:
+    """执行即时填槽；执行期间又有完成事件时再补一轮，不丢失唤醒。"""
+    while True:
+        _AUTOPILOT_WAKE_RUNNING.add(parent_id)
+        _AUTOPILOT_WAKE_AGAIN.discard(parent_id)
+        try:
+            await autopilot_tick(parent_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # 与 15 秒兜底轮询一样，单次填槽失败不能打断事件循环。
+            print(f"[autopilot] immediate wake {parent_id}: {exc}")
+        finally:
+            _AUTOPILOT_WAKE_RUNNING.discard(parent_id)
+        if parent_id not in _AUTOPILOT_WAKE_AGAIN:
+            return
+
+
+def request_autopilot_wake(parent_id: str | None) -> asyncio.Task | None:
+    """子题完成/flag 齐时立即请求 autopilot 补槽，并合并同父项目并发请求。
+
+    15 秒轮询仍作为兜底保留；本函数直接复用 ``asyncio.create_task``，不把
+    完成事件的补槽延迟到下一次轮询。无运行中事件循环时不创建后台任务。
+    """
+    pid = str(parent_id or "").strip()
+    if not pid:
+        return None
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    current = _AUTOPILOT_WAKE_TASKS.get(pid)
+    if current is not None and not current.done():
+        # tick 尚未开始时任其读取最新 DB 即可；已经在跑则明确要求再补一轮。
+        if pid in _AUTOPILOT_WAKE_RUNNING:
+            _AUTOPILOT_WAKE_AGAIN.add(pid)
+        return current
+    task = asyncio.create_task(_run_autopilot_wake(pid))
+    _AUTOPILOT_WAKE_TASKS[pid] = task
+
+    def _cleanup(done: asyncio.Task) -> None:
+        if _AUTOPILOT_WAKE_TASKS.get(pid) is done:
+            _AUTOPILOT_WAKE_TASKS.pop(pid, None)
+            _AUTOPILOT_WAKE_RUNNING.discard(pid)
+            _AUTOPILOT_WAKE_AGAIN.discard(pid)
+
+    task.add_done_callback(_cleanup)
+    return task
+
+
 async def autopilot_tick(parent_id: str) -> dict:
     """把评测并发槽填满：按题号顺序做，每题至少开一轮，不按易/难跳过。
 
-    同时最多 benchmark_slot_limit() 道真正在跑（默认 3，上限 20）。
+    在线场景与附件题分槽：默认各最多 3 道真正在跑（附件不占用场景额度）。
+    ``benchmark_total_slots`` 不再限制附件题；Pi 进程上限仍由运行时独立控制。
     「全部启动」只填空槽，不一次塞几十道进排队。人工/批量点选启动的题可以排队等槽，
     自动续跑不得把排队句柄 stop 掉（否则 UI 几秒后从「排队中」变回「未完成」）。
-    空槽优先下一道从未开过的题。覆盖期每题最多约 40 分钟（不因排队压缩），
+    空槽优先给一道从未开过的题。覆盖期每题第一遍累计最多约 20 分钟（不因排队压缩），
     到点让槽——含已有部分正确 flag，不按平台满分占槽。全部开过一轮后回头续啃
     （hard_restart=False，猎程/攻击图接着上次），不重开推理。续啃队列仍多于空槽
-    时按该遍墙钟轮转（第 2 遍 120 分钟、第 3 遍 180 分钟、之后每次 +60）；
-    能塞进并发槽后打到正确 flag 数齐或该遍硬上限。
+    时按当前遍累计墙钟轮转（第二遍默认 40 分钟）；第二遍耗尽自动进入一次
+    第三遍（默认 60 分钟），不需要 targeted retry；第三遍后绝不自动第四遍。
     """
     # 防御：容器重启/外部脚本偶发把连接关掉时，tick 自己探活重连，别让填槽停摆
     try:
@@ -1847,6 +2691,7 @@ async def autopilot_tick(parent_id: str) -> dict:
         note_autopilot_watchdog,
         parent_keep_alive_status,
     )
+    from .project_status import resolve_pass_state
     from .projects import get_project, update_status
 
     parent = await get_project(parent_id)
@@ -1878,6 +2723,14 @@ async def autopilot_tick(parent_id: str) -> dict:
     except Exception:
         orphans = {"closed": 0}
 
+    # 2026-12-12 审计 §6.1：因平台资源失败被冻结的题重新放回队列。
+    # 这类题是"白送的分数"（只是这一次没分配到资源，不是不可解）。
+    try:
+        await sweep_resource_blocked(parent_id)
+    except Exception:
+        pass
+
+    imported: dict = {}
     subs = await db.fetchall("SELECT * FROM projects WHERE parent_id=?", (parent_id,))
     if not subs:
         try:
@@ -1893,15 +2746,34 @@ async def autopilot_tick(parent_id: str) -> dict:
             }
         subs = await db.fetchall("SELECT * FROM projects WHERE parent_id=?", (parent_id,))
         if not subs:
-            return {"running": 0, "started": 0, "remaining": 0, "skipped": "no_challenges"}
+            return {
+                "running": 0, "started": 0, "remaining": 0,
+                "skipped": "no_challenges_pending" if imported.get("empty_pending") else "no_challenges",
+                "empty_pending": bool(imported.get("empty_pending")),
+                "empty_confirmed": bool(imported.get("empty_confirmed")),
+                "empty_streak": int(imported.get("empty_streak") or 0),
+            }
     else:
+        # Real benchmark parents always have a benchmark mapping (base_url may
+        # come from global settings).  Bare test doubles retain the on-demand path.
+        sync_configured = bool(_bm_cfg(parent))
+        if sync_configured:
+            try:
+                imported = await import_challenges(parent_id)
+                subs = await db.fetchall(
+                    "SELECT * FROM projects WHERE parent_id=?", (parent_id,),
+                ) or subs
+            except Exception as e:
+                # A failed poll is not an empty/missing/container observation.
+                print(f"[autopilot] 平台同步失败，保留旧状态: {e}")
+                imported = {}
         local_codes = []
         for s in subs:
             uc = str(((_loads(s.get("config")) or {}).get("benchmark") or {}).get("unique_code") or "")
             if uc:
                 local_codes.append(uc)
         cached = (parent.get("config") or {}).get("challenges") or []
-        if catalog_missing_codes(local_codes, cached):
+        if not sync_configured and catalog_missing_codes(local_codes, cached):
             try:
                 imported = await import_challenges(parent_id)
                 if imported.get("created"):
@@ -1924,9 +2796,24 @@ async def autopilot_tick(parent_id: str) -> dict:
             pass
     progress = await _flag_progress_map(subs)
     running = [s for s in subs if manager.is_running(s["id"])]
+    released: list[str] = []
+    stopped: list[str] = []
+    # 附件缺失可能在启动后的下载阶段才被发现。下一 tick 立刻停掉残留句柄，
+    # 从 occupying 排除，再用 error/no_attachments 覆盖 cancel 时的 idle，防止重排。
+    for s in list(running):
+        if autopilot_block_reason(s) != NO_ATTACHMENTS_REASON:
+            continue
+        try:
+            await manager.stop(s["id"])
+        except Exception:
+            continue
+        await _warn_no_attachments(s)
+        released.append(s["id"])
+        stopped.append(s["id"])
+    if released:
+        running = [s for s in running if s["id"] not in released]
     # 满分仍占槽：打断会话让 loop 按 completed 收口。本 tick 把它们从 occupying
     # 里剔除，立刻 start 替补（堵在 bench_sem 上，等 dying 释放后全速接上）。
-    released: list[str] = []
     for s in list(running):
         if s["id"] not in completed:
             continue
@@ -1957,7 +2844,18 @@ async def autopilot_tick(parent_id: str) -> dict:
                 pass
 
     exclude_live = set(released)
-    limit = benchmark_slot_limit()
+    # 场景与附件分别计槽；空槽数也是两类空位之和，不能再套总闸 3。
+    lane_scene_cap = max(0, int(getattr(settings, "benchmark_scene_slots", 3) or 0))
+    lane_attach_cap = max(0, int(getattr(settings, "benchmark_attach_slots", 3) or 0))
+    limit = lane_scene_cap + lane_attach_cap
+    # 2026-12-12：平台真实并发生效上限是 3（实测第 4 个 start 一律 409 invalid_state）。
+    # 原来 scene+attach 相加可到 6，多出来的车道只会退避重试、白烧请求。
+    try:
+        _lane_total_cap = int(getattr(settings, "benchmark_max_lanes", 0) or 0)
+    except (TypeError, ValueError):
+        _lane_total_cap = 0
+    if _lane_total_cap > 0:
+        limit = min(limit, _lane_total_cap)
 
     def _live() -> tuple[list[dict], int]:
         live = [
@@ -1965,7 +2863,19 @@ async def autopilot_tick(parent_id: str) -> dict:
             if manager.is_running(s["id"]) and not manager.is_queued(s["id"])
             and s["id"] not in exclude_live
         ]
-        return live, open_autopilot_slots(limit, [s["id"] for s in live])
+        live_scene = [
+            s["id"] for s in live
+            if not (_loads(s["config"]) or {}).get("no_scene")
+        ]
+        live_attach = [
+            s["id"] for s in live
+            if (_loads(s["config"]) or {}).get("no_scene")
+        ]
+        slots = (
+            open_autopilot_slots(lane_scene_cap, live_scene)
+            + open_autopilot_slots(lane_attach_cap, live_attach)
+        )
+        return live, slots
 
     queued = [s for s in subs if manager.is_queued(s["id"])]
     running, slots = _live()
@@ -1980,9 +2890,21 @@ async def autopilot_tick(parent_id: str) -> dict:
         return int((_cfg(s).get("benchmark") or {}).get("attempts") or 0)
 
     real_map = await real_attempt_counts([s["id"] for s in subs])
+    ended_map = await real_attempt_counts([s["id"] for s in subs], include_open=False)
 
     def _real(s: dict) -> int:
         return int(real_map.get(s["id"], 0) or 0)
+
+    def _pass_info(s: dict) -> dict:
+        # 新 hunt.pass_* 是唯一权威；旧 DB 没有这些字段才回退 ended attempts。
+        return resolve_pass_state(
+            _cfg(s),
+            ended_real_attempts=int(ended_map.get(s["id"], 0) or 0),
+            completion_reason=str(_cfg(s).get("completion_reason") or ""),
+        )
+
+    def _pass_n(s: dict) -> int:
+        return int((_pass_info(s).get("hunt") or {}).get("pass_n") or 1)
 
     def _score_of(s: dict) -> int:
         try:
@@ -2000,7 +2922,6 @@ async def autopilot_tick(parent_id: str) -> dict:
         return _fc(s) >= int(settings.benchmark_multiflag_threshold or 3)
 
     max_mf = int(settings.benchmark_max_multiflag_concurrent or 1)
-    stopped: list[str] = []
 
     async def _yield_victim(vid: str, message: str) -> None:
         victim = next((x for x in running if x["id"] == vid), None)
@@ -2045,7 +2966,11 @@ async def autopilot_tick(parent_id: str) -> dict:
     pool = [
         s for s in subs
         if s["id"] not in completed and not manager.is_running(s["id"])
+        and not autopilot_block_reason(s)
+        and launch_attempt_allowed(_att(s))
+        and resource_retry_allowed(_cfg(s))
         and _real(s) < settings.benchmark_max_attempts
+        and bool(_pass_info(s).get("allowed"))
     ]
     _pcfg = parent.get("config") or {}
     _raw_focus = _pcfg.get("focus_codes")
@@ -2058,13 +2983,19 @@ async def autopilot_tick(parent_id: str) -> dict:
     focus_index = {focus_code_key(c): i for i, c in enumerate(focus_list)}
     if focus:
         pool = [s for s in pool if focus_code_key(_uc(s)) in focus]
-    scope = [s for s in subs if (not focus or focus_code_key(_uc(s)) in focus)]
-    any_fresh = any(_real(s) == 0 and s["id"] not in completed for s in scope)
+    # blocked 题不算 fresh/remaining，避免永远触发补题看门狗；它们也不是 completed。
+    scope = [
+        s for s in subs
+        if not autopilot_block_reason(s)
+        and bool(_pass_info(s).get("allowed"))
+        and (not focus or focus_code_key(_uc(s)) in focus)
+    ]
+    any_fresh = any(coverage_attempt_count(_cfg(s)) <= 0 and s["id"] not in completed for s in scope)
 
     candidates = [
         s for s in pool
         if include_in_autopilot(
-            attempts=_real(s),
+            attempts=coverage_attempt_count(_cfg(s)),
             correct_flags=progress.get(s["id"], 0),
             resume=bool(settings.benchmark_autopilot_resume),
             second_pass=bool(settings.benchmark_autopilot_second_pass),
@@ -2123,14 +3054,9 @@ async def autopilot_tick(parent_id: str) -> dict:
                 hard_cap = first_dwell
                 why = "覆盖预算到点，按题号让槽给尚未开过的题；猎程保留，回头接着打"
             else:
-                from .project_status import ctf_pass_hard_stop_sec, ctf_pass_index
-                ended_map = await real_attempt_counts(
-                    [s["id"] for s in running], include_open=False,
-                )
+                from .project_status import ctf_pass_hard_stop_sec
                 dwell_for = {
-                    s["id"]: ctf_pass_hard_stop_sec(ctf_pass_index(
-                        ended_real_attempts=int(ended_map.get(s["id"], 0) or 0),
-                    ))
+                    s["id"]: ctf_pass_hard_stop_sec(_pass_n(s))
                     for s in running
                 }
                 waiting = len(candidates)
@@ -2167,14 +3093,11 @@ async def autopilot_tick(parent_id: str) -> dict:
 
     started: list[str] = []
     picked_mf = 0
-    # 并发统一闸（2026-12-03）：不分场景/附件，总数不超过 benchmark_total_slots。
-    lane_scene_cap = int(getattr(settings, "benchmark_scene_slots", 3) or 0)
-    lane_attach_cap = int(getattr(settings, "benchmark_attach_slots", 3) or 0)
-    total_cap = int(getattr(settings, "benchmark_total_slots", 3) or 0)
+    # 两条车道独立限流：旧 total_cap 总闸不再适用；场景 3，附件另计 3。
     running_scene = sum(1 for s in running if not _cfg(s).get("no_scene"))
     running_attach = sum(1 for s in running if _cfg(s).get("no_scene"))
     started_scene = started_attach = 0
-    att_map = {s["id"]: _att(s) for s in candidates}
+    att_map = {s["id"]: coverage_attempt_count(_cfg(s)) for s in candidates}
     real_att_map = {s["id"]: _real(s) for s in candidates}
     score_map = {s["id"]: _score_of(s) for s in candidates}
     ordered = schedule_fill_ids(
@@ -2186,6 +3109,7 @@ async def autopilot_tick(parent_id: str) -> dict:
         any_fresh=any_fresh,
         real_attempts=real_att_map,
         scores=score_map,
+        difficulty_first=bool(getattr(settings, "benchmark_difficulty_first", True)),
     )
     for sid in ordered:
         if len(started) >= slots:
@@ -2193,12 +3117,15 @@ async def autopilot_tick(parent_id: str) -> dict:
         s = by_id.get(sid)
         if not s or manager.is_running(sid):
             continue
+        block_reason = autopilot_block_reason(s)
+        if block_reason:
+            # 启动前再查一次，覆盖候选池生成后配置被并发更新的窗口。
+            if block_reason == NO_ATTACHMENTS_REASON:
+                await _warn_no_attachments(s)
+            continue
         if _is_mf(s) and (running_mf + picked_mf) >= max_mf:
             continue
-        # 总闸优先（不分场景/附件）
-        if total_cap and (running_scene + running_attach + started_scene + started_attach) >= total_cap:
-            continue
-        # 分类闸（保留，防止某一类把另一类挤掉）
+        # 分类闸：在线场景最多 3，附件题使用独立的另外 3 槽。
         if _cfg(s).get("no_scene"):
             if lane_attach_cap and running_attach + started_attach >= lane_attach_cap:
                 continue
@@ -2206,6 +3133,14 @@ async def autopilot_tick(parent_id: str) -> dict:
             if lane_scene_cap and running_scene + started_scene >= lane_scene_cap:
                 continue
         try:
+            # 遍次与 fresh 标记同源：新版 hunt 状态优先，短会话也能正确续第二遍。
+            from .retry import should_fresh_angle_retry
+            next_pass = _pass_n(s)
+            if should_fresh_angle_retry(
+                _cfg(s), next_pass, status=str(s.get("status") or ""),
+                completion_reason=str(_cfg(s).get("completion_reason") or ""),
+            ):
+                await _arm_fresh_angle_retry(s, pass_n=next_pass)
             manager.start(sid, hard_restart=False)
         except Exception as e:
             print(f"[autopilot] start {sid} 失败: {e}")
@@ -2269,6 +3204,9 @@ async def autopilot_tick(parent_id: str) -> dict:
         "any_fresh": any_fresh,
         "remaining_fresh": remaining_fresh,
         "watchdog_ticks": ticks,
+        "reopen_suggested": imported.get("reopen_suggested") or [],
+        "new_reopen_suggestions": imported.get("new_reopen_suggestions") or [],
+        "missing_confirmed": imported.get("missing_confirmed") or [],
     }
 
 

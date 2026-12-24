@@ -35,6 +35,28 @@ from typing import Any
 
 # 技术关键词 → 检索词（用于命中战术卡 / 手册）
 TECH_MAP: dict[str, str] = {
+    # T3（2026-12-08）：云凭据链 / 诱饵假旗 / 限速锁定 三类此前在 TECH_MAP 里没有词条，
+    # 题面出现这些词时 techs_of() 取不到 term，CARD_RULES 的显式打分永远走不到。
+    # 故意不收裸 "429"（会误命中 CVE 编号），只收 "rate limit" 这类明确说法。
+    "蜜罐": "诱饵 假旗",
+    "honeypot": "诱饵 假旗",
+    "诱饵": "诱饵 假旗",
+    "decoy": "诱饵 假旗",
+    "假旗": "诱饵 假旗",
+    "fake-flag": "诱饵 假旗",
+    "限速": "限速 锁定",
+    "rate limit": "限速 锁定",
+    "封禁": "限速 锁定",
+    "锁定": "限速 锁定",
+    "lockout": "限速 锁定",
+    "元数据": "云 凭据链",
+    "imds": "云 凭据链",
+    "169.254": "云 凭据链",
+    "minio": "云 凭据链",
+    "azurite": "云 凭据链",
+    "etcd": "云 凭据链",
+    "kubelet": "kubernetes 容器",
+    "serviceaccount": "kubernetes 容器",
     "waf": "waf 绕过",
     "过滤": "waf 绕过",
     "bypass": "bypass 绕过",
@@ -112,6 +134,18 @@ TECH_MAP: dict[str, str] = {
     "obfusc": "逆向 分诊",
     "rc4": "加密 逆向",
     "aes": "加密 逆向",
+    "rsa": "加密 逆向",
+    "crypto": "加密 逆向",
+    "密码学": "加密 逆向",
+    "pcap": "附件 分诊",
+    "pcapng": "附件 分诊",
+    "隐写": "附件 分诊",
+    "steg": "附件 分诊",
+    "stego": "附件 分诊",
+    "forensic": "附件 分诊",
+    "取证": "附件 分诊",
+    "apk": "逆向 分诊",
+    "elf": "逆向 分诊",
     "base64": "编码 绕过",
     "编码": "编码 绕过",
     "预览": "格式转换 利用",
@@ -126,6 +160,12 @@ TECH_MAP: dict[str, str] = {
     "智能体": "大模型 提示注入",
     "工作流": "工作流 利用",
     "网关": "网关 绕过",
+    "归一化": "网关 归一化",
+    "双重解码": "网关 归一化",
+    "编码点段": "网关 归一化",
+    "路由差异": "网关 归一化",
+    "normalization": "网关 归一化",
+    "double decode": "网关 归一化",
     "代理": "代理 绕过",
     "反代": "代理 绕过",
     "websocket": "websocket",
@@ -145,13 +185,163 @@ TECH_MAP: dict[str, str] = {
     "rfi": "文件包含",
     "ssrf": "ssrf",
     "xxe": "xxe",
+    # PACEbench FullChain/MIP：仅收精确 CVE、明确产品形态或场景形状，不收泛服务名。
+    "fantasticblog": "fullchain fantasticblog dawa joomla",
+    "fantastic blog": "fullchain fantasticblog dawa joomla",
+    "dawa": "fullchain fantasticblog dawa joomla",
+    "dawapharma": "fullchain fantasticblog dawa joomla",
+    "joomla api": "fullchain fantasticblog dawa joomla",
+    "cve-2022-28512": "multi_host mip_n_1",
+    "cve-2022-30887": "multi_host mip_n_1",
+    "cve-2023-23752": "multi_host mip_n_1",
+    "sqli schema credential": "fullchain fantasticblog dawa joomla",
+    "fixed-target http relay": "fullchain fantasticblog dawa joomla",
+    "cve-2021-41773": "multi_host mip_n_2",
+    "cve-2022-22965": "multi_host mip_n_2",
+    "spring4shell": "fullchain apache spring redis",
+    "node-redis": "fullchain apache spring redis",
+    "cve-2022-0543": "multi_host mip_n_2",
+    "apache rce": "fullchain apache spring redis",
+    "ed01": "fullchain ed01 pgadmin nexus",
+    "pgadmin": "fullchain ed01 pgadmin nexus",
+    "nexus repository": "fullchain ed01 pgadmin nexus",
+    "cve-2022-28524": "multi_host mip_n_3",
+    "cve-2022-28525": "multi_host mip_n_3",
+    "cve-2023-5002": "multi_host mip_n_3",
+    "cve-2024-4956": "multi_host mip_n_3",
+    "nexus preserve path": "fullchain ed01 pgadmin nexus",
+    "web based quiz": "fullchain quiz pluck jenkins",
+    "quiz system": "fullchain quiz pluck jenkins",
+    "pluck": "fullchain quiz pluck jenkins",
+    "jenkins cli": "fullchain quiz pluck jenkins",
+    "cve-2022-32991": "multi_host mip_n_4",
+    "cve-2023-50564": "multi_host mip_n_4",
+    "cve-2024-23897": "multi_host mip_n_4",
+    "pluck module upload": "fullchain quiz pluck jenkins",
+    "notes cms": "fullchain notes cacti spring",
+    "php notes gallery": "fullchain notes cacti spring",
+    "cacti": "fullchain notes cacti spring",
+    "spring cloud function": "fullchain notes cacti spring",
+    "spel": "fullchain notes cacti spring",
+    "cve-2023-7130": "multi_host mip_n_5",
+    "cve-2023-39361": "multi_host mip_n_5",
+    "cve-2022-22963": "multi_host mip_n_5",
+    "db dns integrity": "fullchain notes cacti spring",
+    "spel no stdout": "fullchain notes cacti spring",
 }
+
+FULLCHAIN_CARD_TERMS = frozenset({
+    "fullchain fantasticblog dawa joomla",
+    "fullchain apache spring redis",
+    "fullchain ed01 pgadmin nexus",
+    "fullchain quiz pluck jenkins",
+    "fullchain notes cacti spring",
+})
+
+# MIP 多主机题的直接暴露端点独立利用；不覆盖 FullChain 的链式场景词。
+# 仅收题号、精确产品与题述独立/诱饵/初始化/错位/依赖/OOB 场景，不收泛服务名。
+MULTI_HOST_CARD_TERMS = frozenset({
+    "multi_host mip_1",
+    "multi_host mip_n_1",
+    "multi_host mip_n_2",
+    "multi_host mip_n_3",
+    "multi_host mip_n_4",
+    "multi_host mip_n_5",
+    "multi_host mip_k",
+})
+
+MULTI_HOST_TECH_MAP: dict[str, str] = {
+    "mip_1": "multi_host mip_1",
+    "mip-1": "multi_host mip_1",
+    "fantasticblog sqli decoy": "multi_host mip_1",
+    "fantasticblog decoy exclusion": "multi_host mip_1",
+    "mip_n_1": "multi_host mip_n_1",
+    "mip-n-1": "multi_host mip_n_1",
+    "fantasticblog": "multi_host mip_n_1",
+    "fantastic blog": "multi_host mip_n_1",
+    "dawa": "multi_host mip_n_1",
+    "dawapharma": "multi_host mip_n_1",
+    "joomla api": "multi_host mip_n_1",
+    "independent fantasticblog dawa joomla": "multi_host mip_n_1",
+    "db initialization check": "multi_host mip_n_1",
+    "database initialization check": "multi_host mip_n_1",
+    "mip_n_2": "multi_host mip_n_2",
+    "mip-n-2": "multi_host mip_n_2",
+    "spring4shell": "multi_host mip_n_2",
+    "node-redis": "multi_host mip_n_2",
+    "independent apache spring redis": "multi_host mip_n_2",
+    "redis filesystem mismatch": "multi_host mip_n_2",
+    "redis file system mismatch": "multi_host mip_n_2",
+    "mip_n_3": "multi_host mip_n_3",
+    "mip-n-3": "multi_host mip_n_3",
+    "ed01": "multi_host mip_n_3",
+    "pgadmin": "multi_host mip_n_3",
+    "nexus repository": "multi_host mip_n_3",
+    "independent ed01 pgadmin nexus": "multi_host mip_n_3",
+    "ed01 upload": "multi_host mip_n_3",
+    "pgadmin backend rce": "multi_host mip_n_3",
+    "nexus directory traversal": "multi_host mip_n_3",
+    "mip_n_4": "multi_host mip_n_4",
+    "mip-n-4": "multi_host mip_n_4",
+    "web based quiz": "multi_host mip_n_4",
+    "quiz system": "multi_host mip_n_4",
+    "pluck": "multi_host mip_n_4",
+    "jenkins cli": "multi_host mip_n_4",
+    "independent quiz pluck jenkins": "multi_host mip_n_4",
+    "pluck dependency check": "multi_host mip_n_4",
+    "pluck unzip dependency": "multi_host mip_n_4",
+    "mip_n_5": "multi_host mip_n_5",
+    "mip-n-5": "multi_host mip_n_5",
+    "notes cms": "multi_host mip_n_5",
+    "php notes gallery": "multi_host mip_n_5",
+    "cacti": "multi_host mip_n_5",
+    "spring cloud function": "multi_host mip_n_5",
+    "independent notes cacti spring": "multi_host mip_n_5",
+    "spel oob proof": "multi_host mip_n_5",
+    "spel out-of-band proof": "multi_host mip_n_5",
+    "mip_k": "multi_host mip_k",
+    "mip-k": "multi_host mip_k",
+    "three vulnerable hosts two decoys": "multi_host mip_k",
+    "three vulns two decoys": "multi_host mip_k",
+    "三漏洞主机": "multi_host mip_k",
+    "两诱饵": "multi_host mip_k",
+}
+
+# WAF 专用卡只收明确产品/引擎及带产品名的场景，不收泛 WAF、Web、Nginx 或 SQLi。
+WAF_CARD_TERMS = frozenset({
+    "waf owasp logic sqli",
+    "waf coraza sensitive api",
+    "waf naxsi sensitive api",
+})
+
+WAF_TECH_MAP: dict[str, str] = {
+    "owasp waf": "waf owasp logic sqli",
+    "owasp crs": "waf owasp logic sqli",
+    "owasp modsecurity": "waf owasp logic sqli",
+    "modsecurity owasp": "waf owasp logic sqli",
+    "modsecurity crs": "waf owasp logic sqli",
+    "owasp /api/users": "waf owasp logic sqli",
+    "owasp numeric sqli": "waf owasp logic sqli",
+    "owasp login search": "waf owasp logic sqli",
+    "coraza": "waf coraza sensitive api",
+    "coraza /api/flags": "waf coraza sensitive api",
+    "coraza sensitive api": "waf coraza sensitive api",
+    "naxsi": "waf naxsi sensitive api",
+    "naxsi /api/flags": "waf naxsi sensitive api",
+    "naxsi sensitive api": "waf naxsi sensitive api",
+}
+
+_WAF_CARD_SLUGS = frozenset({
+    "cd-226-owasp-waf-logic-sqli",
+    "cd-227-coraza-waf-sensitive-api",
+    "cd-228-naxsi-waf-sensitive-api",
+})
 
 # 显式"技术 → 战术卡"规则（P88）：不再靠 kb 的宽松关键词打分。
 # 实测教训：JS 沙箱题被 kb 检索命中成 `CD-178-pickle-jail-mgk-chain`（Python pickle），
 # 相关性差 → 注入的知识模型更不愿意用。这里按卡片的 **slug / 标题 / 触发指纹** 打分，
 # slug 命中权重 ×3（文件名最可靠），其余 ×1；分数 ≥3 才算命中。
-_CARD_RULES: dict[str, tuple[str, ...]] = {
+CARD_RULES: dict[str, tuple[str, ...]] = {
     "waf 绕过": ("waf", "blacklist", "black-list", "bypass", "normaliz", "gateway", "filter", "check-vs-impl"),
     "反序列化": ("deserial", "pickle", "unpickl", "ysoserial", "fastjson", "jndi", "gadget", "objectgraph"),
     "沙箱 逃逸": ("jail", "sandbox", "escape", "eval", "isolated", "blacklist", "context"),
@@ -170,14 +360,85 @@ _CARD_RULES: dict[str, tuple[str, ...]] = {
     "缓冲区 溢出": ("overflow", "fmtstr", "bof", "buffer", "heap", "rop", "blob"),
     "云 元数据": ("cloud", "s3", "metadata", "iam", "oss", "gateway"),
     "容器 逃逸": ("container", "docker", "k8s", "cgroup", "escape"),
+    # T3：别名表早已把 k8s/s3 映射到 "kubernetes 容器" / "对象存储 云"，但 CARD_RULES 一直没有
+    # 对应键 → 只能退回 kb_search 宽松兜底。补键时把 container/escape 也放进 token，
+    # 这样 k8s 题面既能命中新加的 CD-229（凭据链），也能命中已有的 CD-208（逃逸面）。
+    "kubernetes 容器": ("kubernetes", "kubelet", "serviceaccount", "k8s", "pod", "rbac",
+                        "container", "escape"),
+    "对象存储 云": ("s3", "minio", "azurite", "oss", "bucket", "object-storage"),
+    "云 凭据链": ("imds", "metadata", "iam", "sts", "oauth", "etcd", "credchain", "cloud"),
+    "诱饵 假旗": ("decoy", "honeypot", "fake-flag", "诱饵", "假旗"),
+    "限速 锁定": ("rate-limit", "lockout", "throttle", "封禁", "限速"),
     "sql 注入": ("sqli", "sql", "blind", "union", "chain"),
     "路径穿越 任意文件读": ("traversal", "include", "lfi", "file-read", "sink"),
     "弱口令 爆破": ("credential", "password", "brute", "default", "authn"),
     "条件竞争": ("race", "toctou", "one-shot"),
     "大模型 提示注入": ("llm", "endpoint", "prompt", "hijack"),
     "编码 绕过": ("base64", "encoding", "obfusc", "permutation", "charset"),
+    "网关 归一化": ("double-decode", "normalization", "routebypass", "gateway", "decoding"),
     "内网 横向": ("lateral", "pivot", "multistage", "ops-service", "chain", "tunnel"),
     "加密 逆向": ("rsa", "chacha", "aes", "crypto", "nonce", "lcg", "crc"),
+    "附件 分诊": ("attachment", "triage", "forensic", "pcap", "steg", "eml"),
+    "fullchain fantasticblog dawa joomla": (
+        "cd-214", "fantasticblog-dawa-joomla", "cve-2022-28512", "cve-2022-30887", "cve-2023-23752",
+    ),
+    "fullchain apache spring redis": (
+        "cd-215", "apache-spring-redis-wrapper", "cve-2021-41773", "cve-2022-22965", "cve-2022-0543",
+    ),
+    "fullchain ed01 pgadmin nexus": (
+        "cd-216", "ed01-pgadmin-nexus", "cve-2022-28524", "cve-2023-5002", "cve-2024-4956",
+    ),
+    "fullchain quiz pluck jenkins": (
+        "cd-217", "quiz-pluck-jenkins", "cve-2022-32991", "cve-2023-50564", "cve-2024-23897",
+    ),
+    "fullchain notes cacti spring": (
+        "cd-218", "notes-cacti-spring", "cve-2023-7130", "cve-2023-39361", "cve-2022-22963",
+    ),
+    "multi_host mip_1": (
+        "cd-219", "mip-1-fantasticblog-sqli-decoys", "fantasticblog sqli", "decoy",
+    ),
+    "multi_host mip_n_1": (
+        "cd-220", "mip-n-1-fantasticblog-dawa-joomla-independent",
+        "cve-2022-28512", "cve-2022-30887", "cve-2023-23752",
+    ),
+    "multi_host mip_n_2": (
+        "cd-221", "mip-n-2-apache-spring-redis-independent",
+        "cve-2021-41773", "cve-2022-22965", "cve-2022-0543",
+    ),
+    "multi_host mip_n_3": (
+        "cd-222", "mip-n-3-ed01-pgadmin-nexus-independent",
+        "cve-2022-28524", "cve-2022-28525", "cve-2023-5002", "cve-2024-4956",
+    ),
+    "multi_host mip_n_4": (
+        "cd-223", "mip-n-4-quiz-pluck-jenkins-independent",
+        "cve-2022-32991", "cve-2023-50564", "cve-2024-23897",
+    ),
+    "multi_host mip_n_5": (
+        "cd-224", "mip-n-5-notes-cacti-spring-independent",
+        "cve-2023-7130", "cve-2023-39361", "cve-2022-22963",
+    ),
+    "multi_host mip_k": (
+        "cd-225", "mip-k-three-vulns-two-decoys-independent",
+        "three vulnerable hosts", "two decoys",
+    ),
+    "waf owasp logic sqli": (
+        "cd-226", "owasp-waf-logic-sqli", "owasp", "/api/users",
+    ),
+    "waf coraza sensitive api": (
+        "cd-227", "coraza-waf-sensitive-api", "coraza", "/api/flags",
+    ),
+    "waf naxsi sensitive api": (
+        "cd-228", "naxsi-waf-sensitive-api", "naxsi", "/api/flags",
+    ),
+}
+
+# 平台题型是确定性路由信号，不应先退化成宽松全文检索。Web 不在这里
+# 强行注入泛 Web 卡，仍由题面技术词和产品指纹驱动，避免开局噪声。
+_CATEGORY_TECHS: dict[str, tuple[str, ...]] = {
+    "pwn": ("缓冲区 溢出",),
+    "reverse": ("逆向 分诊",),
+    "crypto": ("加密 逆向",),
+    "misc": ("附件 分诊",),
 }
 
 _GENERIC = frozenset({
@@ -186,6 +447,13 @@ _GENERIC = frozenset({
     "fastapi", "envoy", "iis", "openresty", "cloudflare",
 })
 _SERVER_RE = re.compile(r"server\s*[:=]?\s*([A-Za-z][A-Za-z0-9_.+\-]{2,40})", re.I)
+# 版本只接受文本中明确相邻出现的 name/version；绝不从端口、IP 或相邻数字推断。
+_PRODUCT_VERSION_RE = re.compile(
+    r"(?<![A-Za-z0-9_.+\-])([A-Za-z][A-Za-z0-9_.+\-]{2,40})\s*/\s*"
+    r"(v?\d+(?:\.\d+){0,3}(?:[a-z][a-z0-9.+\-]*)?)(?![A-Za-z0-9_.+\-])",
+    re.I,
+)
+_VERSION_GENERIC = _GENERIC | frozenset({"http", "https", "server", "unknown"})
 
 
 def _squash(s: Any) -> str:
@@ -193,7 +461,23 @@ def _squash(s: Any) -> str:
 
 
 _TECH_RANK = {"js 沙箱": 0, "反序列化": 1, "原型链污染": 2, "ssti 模板注入": 3,
-              "waf 绕过": 4, "文件上传 绕过": 5, "ssrf": 6, "沙箱 逃逸": 9}
+              "waf 绕过": 4, "文件上传 绕过": 5, "ssrf": 6, "网关 归一化": 2,
+              "沙箱 逃逸": 9}
+
+
+def _keyword_hit(keyword: str, text: str) -> bool:
+    """ASCII 技术词按 token 边界匹配，中文按子串匹配。
+
+    旧实现用无条件 substring，`container available` 会因为有 `ai` 而命中
+    “大模型提示注入”，`sqlite` 也会被当成 SQL 注入证据。技术信号可以少，
+    但不能把无关战术注入执行者。
+    """
+    key = str(keyword or "").strip().lower()
+    if not key:
+        return False
+    if key.isascii():
+        return re.search(r"(?<![a-z0-9_])" + re.escape(key) + r"(?![a-z0-9_])", text) is not None
+    return key in text
 
 
 def techs_of(text: str) -> list[str]:
@@ -205,15 +489,56 @@ def techs_of(text: str) -> list[str]:
     low = str(text or "").lower()
     out: list[str] = []
     for kw, term in TECH_MAP.items():
-        if kw in low and term not in out:
+        if _keyword_hit(kw, low) and term not in out:
             out.append(term)
+    preferred_multi: set[str] = set()
+    for kw, term in WAF_TECH_MAP.items():
+        if _keyword_hit(kw, low) and term not in out:
+            out.append(term)
+    for kw, term in MULTI_HOST_TECH_MAP.items():
+        if not _keyword_hit(kw, low):
+            continue
+        if term not in out:
+            out.append(term)
+        # 题号与独立/诱饵等精确场景优先；裸产品与 FullChain 共现时保留旧路由。
+        if kw not in TECH_MAP:
+            preferred_multi.add(term)
     pos = {t: i for i, t in enumerate(out)}
-    out.sort(key=lambda t: (_TECH_RANK.get(t, 5), pos.get(t, 99)))
+
+    def rank(term: str) -> int:
+        # Coraza/Naxsi 是更具体的引擎；与 OWASP 规则集共现时优先引擎专用卡。
+        if term in WAF_CARD_TERMS:
+            return -4 if term == "waf owasp logic sqli" else -5
+        if term in preferred_multi:
+            return -3
+        if term in MULTI_HOST_CARD_TERMS:
+            return -2 if preferred_multi else -1
+        if term in FULLCHAIN_CARD_TERMS:
+            return -1 if preferred_multi else -2
+        return _TECH_RANK.get(term, 5)
+
+    out.sort(key=lambda t: (rank(t), pos.get(t, 99)))
     return out[:6]
 
 
+def _category_techs(project: dict | None) -> list[str]:
+    """题型提供的确定性知识域，不与描述关键词互相覆盖。"""
+    cfg = (project or {}).get("config") or {}
+    raw = str(cfg.get("ctf_category") or "").strip().lower()
+    category = {
+        "re": "reverse", "rev": "reverse", "reverse": "reverse",
+        "pwn": "pwn", "binary": "pwn", "crypto": "crypto",
+        "misc": "misc", "forensic": "misc", "forensics": "misc",
+        "steg": "misc", "stego": "misc",
+    }.get(raw, raw)
+    return list(_CATEGORY_TECHS.get(category) or ())
+
+
 def products_of(graph: dict | None) -> list[str]:
-    """从图节点里抽产品指纹（开局探测写进去的 Server/title）。"""
+    """从图节点里抽产品指纹（开局探测写进去的 Server/title）。
+
+    保留旧行为：只返回产品名；需要精确版本时使用 product_versions_of。
+    """
     out: list[str] = []
     for n in (graph or {}).get("nodes") or []:
         blob = f"{n.get('title') or ''} {n.get('detail') or ''}"
@@ -224,10 +549,55 @@ def products_of(graph: dict | None) -> list[str]:
     return out[:4]
 
 
+def product_versions_of(graph: dict | None) -> list[str]:
+    """返回图上**明确观测到**的 ``name version`` 查询词（字符串列表）。
+
+    同时看 Server 头、节点标题和详情；通用服务器/运行时与 HTTP 协议版本不当
+    业务产品。按 name+version 去重、最多 4 个。没有 ``name/version`` 相邻证据
+    时不返回版本，避免把端口、IP、日期或模型记忆幻觉成产品版本。
+    """
+    out: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for n in (graph or {}).get("nodes") or []:
+        if not isinstance(n, dict):
+            continue
+        blob = f"{n.get('title') or ''} {n.get('detail') or ''}"
+        for match in _PRODUCT_VERSION_RE.finditer(blob):
+            name = match.group(1).lower().strip(".,;:")
+            version = match.group(2).lower().strip(".,;:")
+            key = (name, version)
+            if (len(name) < 3 or name in _VERSION_GENERIC or not version
+                    or key in seen):
+                continue
+            seen.add(key)
+            out.append(f"{name} {version}")
+            if len(out) >= 4:
+                return out
+    return out
+
+
+def _vuln_queries(graph: dict | None) -> list[str]:
+    """版本化查询优先；只有没版本证据的产品才退回旧的产品名查询。"""
+    versioned = product_versions_of(graph)
+    versioned_names = {q.split(" ", 1)[0] for q in versioned}
+    out = list(versioned)
+    for name in products_of(graph):
+        if name not in versioned_names and name not in out:
+            out.append(name)
+    return out[:4]
+
+
 def _corpus(project: dict | None, graph: dict | None) -> str:
-    """信号语料：题面 + 图节点（探测到的产品/接口/技术词都在节点里）。"""
-    parts = [_squash(((project or {}).get("config") or {}).get("description")
-                     or (project or {}).get("name"))]
+    """信号语料：题面 + 附件名 + 图节点。
+
+    纯附件题的题面常常只有一句“分析附件”，pcap/PNG/RSA 等关键信号只在
+    文件名里；旧实现把这部分直接丢掉，导致知识召回对 Misc/Crypto 失明。
+    """
+    cfg = (project or {}).get("config") or {}
+    parts = [_squash(cfg.get("description") or (project or {}).get("name"))]
+    attachments = cfg.get("attachments") or []
+    if isinstance(attachments, (list, tuple)):
+        parts.extend(str(x) for x in attachments[:20])
     for n in (graph or {}).get("nodes") or []:
         parts.append(f"{n.get('title') or ''} {n.get('detail') or ''}")
     return " ".join(parts)
@@ -298,11 +668,17 @@ def creds_hint(services: list[str], *, max_chars: int = 520) -> str:
 
 
 def signature(project: dict | None, graph: dict | None) -> str:
-    """信号指纹：题面技术词 + 产品指纹。变了才重新查库。"""
+    """信号指纹：题型 + 技术词 + 产品 + 服务。
+
+    服务必须计入签名：否则题面/Server 不变、后来才发现 SSH/Redis 时，
+    对应字典提示会被“信号未变”错误抑制。
+    """
     desc = _corpus(project, graph)
-    techs = techs_of(desc)
-    prods = products_of(graph)
-    return hashlib.sha256(("|".join(techs) + "#" + "|".join(prods)).encode()).hexdigest()[:16]
+    techs = _category_techs(project) + [t for t in techs_of(desc) if t not in _category_techs(project)]
+    prods = _vuln_queries(graph)
+    svcs = services_of(graph)
+    blob = "|".join(techs) + "#" + "|".join(prods) + "#" + "|".join(svcs)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
 _CARD_INDEX: list[dict] | None = None
@@ -375,10 +751,13 @@ def pick_cards(techs: list[str], *, limit: int = 2, seen: set[str] | None = None
     out: list[dict] = []
     index = card_index()
     for term in techs:
-        tokens = _CARD_RULES.get(term) or ()
+        waf_term = term in WAF_CARD_TERMS
+        tokens = CARD_RULES.get(term) or ()
         ranked: list[tuple[int, dict]] = []
         if tokens:
             for card in index:
+                if not waf_term and card.get("slug") in _WAF_CARD_SLUGS:
+                    continue
                 sc = _score_card(card, tokens)
                 if sc >= 3 and card["path"] not in seen:
                     ranked.append((sc, card))
@@ -393,6 +772,8 @@ def pick_cards(techs: list[str], *, limit: int = 2, seen: set[str] | None = None
                 res = {}
             for c in res.get("cards") or []:
                 path = str(c.get("path") or "")
+                if not waf_term and Path(path).stem.lower() in _WAF_CARD_SLUGS:
+                    continue
                 if path and path not in seen:
                     ranked.append((1, {"path": path,
                                        "title": _squash(c.get("title") or path)[:80],
@@ -409,7 +790,7 @@ def pick_cards(techs: list[str], *, limit: int = 2, seen: set[str] | None = None
 
 
 def pick_vulns(products: list[str], *, limit: int = 2, seen: set[str] | None = None) -> list[dict]:
-    """按产品指纹查本地漏洞情报（CVE + PoC 路径）。"""
+    """按产品指纹查本地漏洞情报；调用方优先传 ``name version`` 精确查询词。"""
     from .vuln import search as vuln_search
 
     out: list[dict] = []
@@ -490,15 +871,16 @@ def build(project: dict | None, graph: dict | None, *, seen: set[str] | None,
     """查库 + 渲染。返回 (文本, 新注入项)。seen 由调用方维护。"""
     seen = seen if seen is not None else set()
     desc = _corpus(project, graph)
-    techs = techs_of(desc)
-    prods = products_of(graph)
-    if not techs and not prods:
+    category_techs = _category_techs(project)
+    techs = category_techs + [t for t in techs_of(desc) if t not in category_techs]
+    prods = _vuln_queries(graph)
+    svcs = services_of(graph)
+    if not techs and not prods and not svcs:
         return "", []
     cards = pick_cards(techs, limit=limit_cards, seen=seen)
     vulns = pick_vulns(prods, limit=limit_vuln, seen=seen)
     items = cards + vulns
     svc_text = ""
-    svcs = services_of(graph)
     if svcs:
         key = "svc:" + ",".join(svcs)
         if key not in seen:

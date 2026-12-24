@@ -22,6 +22,7 @@
    - limit<=0 表示不限（保持"一条不丢"语义）。
 """
 from __future__ import annotations
+from backend.ctfagent._testdata import require_deskb, require_kb_writeups, require_vuln_kb, require_wordlists
 
 import sys
 from pathlib import Path
@@ -212,8 +213,14 @@ def test_capability_index_no_focus_keeps_all_routes():
 
 def test_capability_index_keeps_deskb_domain_cards():
     """截断时必须保住域卡片 —— 否则该域专属知识彻底消失。"""
+    require_deskb()
     txt = capability_index(limit=24, des_domain="reverse")
     assert "deskb.py card" in txt, "reverse 域的 deskb 卡片被截断掉了"
+
+
+def test_rop_route_uses_required_scan_subcommand():
+    route = next(r for r in live_routes() if r[1] == "tools/rop.py")
+    assert "rop.py scan {BIN}" in route[2], route
 
 
 def test_worker_capability_block_shrinks_with_focus():
@@ -232,6 +239,7 @@ def test_worker_capability_block_shrinks_with_focus():
 
 def test_worker_capability_block_respects_category():
     """知识域按题型切换。"""
+    require_deskb()
     web = worker_capability_block("web-exploit", limit=24,
                                   project_cfg={"ctf_category": "web"})
     rev = worker_capability_block("reverse", limit=24,

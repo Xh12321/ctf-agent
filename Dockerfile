@@ -28,8 +28,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CTF_AGENT_SUPERVISOR_MODEL=deepseek-flash \
     CTF_AGENT_EVOLVE_MODEL=deepseek-flash \
     CTF_AGENT_REPORT_MODEL=deepseek-flash \
-    CTF_AGENT_BENCHMARK_MAX_CONCURRENCY=4 \
-    CTF_AGENT_PI_PER_PROJECT=3 \
+    CTF_AGENT_BENCHMARK_MAX_CONCURRENCY=3 \
+    CTF_AGENT_MAX_CTF_CONCURRENCY=3 \
+    CTF_AGENT_BENCHMARK_TOTAL_SLOTS=3 \
+    CTF_AGENT_CLAUDE_SPAWN_MAX_CONCURRENT=32 \
+    CTF_AGENT_PI_BASE_URL=http://api.deepseek.com.tsecbench.gw/v1 \
+    CTF_AGENT_LLM_GATEWAY=1 \
+    CTF_AGENT_PI_PER_PROJECT=4 \
     PI_TELEMETRY=0 \
     PI_SKIP_VERSION_CHECK=1 \
     PI_OFFLINE=1 \
@@ -58,7 +63,7 @@ RUN set -eux; \
       libimage-exiftool-perl; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*; \
-    NODE_VER=22.18.0; \
+    NODE_VER=22.23.5; \
     curl -fsSL "https://npmmirror.com/mirrors/node/v${NODE_VER}/node-v${NODE_VER}-linux-x64.tar.xz" \
       | tar -xJ -C /usr/local --strip-components=1; \
     node --version; \
@@ -96,7 +101,7 @@ RUN set -eux; \
       /opt/ctf-agent/venv/bin/pip install --no-cache-dir "$p" || echo "[pip] skip $p"; \
     done; \
     /opt/ctf-agent/venv/bin/python -c "import sympy, asn1crypto, dnfile, dncil, fpylll, pwn, z3, gmpy2, jwt, pymysql, psycopg2, redis, ldap3, ecdsa, PIL, impacket; print('[build] 解题库自检通过')"; \
-    npm install -g @earendil-works/pi-coding-agent; \
+    npm install -g @earendil-works/pi-coding-agent@1.6.0; \
     npm cache clean --force; \
     rm -rf /root/.npm /tmp/req.txt; \
     mkdir -p /opt/ctf-agent/backend/data/workspaces \

@@ -55,8 +55,46 @@ def _run(script: Path, *args: str, timeout: int = 120) -> subprocess.CompletedPr
                           capture_output=True, text=True, timeout=timeout)
 
 
+def _need_fuser():
+    """缺 fuser 时跳过依赖「按端口杀进程」的用例（2026-12-16，test11 建议）。"""
+    import pytest
+    import shutil
+
+    if shutil.which("fuser") is None:
+        pytest.skip("环境缺 fuser；bgserve 的 stop/selftest 依赖它按端口杀进程")
+
+
+def _need_port_stack():
+    """环境端口栈不正常时跳过（沙箱里 loopback 监听/连接被限制）。
+
+    2026-12-16 test12：`test_service_survives_caller_kill` 在缺正常端口栈的
+    沙箱里 port_listening 断言失败，与产品无关。
+    """
+    import socket
+
+    import pytest
+
+    try:
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        port = s.getsockname()[1]
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        except Exception as exc:  # noqa: BLE001
+            pytest.skip(f"环境端口栈异常（loopback 监听后连不上）：{exc}")
+    except OSError as exc:
+        pytest.skip(f"环境端口栈异常（无法 loopback 监听）：{exc}")
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
 class TestBgserveTemplates:
     def test_selftest_passes(self):
+        _need_fuser()
         r = _run(BGSERVE, "--selftest", timeout=180)
         assert r.returncode == 0, r.stdout + r.stderr
         assert "全部通过" in r.stdout
@@ -88,52 +126,65 @@ class TestBgserveSurvival:
     """核心：服务必须活过调用者被 SIGKILL。"""
 
     def test_service_survives_caller_kill(self, tmp_path):
-        port = 19851
+        _need_port_stack()
         try:
-            # 直接调用 start（模拟真实使用）
+            # D-13/测试侧（2026-12-16）：--port 0 让内核分配端口，不再写死 19851
+            # （残留监听器占着旧端口会假成功/串台）。
             r = subprocess.run(
                 [sys.executable, str(BGSERVE), "start", "--name", "surv",
-                 "--port", str(port), "--kind", "http-echo",
+                 "--port", "0", "--kind", "http-echo",
                  "--workdir", str(tmp_path)],
                 capture_output=True, text=True, timeout=90)
             info = json.loads(r.stdout[r.stdout.find("{"):])
             assert info.get("ok") is True, info
+            port = int(info.get("port") or 0)
+            assert port > 0, info
 
             # 关键：调用进程已退出，服务应仍在听
-            time.sleep(0.5)
             import bgserve
 
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not bgserve.port_listening(port):
+                time.sleep(0.1)
             assert bgserve.port_listening(port) is True, "服务没活过调用"
 
-            # 真的能收到请求
+            # 真的能收到请求，且响应体是我们这个服务
             import urllib.request
 
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/probe", timeout=5) as resp:
                 assert resp.status == 200
+                body = json.loads(resp.read(200).decode("utf-8", "replace"))
+            assert body.get("ok") is True and "hits" in body, body
         finally:
             _run(BGSERVE, "stop", "--name", "surv")
 
     def test_start_reports_verify_status(self, tmp_path):
         """start 必须返回自校验结果，不能只说"已启动"。"""
-        r = _run(BGSERVE, "start", "--name", "v1", "--port", "19852",
+        _need_port_stack()
+        r = _run(BGSERVE, "start", "--name", "v1", "--port", "0",
                  "--kind", "http-echo", "--workdir", str(tmp_path))
         try:
             info = json.loads(r.stdout[r.stdout.find("{"):])
             assert "verify" in info
             assert info["ok"] is True
             assert "连通" in info["verify"] or "监听" in info["verify"]
+            assert info.get("pid")
         finally:
             _run(BGSERVE, "stop", "--name", "v1")
 
     def test_stop_closes_port(self, tmp_path):
         import bgserve
 
-        r = _run(BGSERVE, "start", "--name", "s1", "--port", "19853",
+        r = _run(BGSERVE, "start", "--name", "s1", "--port", "0",
                  "--kind", "tcp-echo", "--workdir", str(tmp_path))
-        assert bgserve.port_listening(19853)
-        _run(BGSERVE, "stop", "--name", "s1")
-        time.sleep(1.0)
-        assert not bgserve.port_listening(19853, timeout=0.8)
+        info = json.loads(r.stdout[r.stdout.find("{"):])
+        port = int(info.get("port") or 0)
+        assert info.get("ok") is True and port > 0, info
+        assert bgserve.port_listening(port)
+        stop_out = _run(BGSERVE, "stop", "--name", "s1")
+        sinfo = json.loads(stop_out.stdout[stop_out.stdout.find("{"):])
+        assert sinfo.get("ok") is True, sinfo
+        assert not bgserve.port_listening(port, timeout=0.8)
 
 
 class TestRenderfindClassify:
@@ -232,6 +283,7 @@ class TestStateFileRace:
     def test_parallel_starts_all_recorded(self, tmp_path):
         import json
         import os
+        import shutil
         import subprocess
         import sys as _sys
 
@@ -240,11 +292,11 @@ class TestStateFileRace:
         if os.path.exists(state):
             backup = open(state, encoding="utf-8").read()
             os.remove(state)
-        ports = [19930 + i for i in range(4)]
         try:
+            # D-13：--port 0，不再写死 19930..19933（残留监听器会导致假成功）
             procs = [subprocess.Popen(
                 [_sys.executable, str(REPO / "tools" / "bgserve.py"), "start",
-                 "--name", f"race{i}", "--port", str(ports[i]),
+                 "--name", f"race{i}", "--port", "0",
                  "--kind", "tcp-echo", "--workdir", str(tmp_path)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 for i in range(4)]
@@ -254,8 +306,10 @@ class TestStateFileRace:
             data = json.load(open(state, encoding="utf-8")) if os.path.exists(state) else {}
             assert len(data) >= 4, f"并行启动丢失记录：只记下 {sorted(data)}"
         finally:
-            for port in ports:
-                subprocess.run(["fuser", "-k", f"{port}/tcp"], capture_output=True)
+            for i in range(4):
+                subprocess.run([_sys.executable, str(REPO / "tools" / "bgserve.py"),
+                                "stop", "--name", f"race{i}"],
+                               capture_output=True)
             try:
                 if os.path.exists(state):
                     os.remove(state)

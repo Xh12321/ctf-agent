@@ -14,6 +14,11 @@ export PI_OFFLINE="${PI_OFFLINE:-1}"
 export CTF_AGENT_PI_BIN="${CTF_AGENT_PI_BIN:-pi}"
 export CTF_AGENT_PI_PROVIDER="${CTF_AGENT_PI_PROVIDER:-deepseek}"
 export CTF_AGENT_PI_MODEL="${CTF_AGENT_PI_MODEL:-deepseek-flash}"
+# 平台托管资源：8C16G；Pi 进程有界，避免多容器任务超额启动。
+export CTF_AGENT_BENCHMARK_MAX_CONCURRENCY="${CTF_AGENT_BENCHMARK_MAX_CONCURRENCY:-3}"
+export CTF_AGENT_MAX_CTF_CONCURRENCY="${CTF_AGENT_MAX_CTF_CONCURRENCY:-3}"
+export CTF_AGENT_BENCHMARK_TOTAL_SLOTS="${CTF_AGENT_BENCHMARK_TOTAL_SLOTS:-3}"
+export CTF_AGENT_CLAUDE_SPAWN_MAX_CONCURRENT="${CTF_AGENT_CLAUDE_SPAWN_MAX_CONCURRENT:-32}"
 
 cd /opt/ctf-agent/backend
 
@@ -41,25 +46,10 @@ if [[ -z "${DEEPSEEK_API_KEY:-}" ]]; then
   echo "[entrypoint] 警告: 未设置 DEEPSEEK_API_KEY（或 ANTHROPIC_AUTH_TOKEN）。请在平台「运行时环境变量」中填写大模型 Key。" >&2
 fi
 
-# 出口形态自适应（2026-12-02）：比赛已结束，回到官方直连。
-# 规则：
-#   1) 显式设了 CTF_AGENT_PI_BASE_URL → 用它（自建/比赛网关），不再改写；
-#   2) 否则探测 api.deepseek.com：可达 → 直连官方；不可达 → 回退 tsecbench 网关。
-if [[ -z "${CTF_AGENT_LLM_GATEWAY:-}" ]]; then
-  if [[ -n "${CTF_AGENT_PI_BASE_URL:-}" ]]; then
-    export CTF_AGENT_LLM_GATEWAY=1
-    echo "[entrypoint] 已指定 CTF_AGENT_PI_BASE_URL=${CTF_AGENT_PI_BASE_URL} → 沿用该网关"
-  else
-    probe=$(curl -s -o /dev/null -m 6 -w '%{http_code}' https://api.deepseek.com/ 2>/dev/null || true)
-    if [[ "${probe}" =~ ^[2-5][0-9][0-9]$ ]]; then
-      export CTF_AGENT_LLM_GATEWAY=0
-      echo "[entrypoint] 直连 api.deepseek.com 可达（HTTP ${probe}）→ 使用官方端点"
-    else
-      export CTF_AGENT_LLM_GATEWAY=1
-      echo "[entrypoint] 直连不可达 → 回退 tsecbench 网关（*.tsecbench.gw）"
-    fi
-  fi
-fi
+# 托管沙箱不允许公网直连：不探测公网，固定使用平台白名单 DeepSeek 网关。
+export CTF_AGENT_PI_BASE_URL="${CTF_AGENT_PI_BASE_URL:-http://api.deepseek.com.tsecbench.gw/v1}"
+export CTF_AGENT_LLM_GATEWAY=1
+echo "[entrypoint] 模型出口固定为平台白名单 http://api.deepseek.com.tsecbench.gw/v1（不探测公网）"
 if [[ -z "${BENCHMARK_TOKEN:-}" || -z "${BENCHMARK_BASE_URL:-}" ]]; then
   echo "[entrypoint] 提示: 等待平台注入 BENCHMARK_TOKEN / BENCHMARK_BASE_URL。" >&2
 fi

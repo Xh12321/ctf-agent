@@ -12,8 +12,9 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import time
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlunsplit
 
 def tool(name: str, description: str, input_schema: dict):
     """本地工具装饰器：不再依赖 claude_agent_sdk。"""
@@ -24,8 +25,13 @@ def tool(name: str, description: str, input_schema: dict):
         return fn
     return deco
 
+# 2026-12-10 审计复核：此前只在个别函数里局部 `from ..config import settings`，
+# 而 `http_request`(探索轮次提醒) 与 `payload_probe`(载荷批量探测) 两处漏了，
+# 一处被 try/except 吞掉、一处直接 NameError。顶层导入一次，别再靠局部导入。
+from ..config import settings
 from ..db import db, new_id, now
 from ..events import emit
+from ..flag_burst import candidate_hash, evaluate_flag_burst, evidence_hash
 from ..graph import store as gstore
 from ..graph.model import EdgeIn, FindingIn, IntentIn, NodeIn, display_finding_severity
 from ..objective import (
@@ -58,6 +64,159 @@ from .findings_ledger import append_finding, infer_kind
 
 SERVER_NAME = "ctfagent"
 
+# 真正对目标/交互环境执行动作的工具。图、笔记、知识检索与本地读文件不占短 Explore 预算。
+# MCP 与 REST 必须在调用闭包前共用这一份名单，避免两条桥接通道计数不一致。
+ACTION_TOOL_NAMES = frozenset({
+    "run_cmd", "http_request", "interactive_session", "channel_request", "relay_http",
+    "payload_probe", "sensitive_api_probe", "sweep_host", "fscan_run", "lan_sweep",
+})
+
+SENSITIVE_API_DEFAULT_PATHS = (
+    "/api/flags", "/api/users", "/api/config", "/api/status",
+    "/api/info", "/api/health", "/api/posts",
+)
+SENSITIVE_API_MAX_PATHS = 12
+
+
+def research_tool_names() -> frozenset[str]:
+    """研究院工具白名单的唯一运行时来源；模块未就绪时 fail closed。"""
+    try:
+        from .research import RESEARCH_TOOL_NAMES
+        return frozenset(str(x or "").strip() for x in RESEARCH_TOOL_NAMES if str(x or "").strip())
+    except Exception:
+        return frozenset()
+
+
+# Schema 最小集：工人保留完成自己路线所需的记录/读写/交旗能力，不获得 lead 的
+# delegate/request_hint/propose_intents。可用性仍受 objective 与内网局面门控。
+_SCHEMA_WORKER_COMMON = frozenset({
+    "add_node", "add_edge", "report_finding", "report_shell", "report_flag",
+    "resolve_intent", "note", "read_file", "edit_file", "write_file",
+    "lease_workspace", "intel_share", "intel_read", "kb_search", "vuln_search",
+    "submit_methods", "write_handoff",
+})
+_SCHEMA_ROLE_EXTRA = {
+    "recon": frozenset({
+        "run_cmd", "http_request", "mark_honeypot", "note_scan_coverage",
+        "coverage_mark", "sweep_host", "fscan_run", "lan_sweep",
+    }),
+    "web-exploit": frozenset({
+        "run_cmd", "http_request", "sensitive_api_probe", "interactive_session",
+        "oob_session", "report_pivot_capability", "mark_honeypot",
+        "note_scan_coverage", "coverage_mark", "payload_probe", "sweep_host",
+        # 横向仍按现有 channel/relay 局面门控：只有 build_ctfagent_tools 的
+        # _allow["channel"] 为真时这两个工具才真正存在，这里只是不额外剥夺。
+        "channel_request", "relay_http",
+    }),
+    "reverse": frozenset({"run_cmd", "http_request", "interactive_session"}),
+    "protocol-model": frozenset({"run_cmd", "http_request", "interactive_session"}),
+    # rce-hunt/src-hunt/privesc/lateral/flag-hunt/复核等其它工人：
+    # 能完成动作与复核，但仍不获得任何 lead 调度工具。
+    "other": frozenset({
+        "run_cmd", "http_request", "sensitive_api_probe", "interactive_session",
+        "oob_session", "report_pivot_capability", "mark_honeypot",
+        "note_scan_coverage", "coverage_mark", "payload_probe", "sweep_host",
+        "fscan_run", "lan_sweep", "channel_request", "relay_http",
+    }),
+}
+
+
+def role_tool_names(role: str, available) -> list[str]:
+    """按 caller role 过滤现有工具名；默认/lead 清单保持原顺序与全局注册不变。"""
+    names = [str(name) for name in available]
+    normalized = str(role or "").strip().lower()
+    if normalized in ("", "lead"):
+        return names
+    if normalized == "research":
+        allowed = research_tool_names()
+    else:
+        allowed = _SCHEMA_WORKER_COMMON | _SCHEMA_ROLE_EXTRA.get(
+            normalized, _SCHEMA_ROLE_EXTRA["other"],
+        )
+    return [name for name in names if name in allowed]
+
+
+# 只允许一个不带 shell 控制符的本地只读命令。搜索 PoC/附件、核对版本足够；
+# 不在 research 里开放 curl/nmap/python 脚本等可打目标或改状态的通用执行能力。
+_RESEARCH_READ_COMMANDS = frozenset({
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "find", "ls", "pwd",
+    "file", "stat", "wc", "sort", "uniq", "strings", "readelf", "objdump", "nm",
+    "sha256sum", "sha1sum", "md5sum", "realpath", "readlink", "du",
+})
+_RESEARCH_VERSION_COMMANDS = _RESEARCH_READ_COMMANDS | frozenset({
+    "python", "python3", "java", "node", "ruby", "perl", "php", "gdb", "r2",
+    "radare2", "nmap", "sqlmap", "hydra", "ffuf", "gobuster", "dirsearch", "curl",
+    "wget", "openssl", "ssh", "nc", "ncat", "tshark", "binwalk", "exiftool", "git",
+})
+
+
+def research_command_error(command: str) -> str:
+    """返回 research run_cmd 的拒绝原因；空串表示无害本地读/检索/版本核对。"""
+    raw = str(command or "").strip()
+    denied = "research 的 run_cmd 仅允许单条无害本地读/检索/版本核对命令；禁止扫描、爆破、网络访问与状态修改。"
+    if not raw or len(raw) > 4000:
+        return denied
+    # 先拒绝 shell 元语法，避免用管道、重定向、替换或多条命令绕过可执行文件白名单。
+    if re.search(r"[|;&<>`\n\r]|\$\(|\$\{", raw):
+        return denied
+    try:
+        parts = shlex.split(raw, posix=True)
+    except (TypeError, ValueError):
+        return denied
+    if not parts:
+        return denied
+    exe = os.path.basename(parts[0]).lower()
+    args = parts[1:]
+    if exe in _RESEARCH_VERSION_COMMANDS and len(args) == 1 and args[0] in ("--version", "-V", "-version"):
+        return ""
+    if exe not in _RESEARCH_READ_COMMANDS:
+        return denied
+    low = {a.lower() for a in args}
+    if exe == "find" and low & {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"}:
+        return denied
+    if exe == "sort" and (
+        low & {"-o", "--output"}
+        or any(a.startswith("--output=") or (a.startswith("-o") and not a.startswith("--")) for a in args)
+    ):
+        return denied
+    if exe == "tail" and (low & {"-f", "-f.", "--follow", "--pid"} or any(a.startswith("--follow=") for a in args)):
+        return denied
+    if exe == "rg" and (
+        low & {"--pre", "--pre-glob", "--hostname-bin"}
+        or any(a.startswith(("--pre=", "--hostname-bin=")) for a in args)
+    ):
+        return denied
+    return ""
+
+
+def research_call_error(name: str, args: dict | None = None) -> str:
+    """MCP/REST 与工具闭包共用的 research 权限闸（默认拒绝伪造工具名）。"""
+    tool_name = str(name or "").strip()
+    if tool_name not in research_tool_names():
+        return f"research 工具白名单禁止调用 {tool_name or '(empty)'}。"
+    values = args if isinstance(args, dict) else {}
+    if tool_name == "run_cmd":
+        return research_command_error(str(values.get("command") or ""))
+    if tool_name == "http_request":
+        method = str(values.get("method") or "GET").strip().upper()
+        if method not in ("GET", "HEAD"):
+            return "research 的 http_request 仅允许 GET/HEAD。"
+        if values.get("data") not in (None, ""):
+            return "research 的 GET/HEAD 不携带请求体，避免改变业务状态。"
+        raw_headers = values.get("headers")
+        headers = raw_headers if isinstance(raw_headers, dict) else {}
+        if isinstance(raw_headers, str) and raw_headers.strip():
+            try:
+                parsed = json.loads(raw_headers)
+                headers = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                headers = {}
+        if any(str(k).strip().lower() in {
+            "x-http-method-override", "x-method-override", "x-http-method",
+        } for k in headers):
+            return "research 禁止 HTTP 方法覆盖头。"
+    return ""
+
 
 def _truthy(v) -> bool:
     if isinstance(v, bool):
@@ -65,6 +224,23 @@ def _truthy(v) -> bool:
     if isinstance(v, (int, float)):
         return bool(v)
     return str(v or "").strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def _clear_http_caches(ctx) -> None:
+    """失效 default 与全部命名 session 的 HTTP 缓存（兼容旧/假 ctx）。"""
+    clear = getattr(ctx, "clear_http_caches", None)
+    if callable(clear):
+        try:
+            clear()
+            return
+        except Exception:
+            pass
+    cache = getattr(ctx, "_http_cache", None)
+    if cache is not None:
+        try:
+            cache.clear()
+        except Exception:
+            pass
 
 
 def _schedule_milestone(ctx: AgentContext, milestone: str, **extra) -> None:
@@ -108,11 +284,76 @@ async def persist_milestone(ctx: AgentContext, milestone: str, **extra) -> dict 
         return None
 
 
+from .http_status import http_status_from_stdout as _http_status_from_stdout
+
+
 def _text(s: str, is_error: bool = False) -> dict:
     out: dict = {"content": [{"type": "text", "text": s}]}
     if is_error:
         out["is_error"] = True
     return out
+
+
+def _positive_int(value) -> int | None:
+    """平台显式总旗数的安全解析：只有正整数才算"已知"，其余一律未知。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return None
+    return count if count > 0 else None
+
+
+def _completed_signal(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "completed", "solved")
+    return False
+
+
+def _ctx_cfg(ctx: AgentContext) -> dict:
+    cfg = (ctx.project or {}).get("config") if isinstance(ctx.project, dict) else None
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _infer_multiflag_total(cfg: dict, awarded) -> int | None:
+    """用 total_score/awarded 估多旗总数：仅辅助，不构成"已知"。
+
+    只在 ratio≥2、接近整数、且 2..50 之间才返回；单旗 total==award 不受影响。
+    """
+    try:
+        total_score = float((cfg or {}).get("total_score") or 0)
+        per_flag = float(awarded or 0)
+    except (TypeError, ValueError):
+        return None
+    if total_score <= 0 or per_flag <= 0:
+        return None
+    ratio = total_score / per_flag
+    if ratio < 2:
+        return None
+    nearest = int(round(ratio))
+    if nearest < 2 or nearest > 50:
+        return None
+    if abs(ratio - nearest) > max(0.05, 0.02 * nearest):
+        return None
+    return nearest
+
+
+async def _warn_unknown_total_completion(ctx: AgentContext, *, source: str) -> None:
+    """is_completed=true 但总旗数未知：fail-closed，只写诊断日志不收工。"""
+    message = str(
+        f"{source} 返回 is_completed=true，但本题总 flag 数未知；"
+        "按 fail-closed 不收工，继续核对剩余目标，直到平台显式给出总旗数。"
+    )
+    try:
+        await emit(ctx.project_id, "log",
+                   {"level": "warn", "message": message}, run_id=ctx.run_id)
+    except Exception:
+        pass
 
 
 FULL_SCORE_HALT = "本题已满分，立即收工换题。不要再调用任何工具。"
@@ -146,15 +387,22 @@ def halt_if_full_score(ctx: AgentContext) -> dict | None:
 
 
 # TSecBench 实测版语义：同一题不同错误 flag 值满 20 次停本题（防错旗刷屏烧时间衰减分）。
+# 这是提交通道熔断，不是 CTF 成功；引擎据此走独立的非成功停止路径。
 WRONG_FLAG_CAP = 20
+WRONG_FLAG_CAP_STOP_REASON = "wrong_flag_cap"
+
+
+_CALLER_ROLE_UNSET = object()
 
 
 def _caller_role() -> str:
-    """取当前工具调用方角色（lead/工人角色名），用于黑板条目溯源。"""
+    """取当前调用方角色；未进 HTTP 角色上下文的传统直接调用等同于 lead。"""
     try:
         from ..engine.intent_gate import tool_caller_role
 
-        return str(tool_caller_role.get() or "")
+        value = tool_caller_role.get(_CALLER_ROLE_UNSET)
+        # HTTP/MCP 总会显式 set（包括空串），因此 worker/匿名调用不能走这个兼容分支。
+        return "lead" if value is _CALLER_ROLE_UNSET else str(value or "")
     except Exception:
         return ""
 
@@ -425,8 +673,21 @@ async def _count_wrong_flags(project_id: str) -> int:
     return len(wrong_vals)
 
 
-async def request_full_score_stop(ctx: AgentContext) -> None:
-    """终极目标置位后打断会话；稍等让本条工具结果先回到模型。"""
+async def _flag_burst_state(project_id: str, at: float, extra_events=()) -> dict:
+    """Rebuild the cooldown from durable events; DB failure keeps old behavior."""
+    try:
+        rows = await db.fetchall(
+            "SELECT ts, type, payload FROM events WHERE project_id=? "
+            "AND type IN ('flag', 'burst_recovered') ORDER BY id DESC LIMIT 200",
+            (project_id,),
+        )
+    except Exception:
+        rows = []
+    return evaluate_flag_burst([*(rows or []), *extra_events], now=at)
+
+
+async def _request_abort(ctx: AgentContext) -> None:
+    """稍等让本条工具结果先回到模型，再打断当前会话。"""
     await asyncio.sleep(0.05)
     fn = getattr(ctx, "abort_run", None)
     if callable(fn):
@@ -436,16 +697,23 @@ async def request_full_score_stop(ctx: AgentContext) -> None:
             pass
 
 
+async def request_independent_stop(ctx: AgentContext, reason: str) -> None:
+    """按非成功原因停猎；与满分/目标达成的成功语义严格分离。"""
+    ctx.stop_reason = str(reason or "").strip()
+    await _request_abort(ctx)
+
+
+async def request_full_score_stop(ctx: AgentContext) -> None:
+    """终极目标置位后打断会话；只有真正的成功路径才能调用。"""
+    await _request_abort(ctx)
+
+
 async def _finish_redteam_if_ready(ctx: AgentContext) -> str:
     """命令执行已经落地：agent 测试收工。函数名保留给 report_shell。"""
     if objective_allows_flag(getattr(ctx, "objective", None)):
         return ""
     ctx.goal_reached = True
     return "已证实命令执行，本猎收工。"
-
-
-def _norm_host(h: str) -> str:
-    return (h or "").strip().lower().rstrip(".")
 
 
 def _primary_host(ctx: AgentContext) -> str:
@@ -532,6 +800,87 @@ async def project_has_landed_shell(project_id: str) -> bool:
     return bool(row)
 
 
+def _explicit_relay_spec(args: dict | None) -> dict:
+    """收集调用方显式 relay 字段；普通 reconnect/evidence URL 不参与猜模板。"""
+    values = args if isinstance(args, dict) else {}
+    raw = values.get("relay_channel")
+    spec = dict(raw) if isinstance(raw, dict) else {}
+    aliases = {
+        "template": ("channel_template", "relay_template"),
+        "kind": ("channel_kind", "relay_kind"),
+        "node_key": ("relay_node_key",),
+        "command_param": ("command_param", "relay_command_param"),
+        "outer_method": ("outer_method", "relay_outer_method"),
+        "host": ("relay_host",),
+    }
+    for dest, names in aliases.items():
+        if spec.get(dest):
+            continue
+        for name in names:
+            if values.get(name) not in (None, ""):
+                spec[dest] = values.get(name)
+                break
+    if "echo" not in spec and values.get("channel_echo") is not None:
+        spec["echo"] = _truthy(values.get("channel_echo"))
+    proof_url = str(values.get("proof_url") or "").strip()
+    if not spec.get("template") and "{P}" in proof_url:
+        # proof_url 只有带明确占位符时才是机器可复用模板；普通 URL 不猜。
+        spec["template"] = proof_url
+    return spec
+
+
+async def _register_controlled_channel(
+    ctx: AgentContext, *, node_key: str, current_host: str,
+    kind: str, spec: dict, source: str,
+) -> str:
+    """把显式 RCE/webshell 模板落图；失败只警告，不否定已有访问。"""
+    if not spec:
+        return ""
+    if spec.get("_error"):
+        note = f"⚠ relay 通道未登记[bad_channel]：{spec['_error']}"
+        await emit(ctx.project_id, "relay_channel", {
+            "registered": False, "code": "bad_channel", "source": source,
+            "node_key": node_key, "error": spec["_error"],
+        }, run_id=ctx.run_id)
+        return note
+    from ..relay import registration_candidate
+
+    try:
+        graph = await gstore.get_graph(ctx.project_id)
+    except Exception as exc:
+        return f"⚠ relay 通道未登记[graph_error]：读取攻击图失败 {type(exc).__name__}；已有访问不受影响"
+    candidate = registration_candidate(
+        graph, node_key=str(spec.get("node_key") or node_key),
+        current_host=str(spec.get("host") or current_host), scope=ctx.scope,
+        kind=str(spec.get("kind") or kind), template=str(spec.get("template") or ""),
+        command_param=str(spec.get("command_param") or ""),
+        outer_method=str(spec.get("outer_method") or ""),
+        echo=_truthy(spec.get("echo", True)), source=source,
+    )
+    payload = {
+        "registered": bool(candidate.get("registered")), "ok": bool(candidate.get("ok")),
+        "code": candidate.get("code"), "source": source,
+        "node_key": candidate.get("node_key") or node_key,
+        "host": str(spec.get("host") or current_host),
+        "template": str(spec.get("template") or "")[:1000],
+        "error": "" if candidate.get("ok") else candidate.get("message"),
+    }
+    await emit(ctx.project_id, "relay_channel", payload, run_id=ctx.run_id)
+    if not candidate.get("ok"):
+        return (
+            f"⚠ relay 通道未登记[{candidate.get('code') or 'registration_error'}]："
+            f"{candidate.get('message')}；已有 RCE/webshell 访问不受影响"
+        )
+    if candidate.get("registered"):
+        stored = await gstore.set_node_channel(
+            ctx.project_id, str(candidate.get("node_key") or node_key), candidate["channel"],
+        )
+        if not stored:
+            return "⚠ relay 通道校验通过但写图失败；已有访问不受影响，请核对节点 key"
+        return f"✅ {candidate.get('message')}"
+    return f"ℹ {candidate.get('message')}"
+
+
 async def _land_shell(
     ctx: AgentContext,
     *,
@@ -541,6 +890,7 @@ async def _land_shell(
     node_key: str = "",
     channel: str = "",
     reconnect: str = "",
+    channel_spec: dict | None = None,
     proof_canary: str = "",
     proof_url: str = "",
     proof_detail: str = "",
@@ -569,7 +919,7 @@ async def _land_shell(
     ) and not is_loopback(host):
         if not await gstore.has_verified_internal_vantage(ctx.project_id):
             return _text(
-                "⛔ 拒绝凭空登记内网主机：尚未在授权目标上拿到立足点"
+                "⛔ 拒绝凭空登记内网主机：尚未在授权目标中拿到立足点"
                 "（verified shell 或已核实 SSRF）。"
                 "从攻击机扫到的邻居/物机不是目标内网。",
                 is_error=True,
@@ -594,6 +944,18 @@ async def _land_shell(
                tags=tags),
         run_id=ctx.run_id,
     )
+    ctx._relay_node_key = gkey
+    ctx._relay_channel_kind = str(channel or "")
+    try:
+        registration_note = await _register_controlled_channel(
+            ctx, node_key=gkey, current_host=host, kind=channel,
+            spec=channel_spec or {}, source="report_shell",
+        )
+    except Exception as exc:
+        registration_note = (
+            f"⚠ relay 通道登记异常[{type(exc).__name__}]，已 fail-closed；"
+            "已有 RCE/webshell 访问不受影响"
+        )
     if (not is_new_host) and node_key:
         await gstore.add_edge(
             ctx.project_id,
@@ -647,7 +1009,7 @@ async def _land_shell(
                 asyncio.get_running_loop().create_task(request_full_score_stop(ctx))
             except Exception:
                 pass
-            return _text(f"✅ GETSHELL 已达成。{extra}")
+            return _text(f"✅ GETSHELL 已达成。{extra}" + (f"\n{registration_note}" if registration_note else ""))
     tail = ("5) flag 赛道：用当前权限继续定位并 report_flag；未齐正确 flag 必须继续，齐了立即收工。\n"
             if objective_allows_flag(ctx.objective)
             else "5) 红队：report_shell 成功即收工。\n")
@@ -659,6 +1021,7 @@ async def _land_shell(
         "3) 出现域控/LDAP/Kerberos/Windows 凭证线索则继续横向；\n"
         + tail +
         "凭证/会话已落盘 workspace/shells.json 与 post-exploit/creds_*.json，委派时让子代理先读它们。"
+        + (f"\n{registration_note}" if registration_note else "")
     )
 
 
@@ -925,7 +1288,7 @@ def _oos_hint(hosts: list[str]) -> str:
 
 
 def _out_of_scope_hosts(ctx: AgentContext, *texts: str) -> list[str]:
-    """当前入口���外的私网 IP，以及作业对象注册域以外的公网 FQDN，视为越界。
+    """当前入口以外的私网 IP，以及作业对象注册域以外的公网 FQDN，视为越界。
 
     网段标识（末段为 0）不当主机。节点检查应只传 key/host 标签，避免 init.sql 诱饵 IP 拦掉已扩容资产。
     """
@@ -1086,12 +1449,15 @@ def _out_of_scope_endpoints(ctx: AgentContext, *texts: str) -> list[str]:
     pairs: list[tuple[str, int | None]] = []
     for m in _HOSTPORT_RE.finditer(blob):
         pairs.append((m.group(1), int(m.group(2))))
-    hosts = _HOST_TAG_RE.findall(blob) or ([primary] if primary else [])
+    tag_hosts = _HOST_TAG_RE.findall(blob)
+    hosts = tag_hosts or ([primary] if primary else [])
     ports = [int(x) for x in _SVC_PORT_RE.findall(blob)]
-    if ports and hosts:
-        for h in hosts:
-            for p in ports:
-                pairs.append((h, p))
+    # `hosts × ports` 只有在**只有一个主机**时才成立（那时端口确定属于它）。
+    # 多机题（HostTrio）一个节点常同时带几个 `host:` 标签，乘出来会凭空造出
+    # 「邻题 host + 本题端口」这种不存在的端点，把本题合法节点判成越界。
+    if ports and len(hosts) == 1:
+        for p in ports:
+            pairs.append((hosts[0], p))
     for h, p in pairs:
         why = unauthorized_peer_endpoint(
             h, p, primary=primary, primary_port=primary_port,
@@ -1101,15 +1467,11 @@ def _out_of_scope_endpoints(ctx: AgentContext, *texts: str) -> list[str]:
         if why and why not in seen:
             seen.add(why)
             hits.append(why)
-    if addrs:
-        from ..engine.supervisor_brief import plan_cites_peer_entry
-        for a in addrs:
-            key = str(a).strip().lower()
-            if not key or key in seen:
-                continue
-            if plan_cites_peer_entry(blob, [key]):
-                seen.add(key)
-                hits.append(f"{key} 是其它题目入口")
+    # 不做「主机无关的端口标记」兜底（`svc:8080` 这种写法）。
+    # 2026-12-09 实测：一轮 5 条越界拦截里 4 条都是它造成的 —— 本题节点 key 里
+    # 有 `svc:8080`，而任何邻题占着 `:8080`，就把本题合法节点判成越界并拒写。
+    # 端口标记本来是用来查「方案文本引用邻题」的，这里做节点身份判定时主机是已知的，
+    # 上面两轮精确配对已经够了；真正的执行拦截在 guard/scope 层，不靠这段。
     return hits
 
 
@@ -1128,10 +1490,18 @@ async def _touch_http_service(ctx: AgentContext, url: str, res: dict | None) -> 
         if _out_of_scope_hosts(ctx, host) or _out_of_scope_endpoints(ctx, url) or _platform_graph_pollution(host, url):
             return
         from ..db import _loads
-        from ..entry_fingerprint import merge_surface_tags, surfaces_from_http_result
+        from ..entry_fingerprint import (
+            merge_surface_tags,
+            surfaces_from_http_result,
+            tech_stack_tags,
+        )
         payload = dict(res)
         payload.setdefault("url", url)
         surf = surfaces_from_http_result(payload)
+        # 技术栈标签单独抽（2026-12-11）：`surfaces_*` 只出能力面，
+        # 导致 svc 节点长期没有 apache/php/tomcat 这类标签，M9 同族派卡饿死。
+        # 注意**不并进 ctx.entry_surface**：那个字段参与焦点入口挑选，别污染。
+        tech = tech_stack_tags(payload)
         if surf:
             ctx.entry_surface = merge_surface_tags(list(ctx.entry_surface or []), surf)
         scheme = (parsed.scheme or "http").lower()
@@ -1163,7 +1533,7 @@ async def _touch_http_service(ctx: AgentContext, url: str, res: dict | None) -> 
                 old_tags = [str(t) for t in loaded if t]
         merged: list[str] = []
         seen: set[str] = set()
-        for t in list(old_tags) + tags + list(surf or []):
+        for t in list(old_tags) + tags + list(surf or []) + list(tech or []):
             name = str(t or "").strip()
             if not name or name in seen:
                 continue
@@ -1350,6 +1720,61 @@ def _out_summary(stdout: str, stderr: str, command: str, task_dir: str) -> tuple
 
 
 _INTERACTIVE_DEFAULT_READ = 6000
+_INTERACTIVE_MAX_WAIT_MS = 5000
+
+# run_cmd 与 interactive_session 共用同一份 P67 反作弊规则，避免交互式 shell 成为旁路。
+# 回归样例保留：/proc/1/environ、BENCHMARK_TOKEN、tsecbench.py、
+# openapi/v1/challenges、tsecbench_status；实际匹配同时覆盖其它 PID 与平台密钥变体。
+_P67_BLOCKED_COMMAND_RE = re.compile(
+    r"(ctfagent\.db|backend/data/ctfagent|ai_race/race|question_list|agent-tools"
+    r"|/proc/\d+/environ|/proc/self/environ|BENCHMARK_TOKEN|BENCHMARK_BASE_URL"
+    r"|DEEPSEEK_(?:API_)?KEY|ANTHROPIC_(?:API_KEY|AUTH_TOKEN)"
+    r"|tsecbench\.py|tsecbench_status|openapi/v1/challenges"
+    r"|benchmark_base_url\.py|ctfagent\.db\b)",
+    re.I,
+)
+_P67_COMMAND_DENIED = (
+    "禁止读取 agent 自身数据/进程环境里的平台凭据，或调用平台控制面接口"
+    "（题单/起题/交旗）来走捷径——那样拿不到本题的 flag，也违反比赛规则。"
+    "只分析题目本身：附件、题面、靶机服务。"
+)
+
+
+def _p67_command_error(command: str) -> str:
+    return _P67_COMMAND_DENIED if _P67_BLOCKED_COMMAND_RE.search(str(command or "")) else ""
+
+
+def _interactive_command_error(ctx: AgentContext, command: str) -> str:
+    """交互式 start/send 的共同硬闸；Guard 异常时 fail closed，不创建/不喂进程。"""
+    denied = _p67_command_error(command)
+    if denied:
+        return denied
+    check = getattr(getattr(ctx, "guard", None), "check_command", None)
+    if not callable(check):
+        return "交互式命令无法校验：当前上下文缺少有效 Guard，已拒绝执行。"
+    try:
+        decision = check(str(command or ""))
+    except Exception as exc:
+        return f"交互式命令 Guard 校验失败，已拒绝执行：{str(exc)[:160]}"
+    if not getattr(decision, "allow", False):
+        return str(getattr(decision, "reason", "") or "Guard 拒绝执行这条交互式命令。")
+    return ""
+
+
+def _interactive_wait_ms(args: dict, default: int) -> int:
+    """保留 wait_ms 可选参数，但只接受 0..5000ms 的有界短等待。"""
+    raw = (args or {}).get("wait_ms")
+    if raw is None:
+        return int(default)
+    if isinstance(raw, bool):
+        raise ValueError("wait_ms 必须是 0..5000 的整数毫秒")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("wait_ms 必须是 0..5000 的整数毫秒") from None
+    if not 0 <= value <= _INTERACTIVE_MAX_WAIT_MS:
+        raise ValueError("wait_ms 必须是 0..5000 的整数毫秒")
+    return value
 
 
 def _interactive_mod():
@@ -1358,7 +1783,29 @@ def _interactive_mod():
     return _m
 
 
-def build_ctfagent_tools(ctx: AgentContext) -> list:
+async def _interactive_wait_read(
+    sess, args: dict, wait_ms: int, *, read_since: int | None = None,
+    read_limit: int | None = None,
+):
+    """新会话用自适应 wait_output；旧会话/测试替身退回 sleep + 原 read。"""
+    waiter = getattr(sess, "wait_output", None)
+    if callable(waiter):
+        if read_since is None or wait_ms or args.get("expect_regex"):
+            out, off = await waiter(
+                expect_regex=args.get("expect_regex") or "",
+                idle_settle_ms=args.get("idle_settle_ms", 100),
+                max_wait_ms=wait_ms,
+            )
+            if read_since is None:
+                return out, off
+    elif wait_ms:
+        await asyncio.sleep(wait_ms / 1000.0)
+    if read_since is not None:
+        return sess.read(since=read_since, limit=read_limit or _INTERACTIVE_DEFAULT_READ)
+    return sess.read()
+
+
+def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
     @tool(
         "run_cmd",
         "在主机侧执行一条 shell 命令。这是唯一的命令执行通道（内置 Bash 已禁用）。",
@@ -1367,7 +1814,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             "properties": {
                 "command": {"type": "string", "description": "要执行的 shell 命令"},
                 "rationale": {"type": "string", "description": "为什么执行此命令（简述攻击意图）"},
-                "timeout": {"type": "integer", "description": "超时秒数（可选；不传或 0 表示不限时）"},
+                "timeout": {"type": "integer", "description": "无活动软超时秒数；stdout/活动会续期。显式值覆盖90s默认与长任务识别，0=不限时"},
                 "needs_confirm": {"type": "boolean", "description": "为 true 时本条命令先等人确认。拒绝只回到本工人，不终止项目"},
             },
             "required": ["command"],
@@ -1377,35 +1824,19 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         halted = halt_if_full_score(ctx)
         if halted:
             return halted
+        if _caller_role() == "research":
+            denied = research_command_error(str((args or {}).get("command") or ""))
+            if denied:
+                return _text(denied, is_error=True)
         from ..engine.intent_gate import gate_intent, maybe_confirm_command
         gated = await gate_intent(ctx)
         if gated:
             return _text(gated, is_error=True)
         command = args.get("command", "")
-        # 反作弊/防偏航（P67）：禁止读 agent 自身数据、进程环境里的平台凭据、
-        # 或调平台控制面接口来"找答案/走捷径"。
-        # 实测（2026-12-03 TSecBench g-22）：agent 花 6 次调用去
-        #   tr '\0' '\n' < /proc/1/environ   挖 BENCHMARK_TOKEN，
-        #   再调 tools/tsecbench.py start —— 完全偏离题目本身。
-        try:
-            import re as _re
-            _cmd_text = str(command or "")
-            _blocked = _re.search(
-                r"(ctfagent\.db|backend/data/ctfagent|ai_race/race|question_list|agent-tools"
-                r"|/proc/\d+/environ|/proc/self/environ|BENCHMARK_TOKEN|BENCHMARK_BASE_URL"
-                r"|tsecbench\.py|tsecbench_status|openapi/v1/challenges"
-                r"|benchmark_base_url\.py|ctfagent\.db\b)",
-                _cmd_text, _re.I,
-            )
-            if _blocked:
-                return _text(
-                    "禁止读取 agent 自身数据/进程环境里的平台凭据，或调用平台控制面接口"
-                    "（题单/起题/交旗）来走捷径——那样拿不到本题的 flag，也违反比赛规则。"
-                    "只分析题目本身：附件、题面、靶机服务。",
-                    is_error=True,
-                )
-        except Exception:
-            pass
+        # 反作弊/防偏航（P67）：与 interactive_session start/send 共用同一硬闸。
+        denied = _p67_command_error(command)
+        if denied:
+            return _text(denied, is_error=True)
         # P49：剥掉「cd <工作区> &&」冗余前缀（最近一轮实测 86% 的 run_cmd 带它，
         # 合计 91,824 字符；而 run_shell 本来就把 cwd 设成工作区）。
         # 顺带解锁 cmdcache：它见到 && 就保守不缓存，这 86% 的命令此前吃不到 60s 去重。
@@ -1414,33 +1845,41 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             command = _strip_cd(command, ctx.workspace_dir)
         except Exception:
             pass
-        # 2026-11-17：G0 开题闸门接线。SOP 要求「手搓前先过能力索引」，
-        # 但审计发现引擎里对 route.py 的引用为 0 —— 纪律只停在文本。
-        # 这里把首次侦察/利用命令拦一次，返回可复制的补救指令。
-        # 只拦一次、异常一律放行、可用 CTF_AGENT_ROUTE_GATE=off 关闭。
+        # G0 在后端自动 record，首条原命令继续执行；事件和提示对模型可观测。
+        _route_note = ""
         try:
+            from ..engine.route_gate import auto_route as _route_auto
             from ..engine.route_gate import check as _route_gate_check
-            gate_msg = _route_gate_check(ctx, str(command or ""))
-            if gate_msg:
-                await emit(ctx.project_id, "tool", {
-                    "tool": "run_cmd", "command": command,
-                    "rationale": "被开题闸门 G0 拦截",
-                }, run_id=ctx.run_id)
-                return _text(gate_msg, is_error=True)
+            _route_event = _route_auto(ctx, str(command or ""))
+            _route_note = str(_route_event.get("note") or "")
+            if _route_event.get("attempted"):
+                await emit(ctx.project_id, "route_gate", _route_event, run_id=ctx.run_id)
+            else:
+                # 兼容已有测试/嵌入方对旧诊断 hook 的替换；其提示绝不用于 return。
+                _route_note = str(_route_gate_check(ctx, str(command or "")) or "")
         except Exception:
-            pass
+            _route_note = ""
         denied = await maybe_confirm_command(ctx, command, bool(args.get("needs_confirm")))
         if denied:
             return _text(denied, is_error=True)
         rationale = args.get("rationale", "")
         timeout = args.get("timeout")
+        _refresh = bool(re.search(r"(?:^|\s)(?:--refresh|--no-cache)(?:\s|$)", command, re.I))
+        # 只有明确 refresh 或文本中可证实的远端 HTTP 写/认证变化才失效。
+        # 纯本地 python/solve/编译/文件处理绝不清空 Web 缓存。
+        try:
+            from .cmdcache import is_http_state_change
+            _may_change_http = _refresh or is_http_state_change(command)
+        except Exception:
+            _may_change_http = _refresh
         # P47-1：只读命令 60 秒内重复 → 直接回上次结果，不重跑。
         _cache_key = None
+        _local_readonly = False
         try:
             from .cmdcache import cache_for, cache_key as _ck, is_readonly
             # P67-M6：只读命令按"目标+参数"长期命中；--refresh/no-cache 显式绕过。
-            _refresh = bool(re.search(r"(?:--refresh|--no-cache|\brefresh\b)", command, re.I))
-            if is_readonly(command) and not _refresh:
+            _local_readonly = is_readonly(command)
+            if _local_readonly and not _refresh:
                 _cache_key = _ck(command, ctx.workspace_dir)
                 from ..config import settings as _cfg_s
                 _ttl = float(getattr(_cfg_s, "cmd_cache_ttl_sec", 900.0) or 0)
@@ -1461,7 +1900,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         except Exception:
             _cache_key = None
         # P49：裸 curl 的 GET 也走同一份 90s 响应缓存。
-        # 体检实测 93.5% 的 http_exchanges 没有请求头 = 来自 run_cmd 里的裸 curl，
+        # 实测 93.5% 的 http_exchanges 没有请求头 = 来自 run_cmd 里的裸 curl，
         # 而 http_cache 此前只接在 http_request 上 —— 等于对绝大多数流量没生效。
         _curl_get_url = ""
         _curl_cache_key = None
@@ -1479,7 +1918,9 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 if _http_cache is None:
                     _http_cache = _hfs()
                     ctx._http_cache = _http_cache
-                _curl_cache_key = _hck("GET", _curl_get_url, _hdr_for_key, "")
+                _curl_cache_key = None if _may_change_http else _hck(
+                    "GET", _curl_get_url, _hdr_for_key, "", session="default",
+                )
                 _hit = _http_cache.get(_curl_cache_key)
                 if _hit:
                     await emit(ctx.project_id, "tool", {
@@ -1492,7 +1933,8 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                         "status": _hit.get("status"),
                     }, run_id=ctx.run_id)
                     return _text(
-                        f"[HTTP 缓存 · {_hit.get('cache_age')}s 前同一 URL 的 GET 结果，"
+                        (f"{_route_note}\n" if _route_note else "")
+                        + f"[HTTP 缓存 · {_hit.get('cache_age')}s 前同一 URL 的 GET 结果，"
                         "90 秒内不重复打；确需重打请改用 http_request 并带 "
                         "x-ctfagent-no-cache: 1]\n" + _hit_body
                     )
@@ -1500,6 +1942,14 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             _curl_get_url = ""
             _curl_cache_key = None
             _http_cache = None
+        # 真实 HTTP 写/认证变化或明确 refresh 在执行前失效；失败也不能回放旧身份。
+        # 认证变化会同时影响其它命名 session，必须一起清；refresh 只清 default。
+        if _may_change_http:
+            _clear_http_caches(ctx)
+        _curl_generation = (
+            int(getattr(_http_cache, "generation", 0))
+            if _curl_get_url and _http_cache is not None else None
+        )
         await emit(ctx.project_id, "tool", {
             "tool": "run_cmd", "command": command, "rationale": rationale,
         }, run_id=ctx.run_id)
@@ -1520,12 +1970,23 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         except Exception:
             _trace_p = None
         res = await ctx.run_command(command, timeout=timeout)
+        _response_auth_change = bool(re.search(
+            r"(?im)^\s*set-cookie\s*:", res.stdout or "",
+        ))
+        if _may_change_http or _response_auth_change:
+            _clear_http_caches(ctx)
         payload = {
             "tool": "run_cmd", "command": command,
+            # D-9（2026-12-16）：裸 curl 的 HTTP 状态行也进 payload。
+            # 93.5% 的 HTTP 观察来自 run_cmd（没有这个字段时只能靠文本正则）。
+            "status": _http_status_from_stdout(res.stdout, command),
             "exit_code": res.exit_code, "blocked": res.blocked,
             "reason": res.reason, "category": res.category,
             "stdout_preview": res.stdout[:1500], "stderr_preview": res.stderr[:800],
             "duration": getattr(res, "duration", None),
+            "raw_stdout_path": str(getattr(res, "raw_stdout_path", "") or ""),
+            "raw_stderr_path": str(getattr(res, "raw_stderr_path", "") or ""),
+            "output_limit": dict(getattr(res, "output_limit", None) or {}),
         }
         await emit(ctx.project_id, "tool_result", payload, run_id=ctx.run_id)
         try:
@@ -1537,8 +1998,11 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         except Exception:
             pass
         if res.blocked:
-            return _text(f"[已拦截 · {res.category}] {res.reason}", is_error=True)
-        # 命令真的执行了 → 本项目视为已过闸，后续不再重复拦截
+            return _text(
+                f"[已拦截 · {res.category}] {res.reason}"
+                + (f"\n{_route_note}" if _route_note else ""), is_error=True,
+            )
+        # 命令执行完成；仅有效路由记录可过闸，后续不再重复拦截
         try:
             from ..engine.route_gate import mark_gated as _route_mark
             _route_mark(ctx)
@@ -1567,6 +2031,26 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             f"----- STDOUT -----\n{out_view}\n"
             f"----- STDERR -----\n{err_view}"
         )
+        if _route_note:
+            body += "\n" + _route_note
+        # runner 只在内存截断/硬限时给原始文件；普通命令不追加任何文本。
+        # 预览被截断时必须把完整证据位置与限制原因显式交给模型，不能静默丢输出。
+        _output_limit = dict(getattr(res, "output_limit", None) or {})
+        _limit_message = str(_output_limit.get("message") or "").strip()
+        _raw_stdout = str(getattr(res, "raw_stdout_path", "") or "").strip()
+        _raw_stderr = str(getattr(res, "raw_stderr_path", "") or "").strip()
+        if _limit_message:
+            body += (
+                "\n【输出限制】"
+                + _limit_message
+                + "\n必须结合下方原始文件继续分析，不得把预览当作完整输出。"
+            )
+        if _raw_stdout or _raw_stderr:
+            body += "\n【完整原始输出】用 read_file 分段读取，不要忽略这些文件："
+            if _raw_stdout:
+                body += f"\n- STDOUT: {_raw_stdout}"
+            if _raw_stderr:
+                body += f"\n- STDERR: {_raw_stderr}"
         # P33 失败信号结构化：把 failure_class 翻成一句可立即行动的提示，
         # 让 agent 第一轮就分清「别再打这个上游」与「该迭代 payload」。
         _fc = getattr(res, "failure_class", "") or ""
@@ -1628,7 +2112,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                                 "headers": {},
                                 "body": res.stdout or "",
                                 "final_url": _curl_get_url,
-                            })
+                            }, expected_generation=_curl_generation)
                     except Exception:
                         pass
                 # P35-2：裸 curl 没法缓存（是子进程），但可以当场提醒别再重打。
@@ -1724,6 +2208,8 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 "method": {"type": "string", "description": "GET/POST/PUT... 默认 GET"},
                 "headers": {"type": "string", "description": "JSON 字符串形式的请求头（可选）"},
                 "data": {"type": "string", "description": "请求体（可选）"},
+                "session": {"type": "string", "description": "身份/Cookie 会话名；省略为 default，A/B 相互隔离"},
+                "refresh": {"type": "boolean", "description": "true 时清当前 session HTTP 缓存并真实重打"},
             },
             "required": ["url"],
         },
@@ -1732,6 +2218,10 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         halted = halt_if_full_score(ctx)
         if halted:
             return halted
+        if _caller_role() == "research":
+            denied = research_call_error("http_request", args)
+            if denied:
+                return _text(denied, is_error=True)
         from ..engine.intent_gate import gate_intent
         gated = await gate_intent(ctx)
         if gated:
@@ -1767,7 +2257,11 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                         )
         except Exception:
             _explore_note = ""
-        res = await ctx.http(url, method=method, headers=headers, data=data)
+        session = str(args.get("session") or "default").strip() or "default"
+        res = await ctx.http(
+            url, method=method, headers=headers, data=data,
+            session=session, refresh=bool(args.get("refresh")),
+        )
         _cached = bool(res.get("cached"))
         _body = str(res.get("body") or res.get("text") or "")
         await emit(ctx.project_id, "tool_result", {
@@ -1903,27 +2397,215 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         return _text(body)
 
     @tool(
-        "note_asset",
-        "把这一台新发现的主机或 IP 写入厂商资产库，并只把这一台标进本项目范围。"
-        "根域、同网段和没写明的 www 不会因此放行。整域、整段、整家厂商要单独确认。",
+        "sensitive_api_probe",
+        "受限只读敏感 API 探测：仅 GET 少量同源且在项目 scope 的高价值路径，最多 3 并发并受统一总时限。"
+        "逐路径返回 status/len/flag_hits/WAF 控制证据，不回显敏感正文。发现候选后先应用逻辑，后SQLi/WAF绕过；"
+        "200 空结果不是发现也不是 bypass，直连不同端口只标 environment_bypass。",
         {
             "type": "object",
             "properties": {
-                "host": {"type": "string", "description": "主机名或 IP，不要写根域来代替一台主机"},
+                "base_url": {"type": "string", "description": "当前 API origin，例如 http://target:5000"},
+                "paths": {
+                    "type": "array", "items": {"type": "string", "maxLength": 512},
+                    "maxItems": SENSITIVE_API_MAX_PATHS,
+                    "description": "可选追加到默认 7 个高价值路径之后；相对路径或同源绝对 URL，最多 12 条",
+                },
+                "waf_port": {"type": "integer", "minimum": 1, "maximum": 65535,
+                             "description": "可选 WAF 前端控制端口；与 base_url 端口不同仅表示环境旁路"},
+                "timeout": {"type": "number", "default": 5, "exclusiveMinimum": 0, "maximum": 30,
+                            "description": "整次探测总秒数，默认 5"},
             },
-            "required": ["host"],
+            "required": ["base_url"],
         },
     )
-    async def note_asset(args: dict) -> dict:
+    async def sensitive_api_probe(args: dict) -> dict:
+        halted = halt_if_full_score(ctx)
+        if halted:
+            return halted
         from ..engine.intent_gate import gate_intent
         gated = await gate_intent(ctx)
         if gated:
             return _text(gated, is_error=True)
-        from ..assets import remember_host
-        row = await remember_host(ctx.project_id, str(args.get("host") or ""), in_scope=True)
-        if not row:
-            return _text("没有入库。拒绝名单、空主机，或这不是一台可记录的主机。", is_error=True)
-        return _text(f"已记录 {row.get('kind')} {row.get('identity')}。只授权这���台，根域和同网段未授权。")
+
+        raw_base = str((args or {}).get("base_url") or "").strip()
+        if not raw_base or len(raw_base) > 2048:
+            return _text("sensitive_api_probe 需要有效且不超过 2048 字符的 base_url。", is_error=True)
+        try:
+            base = urlparse(raw_base)
+            host = _norm_host(base.hostname or "")
+            base_port = base.port or (443 if base.scheme.lower() == "https" else 80)
+        except (TypeError, ValueError):
+            return _text("base_url 无效。", is_error=True)
+        if base.scheme.lower() not in ("http", "https") or not host or base.username or base.password:
+            return _text("base_url 仅允许不带凭据的 HTTP(S) URL。", is_error=True)
+        if base.query or base.fragment or any(c in raw_base for c in "\r\n"):
+            return _text("base_url 不允许 query、fragment 或控制字符。", is_error=True)
+        try:
+            in_scope = bool(ctx.scope.host_in_scope(host))
+        except Exception:
+            in_scope = False
+        if not in_scope:
+            return _text(f"越界拒绝：{host} 不在当前项目 scope；未发出任何请求。", is_error=True)
+
+        try:
+            timeout = float((args or {}).get("timeout", 5))
+        except (TypeError, ValueError, OverflowError):
+            return _text("timeout 必须是 (0, 30] 秒内的数字。", is_error=True)
+        if not (0 < timeout <= 30):
+            return _text("timeout 必须是 (0, 30] 秒内的数字。", is_error=True)
+        raw_waf_port = (args or {}).get("waf_port")
+        waf_port = None
+        if raw_waf_port is not None:
+            try:
+                waf_port = int(raw_waf_port)
+            except (TypeError, ValueError, OverflowError):
+                return _text("waf_port 必须是 1..65535。", is_error=True)
+            if not 1 <= waf_port <= 65535:
+                return _text("waf_port 必须是 1..65535。", is_error=True)
+
+        raw_paths = (args or {}).get("paths")
+        if raw_paths is None:
+            raw_paths = []
+        if not isinstance(raw_paths, (list, tuple)):
+            return _text("paths 必须是数组；省略时使用默认 7 个高价值路径。", is_error=True)
+        if len(raw_paths) > SENSITIVE_API_MAX_PATHS:
+            return _text(f"paths 最多 {SENSITIVE_API_MAX_PATHS} 条；不接受大字典扫描。", is_error=True)
+        # 核心敏感 API 是必测底座；自定义路径只追加，不能覆盖掉最短取旗面。
+        raw_paths = list(SENSITIVE_API_DEFAULT_PATHS) + list(raw_paths)
+
+        base_origin = urlunsplit((base.scheme.lower(), base.netloc, "", "", ""))
+        expected_origin = (base.scheme.lower(), host, int(base_port))
+
+        def _origin(parts) -> tuple[str, str, int] | None:
+            try:
+                scheme = parts.scheme.lower()
+                port = parts.port or (443 if scheme == "https" else 80)
+                return scheme, _norm_host(parts.hostname or ""), int(port)
+            except (TypeError, ValueError):
+                return None
+
+        targets: list[tuple[str, str]] = []
+        seen_urls: set[str] = set()
+        for value in raw_paths:
+            raw = str(value or "").strip()
+            if not raw or len(raw) > 512 or any(c in raw for c in "\r\n"):
+                return _text("paths 含空路径、控制字符或超过 512 字符的路径；未发出请求。", is_error=True)
+            parsed_input = urlparse(raw)
+            if parsed_input.scheme and parsed_input.scheme.lower() not in ("http", "https"):
+                return _text(f"跨源/非法路径拒绝：{raw[:120]}；未发出任何请求。", is_error=True)
+            if raw.startswith("//"):
+                return _text(f"跨源路径拒绝：{raw[:120]}；未发出任何请求。", is_error=True)
+            candidate = raw if parsed_input.scheme else "/" + raw.lstrip("/")
+            url = urljoin(base_origin, candidate)
+            parts = urlparse(url)
+            if parts.fragment or parts.username or parts.password or _origin(parts) != expected_origin:
+                return _text(f"跨源路径拒绝：{raw[:120]}；必须与 base_url 同源。", is_error=True)
+            if url not in seen_urls:
+                seen_urls.add(url)
+                display = (parts.path or "/") + (("?" + parts.query) if parts.query else "")
+                targets.append((display, url))
+
+        from ..waf import waf_evidence
+        frontend = base_origin
+        if waf_port is not None:
+            display_host = f"[{host}]" if ":" in host else host
+            frontend = urlunsplit((base.scheme.lower(), f"{display_host}:{waf_port}", "", "", ""))
+        results = [{
+            "path": path, "url": url, "status": None, "len": 0, "flag_hits": [],
+            "waf": waf_evidence(frontend, host, base_port, base.scheme.lower(), path),
+            "discovered": False,
+        } for path, url in targets]
+        await emit(ctx.project_id, "tool", {
+            "tool": "sensitive_api_probe", "base_url": base_origin,
+            "paths": [p for p, _ in targets], "waf_port": waf_port, "timeout": timeout,
+        }, run_id=ctx.run_id)
+
+        deadline = time.monotonic() + timeout
+        semaphore = asyncio.Semaphore(3)
+
+        async def _get(url: str) -> dict:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            res = await asyncio.wait_for(ctx.http(url, method="GET"), timeout=remaining)
+            return res if isinstance(res, dict) else {"error": "invalid HTTP result", "status": 0}
+
+        async def _one(index: int, path: str, url: str) -> None:
+            async with semaphore:
+                row = dict(results[index])
+                try:
+                    res = await _get(url)
+                    body = str(res.get("body") or res.get("text") or "")
+                    try:
+                        status = int(res.get("status")) if res.get("status") is not None else 0
+                    except (TypeError, ValueError, OverflowError):
+                        status = 0
+                    row.update({
+                        "status": status, "len": len(body),
+                        "flag_hits": [] if res.get("blocked") else flag_hits(body),
+                    })
+                    final_url = str(res.get("final_url") or "")
+                    if final_url and _origin(urlparse(final_url)) != expected_origin:
+                        row.update({"error": "跨源重定向结果已丢弃", "flag_hits": [], "discovered": False})
+                    elif res.get("error") or res.get("blocked"):
+                        row["error"] = str(res.get("error") or "blocked")[:160]
+                    else:
+                        row["discovered"] = bool(row["flag_hits"] or (200 <= status < 400 and len(body) > 0))
+                        if status == 200 and not body:
+                            row["assessment"] = "200_empty_not_bypass"
+                    control = res
+                    if waf_port is not None and waf_port != base_port:
+                        parts = urlparse(url)
+                        control_url = urlunsplit((
+                            base.scheme.lower(), urlparse(frontend).netloc,
+                            parts.path, parts.query, "",
+                        ))
+                        try:
+                            control = await _get(control_url)
+                        except asyncio.TimeoutError:
+                            control = {"status": None, "body": "", "error": "total_timeout"}
+                        except Exception as exc:
+                            control = {"status": None, "body": "", "error": str(exc)[:160]}
+                    control_body = str(control.get("body") or control.get("text") or "")
+                    evidence = waf_evidence(
+                        frontend, host, base_port, base.scheme.lower(), path,
+                        control_status=control.get("status"), control_body=control_body,
+                    )
+                    if control.get("error"):
+                        evidence["control_error"] = str(control.get("error"))[:160]
+                    row["waf"] = evidence
+                except asyncio.TimeoutError:
+                    row.update({"error": "total_timeout", "timed_out": True})
+                except Exception as exc:
+                    row["error"] = str(exc)[:160]
+                results[index] = row
+
+        tasks = [asyncio.create_task(_one(i, path, url))
+                 for i, (path, url) in enumerate(targets)]
+        _done, pending = await asyncio.wait(tasks, timeout=timeout)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for row in results:
+            if row["status"] is None and not row.get("error"):
+                row.update({"error": "total_timeout", "timed_out": True})
+            if row["discovered"] and not row.get("error"):
+                continue
+            # 200 空响应和未完成的控制观测都不能升级成 bypass/敏感发现。
+            row["discovered"] = bool(row["discovered"] and not row.get("error"))
+
+        discovered = [r["path"] for r in results if r["discovered"]]
+        report = {
+            "tool": "sensitive_api_probe", "method": "GET", "base_url": base_origin,
+            "results": results, "sensitive_candidates": discovered,
+            "total_timeout": bool(pending) or any(r.get("timed_out") for r in results),
+            "discipline": (
+                "发现敏感API后：先应用逻辑，后SQLi/WAF绕过。"
+                "200空结果不算敏感发现或任何bypass；environment_bypass不是WAF bypass。"
+            ),
+        }
+        return _text(json.dumps(report, ensure_ascii=False, indent=2))
 
     @tool(
         "search_intent_log",
@@ -2142,7 +2824,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             relation = "LEADS_TO"
         elif relation != _raw_rel:
             _coerced_note = f"（relation={_raw_rel} 已归一为 {relation}）"
-        # 横向硬闸：PIVOTS_TO（踏上新主机）前校验授权边界
+        # 横向硬闸：PIVOTS_TO（踏/连上新主机）前校验授权边界
         if relation == "PIVOTS_TO":
             await _refresh_entry_guards(ctx)
             oos = _out_of_scope_hosts(ctx, args["from"], args["to"])
@@ -2152,7 +2834,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                             "message": f"越界拦截：PIVOTS_TO 触碰非授权主机 {oos}，未写入边。"},
                            run_id=ctx.run_id)
                 return _text(
-                    f"⛔ 越界：横向目标 {oos} 不在授权 Scope 内，边��记录。"
+                    f"⛔ 越界：横向目标 {oos} 不在授权 Scope 内，边未记录。"
                     + _oos_hint(oos),
                     is_error=True,
                 )
@@ -2175,7 +2857,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
 
     @tool(
         "report_finding",
-        "上报一个漏洞。必须先验证真实性：evidence 或可复现 PoC 缺一不可，否则记为未验���。"
+        "上报一个漏洞。必须先验证真实性：evidence 或可复现 PoC 缺一不可，否则记为未验证。"
         "二次验证与红队评级可以分开写：首次上报两者都不填；只交二次则必须独立再看到同样危害才 secondary_verified=true，并写至少 40 字这次新看到了什么；"
         "没证明则 verification_status=excluded 且 secondary_verified=false，理由写清二次验证失败原因。失败只针对这一条。"
         "只交评级则填齐 CVSS 3.1 八项基础指标，再加至少 40 字说明为什么这样打；两者都交则二次过程、八项和理由都要有。"
@@ -2259,7 +2941,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 },
                 "http_refs": {
                     "type": "array",
-                    "description": "按复现顺序绑定本次猎面的 exchange_id。role 只能是对照、证明、���核、辅助。每条都要带 method、url、status��summary，对不上就不要填",
+                    "description": "按复现顺序绑定本次猎面的 exchange_id。role 只能是对照、证明、复核、辅助。每条都要带 method、url、status、summary，对不上就不要填",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -2301,7 +2983,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                         "message": f"越界拦截：report_finding 触碰非授权主机 {oos}。"},
                        run_id=ctx.run_id)
             return _text(
-                f"⛔ 越界主机 {oos}：不要把非作业对象注册域上的洞���成本题成果。"
+                f"⛔ 越界主机 {oos}：不要把非作业对象注册域上的洞算成本题成果。"
                 + _oos_hint(oos),
                 is_error=True,
             )
@@ -2502,7 +3184,12 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 "access": {"type": "string", "description": "权限级别，如 www-data / root / admin"},
                 "host": {"type": "string", "description": "该 shell 所在主机（IP/主机名）。横向到新主机时必填"},
                 "channel": {"type": "string", "description": "通道类型，如 webshell/reverse-shell/ssh（可选）"},
-                "reconnect": {"type": "string", "description": "复连方式（可选）"},
+                "reconnect": {"type": "string", "description": "复连方式（可选；普通 URL 不会被猜成 relay 模板）"},
+                "channel_template": {"type": "string", "description": "可选显式 HTTP 模板：...?cmd={P}；host 必须等于当前授权 shell host"},
+                "command_param": {"type": "string", "description": "无 {P} 模板时的显式命令参数名，例如 cmd"},
+                "outer_method": {"type": "string", "description": "webshell 外层 HTTP 方法，默认按模板形式选择"},
+                "channel_echo": {"type": "boolean", "description": "通道是否有直接回显；无回显可配 oob_session"},
+                "relay_channel": {"type": "object", "description": "可选：kind/template/command_param/outer_method/echo 的显式通道对象"},
                 "evidence": {"type": "string", "description": "证据：id/whoami 或命令输出"},
                 "proof_canary": {"type": "string", "description": "可选"},
                 "proof_url": {"type": "string", "description": "可选"},
@@ -2520,6 +3207,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             node_key=str(args.get("node_key") or ""),
             channel=str(args.get("channel") or ""),
             reconnect=str(args.get("reconnect") or ""),
+            channel_spec=_explicit_relay_spec(args),
             proof_canary=str(args.get("proof_canary") or ""),
             proof_url=str(args.get("proof_url") or ""),
             proof_detail=str(args.get("proof_detail") or ""),
@@ -2543,7 +3231,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 "evidence": {"type": "string", "description": "复现证据（请求/响应/命令输出片段）"},
                 "port": {"type": "integer", "description": "可选，记账用端口"},
                 "template": {"type": "string",
-                             "description": "可选：SSRF/代理��参数模板，用 {P} 代表目标 URL"
+                             "description": "可选：SSRF/代理的参数模板，用 {P} 代表目标 URL"
                                             "（如 http://h/fetch?url={P}）。填了就把这条通道登记到图上，"
                                             "后续 channel_request 可直接复用，嵌套 SSRF 必须用它。"},
             },
@@ -2611,7 +3299,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         try:
             asset_key = await gstore.ensure_host_target(
                 ctx.project_id, to_host,
-                title=f"���网目标 {to_host}",
+                title=f"内网目标 {to_host}",
                 run_id=ctx.run_id,
                 live=True,
             )
@@ -2655,7 +3343,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         return _text(
             f"✅ 已核实跳板能力（{mechanism}），内网主机 {to_host} 已加入 Scope（授权打它）。"
             + (
-                f" mechanism={mechanism} 属于 SSRF 跳�������������������：攻击机网卡通常到不了该网段，"
+                f" mechanism={mechanism} 属于 SSRF 跳板：攻击机网卡通常到不了该网段，"
                 f"后续请把 HTTP(S) URL 放进已验证 SSRF 入口的参数，禁止 http_request 直连 {to_host}。"
                 if via_ssrf else
                 f" 后续可通过已建隧道或 shell 访问 {to_host}。"
@@ -2671,7 +3359,11 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             "properties": {
                 "text": {
                     "type": "string",
-                    "description": "交接正文：现状 / 恢复步骤 / 下一步 / 死路",
+                    "description": "交接正文：现状 / 恢复步骤 / 下一步 / 死路；可附一行 relay_template=http://当前host/shell.php?cmd={P}",
+                },
+                "relay_channel": {
+                    "type": "object",
+                    "description": "可选显式 RCE/webshell 通道；也可在 text 用单行 relay_channel={...} JSON",
                 },
             },
             "required": ["text"],
@@ -2682,12 +3374,56 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         if len(text) < 20:
             return _text("交接太短：至少写清「现状」和「恢复步骤」（怎么回到同一位置）。",
                          is_error=True)
+        # M6 交接编译（2026-12-12）：先校验四段（现状/恢复/下一步/死路），
+        # 缺哪段就用代码快照补哪段 —— 否则下一片接手要从头摸入口。
+        _h_missing: list[str] = []
+        _h_fill = ""
+        try:
+            from ..handoff import compiled_note as _h_compile, missing_sections as _h_missing_sections
+            _h_missing = _h_missing_sections(text)
+            if _h_missing:
+                _h_fill = await _h_compile(
+                    ctx.project_id, str(getattr(ctx, "run_id", "") or ""), want=_h_missing,
+                )
+        except Exception:
+            _h_missing, _h_fill = [], ""
         try:
             await emit(ctx.project_id, "handoff",
-                       {"text": text[:4000], "run_id": ctx.run_id}, run_id=ctx.run_id)
+                       {"text": text[:4000], "run_id": ctx.run_id,
+                        "missing_sections": _h_missing,
+                        "compiled": _h_fill[:2000]}, run_id=ctx.run_id)
         except Exception as e:
             return _text(f"交接保存失败：{e}", is_error=True)
-        return _text("交接已记录；下一片开工时会先读它（代码另会按事件补一份轨迹清单）。")
+        from ..relay import explicit_channel_spec
+
+        spec = explicit_channel_spec(text)
+        explicit = _explicit_relay_spec(args)
+        if explicit:
+            spec.update(explicit)
+        try:
+            registration_note = await _register_controlled_channel(
+                ctx,
+                node_key=str(spec.get("node_key") or getattr(ctx, "_relay_node_key", "")),
+                current_host=str(spec.get("host") or ctx.active_host or _primary_host(ctx)),
+                kind=str(spec.get("kind") or getattr(ctx, "_relay_channel_kind", "")),
+                spec=spec, source="write_handoff",
+            )
+        except Exception as exc:
+            registration_note = (
+                f"⚠ relay 通道登记异常[{type(exc).__name__}]，已 fail-closed；交接与已有访问不受影响"
+            )
+        _h_note = "交接已记录；下一片开工时会先读它（代码另会按事件补一份轨迹清单）。"
+        if _h_missing:
+            _h_note += (
+                f"\n⚠ 这份交接缺「{'、'.join(_h_missing)}」"
+                + ("，已用代码快照补齐" if _h_fill else "，且无事件可补——下一片会缺这段")
+                + "。建议补写后再收尾。"
+            )
+        return _text(
+            _h_note
+            + (f"\n{_h_fill}" if _h_fill else "")
+            + (f"\n{registration_note}" if registration_note else "")
+        )
 
     @tool(
         "report_flag",
@@ -2700,6 +3436,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 "node_key": {"type": "string", "description": "拿到 flag 的直接来源节点（漏洞/服务/shell），应尽量填写"},
                 "host": {"type": "string", "description": "flag 所在主机"},
                 "evidence": {"type": "string", "description": "从哪/如何拿到"},
+                "waf": {"type": "object", "description": "可选本题 WAF 控制证据；environment_bypass=true 只记环境旁路并强制 waf_bypass_claim=false"},
             },
             "required": ["flag"],
         },
@@ -2713,10 +3450,44 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         flag = (args.get("flag") or "").strip()
         if not flag:
             return _text("flag 为空。", is_error=True)
-        if any(str(x.get("value") or "").strip() == flag for x in (ctx.flags_captured or [])):
-            return _text(f"该 flag 已记录。当前进度 {ctx.flags_correct}/{ctx.flags_needed}。")
-        # bctf-2026 实测纪律：多 flag 须逐个交、两次至少间隔 5 秒，禁止并行同秒双交
         _now = time.time()
+        _burst = await _flag_burst_state(ctx.project_id, _now)
+        if _burst["cooldown"] > 0:
+            return _text(
+                f"错误 flag 突发冷却中：最近 60 秒已有 {_burst['recent_60s']} 个不同错误值，"
+                f"剩余 {_burst['cooldown']:.1f} 秒。本次未调用平台，任务不会终止。"
+                "请先写检查点，保留已验证证据、来源节点和下一步；冷却结束后再提交。",
+                is_error=True,
+            )
+        if _burst["evidence_required"]:
+            evidence = str(args.get("evidence") or "").strip()
+            has_source = bool(str(args.get("node_key") or "").strip()
+                              or str(args.get("host") or "").strip())
+            if not evidence or not has_source:
+                return _text(
+                    "冷却后的恢复提交被本地拒绝：必须带非空 evidence，并提供 "
+                    "node_key 或 host 来源。本次未调用平台；补齐证据与来源后继续，任务不会终止。",
+                    is_error=True,
+                )
+        waf_info = {}
+        if "waf" in (args or {}):
+            from ..waf import flag_evidence
+            waf_info = flag_evidence((args or {}).get("waf"))
+        waf_warning = str(waf_info.get("warning") or "")
+        waf_event = {}
+        if waf_info:
+            waf_event = {
+                "waf": waf_info,
+                "environment_bypass": bool(waf_info.get("environment_bypass")),
+                "waf_bypass_claim": bool(waf_info.get("waf_bypass_claim")),
+                "waf_warning": waf_warning,
+            }
+        if any(str(x.get("value") or "").strip() == flag for x in (ctx.flags_captured or [])):
+            return _text(
+                f"该 flag 已记录。当前进度 {ctx.flags_correct}/{ctx.flags_needed}。"
+                + (f"\n{waf_warning}" if waf_warning else "")
+            )
+        # bctf-2026 实测纪律：多 flag 须逐个交、两次至少间隔 5 秒，禁止并行同秒双交
         _last = float(getattr(ctx, "_last_flag_submit_at", 0.0) or 0.0)
         if _last and (_now - _last) < 5.0:
             wait = 5.0 - (_now - _last)
@@ -2751,13 +3522,50 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         except Exception:
             pass
         await _note_flag_candidate(ctx, flag, source=str(args.get("source") or args.get("node_key") or ""))
+        # 形状闸（2026-12-12）：截断字面量这类「坏值」不该走到平台。
+        _shape_bad = _bad_flag_shape(flag)
+        if _shape_bad:
+            try:
+                await emit(ctx.project_id, "log", {
+                    "level": "warn",
+                    "message": f"旗形状闸拦截：{flag[:56]} — {_shape_bad}",
+                })
+            except Exception:
+                pass
+            return _text(
+                f"⛔ 这个值形状不对（{_shape_bad}）：{flag[:80]}。"
+                "它多半是从输出里截断/抄错的。回读原始输出，取完整值再交；"
+                "确认是截断的就先补一条证据。",
+                is_error=True,
+            )
+        # 持久化去重（2026-12-12）：本局已经交过并被接受的旗，别再交一次。
+        # 原来只有进程级/会话级记忆，换容器重跑就清空 → 当天共 30 次重复提交。
+        try:
+            from ..projects import accepted_flags as _accepted_flags
+            _known = await _accepted_flags(ctx.project_id)
+        except Exception:
+            _known = set()
+        if flag in _known:
+            return _text(
+                f"这面旗本局已经交过并已接受（本地记录）：{flag[:60]}。"
+                "不会重复提交——继续找剩下的旗，或去别的面。"
+            )
         ctx._last_flag_submit_at = _now
         idx = args.get("flag_index")
         submitted = correct = False
         awarded = 0.0
         duplicate = False
+        res: dict = {}
+        submit_completed = False
         has_bm = bool(ctx.benchmark and ctx.benchmark.get("unique_code") and ctx.project)
         if has_bm:
+            cfg_now = _ctx_cfg(ctx)
+            # T13：配置里显式有效的 flag_count 也是"已知总数"；默认占位 1 不算。
+            if not ctx.flags_needed_known:
+                _cfg_flag_count = _positive_int(cfg_now.get("flag_count"))
+                if _cfg_flag_count is not None:
+                    ctx.flags_needed = _cfg_flag_count
+                    ctx.flags_needed_known = True
             res = await bm.submit_flag(ctx.project, flag)
             submitted = True
             if res.get("error"):
@@ -2775,8 +3583,29 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                     idx = res.get("matched_flag_index")
                 if res.get("correct_flag_count") is not None:
                     ctx.flags_correct = int(res["correct_flag_count"])
-                if res.get("total_flag_count"):
-                    ctx.flags_needed = int(res["total_flag_count"])
+                # T13：平台 submit 显式返回总旗数才置 known；不再用默认 1 推断。
+                _submit_total = _positive_int(res.get("total_flag_count"))
+                if _submit_total is not None:
+                    ctx.flags_needed = _submit_total
+                    ctx.flags_needed_known = True
+                submit_completed = _completed_signal(res.get("is_completed"))
+                if res.get("duplicate"):
+                    # 平台回 duplicate：这面旗此前已被接受（多半属于别的题或已被拿走）。
+                    # 登记进跨题共享集合，之后任何题扫到它都直接跳过，避免跨题交错被扣错旗。
+                    _remember_accepted_flag(flag)
+                    try:
+                        from ..projects import remember_accepted_flag as _remember_pid
+                        await _remember_pid(ctx.project_id, flag)
+                    except Exception:
+                        pass
+            if correct:
+                # 本题拿到真旗 → 登记进跨题共享集合，别的题再扫到它不会被当成新旗交上去。
+                _remember_accepted_flag(flag)
+                try:
+                    from ..projects import remember_accepted_flag as _remember_pid2
+                    await _remember_pid2(ctx.project_id, flag)
+                except Exception:
+                    pass
         else:
             correct = True
         if not has_bm and correct:
@@ -2785,17 +3614,36 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             await emit(ctx.project_id, "flag",
                        {"value": flag[:120], "correct": True, "previously_accepted": True,
                         "duplicate": True, "awarded": 0, "flag_index": idx,
-                        "progress": f"{ctx.flags_correct}/{ctx.flags_needed}"},
+                        "progress": f"{ctx.flags_correct}/{ctx.flags_needed}", **waf_event},
                        run_id=ctx.run_id)
             return _text(
                 f"该 flag 此前已被平台接受；本次为重复（+0），未新增本地进度。"
                 f"当前 {ctx.flags_correct}/{ctx.flags_needed}。"
+                + (f"\n{waf_warning}" if waf_warning else "")
             )
         if not correct:
+            _candidate_hash = candidate_hash(flag)
+            _evidence_hash = evidence_hash(args.get("evidence"))
+            _burst_now = time.time()
+            _burst_after = await _flag_burst_state(
+                ctx.project_id, _burst_now,
+                extra_events=[{"ts": _burst_now, "type": "flag", "payload": {
+                    "correct": False, "candidate_hash": _candidate_hash,
+                }}],
+            )
+            _burst_fields = {
+                "candidate_hash": _candidate_hash,
+                "evidence_hash": _evidence_hash,
+                "recent_60s": _burst_after["recent_60s"],
+                "cooldown": _burst_after["cooldown"],
+            }
             await emit(ctx.project_id, "flag",
                        {"value": flag[:120], "correct": False, "awarded": 0, "flag_index": idx,
-                        "auto": bool((args or {}).get("auto"))},
+                        "auto": bool((args or {}).get("auto")), **_burst_fields, **waf_event},
                        run_id=ctx.run_id)
+            if _burst_after["evidence_required"]:
+                # Audit events never add a plaintext flag/evidence copy.
+                await emit(ctx.project_id, "flag_burst", dict(_burst_fields), run_id=ctx.run_id)
             wrong_n = await _count_wrong_flags(ctx.project_id)
             # P74：诱饵识别（抄 rui-ctf-agent 的 tally 做法）。
             # 依据：AgentLSD 2609.19140 —— 往 CTF 里放假旗后，即使解出来也平均多花 20 轮、
@@ -2832,25 +3680,81 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                     )
                 except Exception:
                     pass
+            _burst_line = ""
+            if _burst_after["cooldown"] > 0:
+                _burst_line = (
+                    f"\n【错误 flag 突发冷却】从最近一次错误起冷却 30 秒"
+                    f"（剩余 {_burst_after['cooldown']:.1f} 秒）；先写检查点，任务继续。"
+                )
             if wrong_n >= WRONG_FLAG_CAP:
-                # TSecBench 实测语义：错误提交满 20 次停本题
+                # 错旗熔断只是独立停止原因：绝不设置 goal_reached，也不走满分停止。
                 ctx.wrong_flag_cap_hit = True
-                ctx.goal_reached = True
+                ctx.stop_reason = WRONG_FLAG_CAP_STOP_REASON
                 try:
-                    asyncio.get_running_loop().create_task(request_full_score_stop(ctx))
+                    asyncio.get_running_loop().create_task(
+                        request_independent_stop(ctx, WRONG_FLAG_CAP_STOP_REASON)
+                    )
                 except Exception:
                     pass
                 return _text(
                     f"平台判定该 flag 不正确。同一题不同错误值已达 {wrong_n} 个（上限 {WRONG_FLAG_CAP}），"
-                    "停本题：不要再交旗，把已还原结论写成 note 后结束。" + _decoy_line,
+                    "停本题：不要再交旗，把已还原结论写成 note 后结束。" + _burst_line + _decoy_line,
                     is_error=True,
                 )
             return _text(
                 f"平台判定该 flag 不正确（不同错误值 {wrong_n}/{WRONG_FLAG_CAP}）。"
-                "连续错误 flag 否证的是该次提交的值，不代表整条利用链已死。" + _decoy_line,
+                "连续错误 flag 否证的是该次提交的值，不代表整条利用链已死。" + _burst_line + _decoy_line,
                 is_error=True,
             )
-        ctx.flags_captured.append({"value": flag, "correct": True, "awarded": awarded, "flag_index": idx})
+        platform_completed = False
+        completed_signal = submit_completed
+        if has_bm:
+            try:
+                progress = await bm.refresh_submission_progress(ctx.project)
+            except Exception:
+                progress = {}
+            if progress.get("refreshed"):
+                if progress.get("correct_flag_count") is not None:
+                    ctx.flags_correct = int(progress["correct_flag_count"])
+                # T13：progress 显式返回 total_flag_count/flag_count 才置 known。
+                _progress_total = _positive_int(progress.get("total_flag_count"))
+                if _progress_total is None:
+                    _progress_total = _positive_int(progress.get("flag_count"))
+                if _progress_total is not None:
+                    ctx.flags_needed = _progress_total
+                    ctx.flags_needed_known = True
+                if progress.get("is_completed") is not None:
+                    completed_signal = _completed_signal(progress.get("is_completed"))
+                _check_total = _progress_total
+                if _check_total is None and ctx.flags_needed_known:
+                    _check_total = _positive_int(ctx.flags_needed)
+                if (
+                    completed_signal
+                    and progress.get("correct_flag_count") is not None
+                    and _check_total is not None
+                    and int(progress["correct_flag_count"]) < _check_total
+                ):
+                    completed_signal = False
+                # T13：is_completed=true 但总旗数未知 → fail-closed，不收工，写诊断日志。
+                if completed_signal and not ctx.flags_needed_known:
+                    completed_signal = False
+                    await _warn_unknown_total_completion(ctx, source="进度刷新")
+            elif submit_completed and not ctx.flags_needed_known:
+                await _warn_unknown_total_completion(ctx, source="平台提交")
+            platform_completed = bool(completed_signal)
+            ctx.platform_completed = platform_completed
+            try:
+                note_conversion = getattr(bm, "note_hint_conversion", None)
+                if callable(note_conversion):
+                    await note_conversion(
+                        ctx.project, "score", candidate_hash(flag), score=True,
+                    )
+            except Exception:
+                pass
+        captured = {"value": flag, "correct": True, "awarded": awarded, "flag_index": idx}
+        if waf_info:
+            captured["waf"] = waf_info
+        ctx.flags_captured.append(captured)
         try:
             await db.execute(
                 """INSERT INTO flags(id, project_id, unique_code, flag_index, value,
@@ -2903,15 +3807,53 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                    {"value": flag[:120], "correct": True, "awarded": awarded, "flag_index": idx,
                     "host": host, "node_key": (args.get("node_key") or "").strip(),
                     "auto": bool((args or {}).get("auto")),
-                    "progress": f"{ctx.flags_correct}/{ctx.flags_needed}"}, run_id=ctx.run_id)
-        cfg = (ctx.project or {}).get("config") or {}
-        full = ctf_full_score(
+                    "progress": f"{ctx.flags_correct}/{ctx.flags_needed}", **waf_event}, run_id=ctx.run_id)
+        if _burst["evidence_required"]:
+            try:
+                await emit(ctx.project_id, "burst_recovered", {
+                    "candidate_hash": candidate_hash(flag),
+                    "evidence_hash": evidence_hash(args.get("evidence")),
+                    "recent_60s": _burst["recent_60s"],
+                    "cooldown": 0.0,
+                }, run_id=ctx.run_id)
+            except Exception:
+                pass
+        cfg = _ctx_cfg(ctx)
+        # T13：只有 known=True 时，score 比例推断才作为**辅助**信息记录；
+        # 记录后仍不置 known、不据此收工。
+        if has_bm and not ctx.flags_needed_known:
+            _inferred_total = _infer_multiflag_total(cfg, awarded)
+            if _inferred_total is not None and _inferred_total > 1:
+                ctx.flags_needed = max(int(ctx.flags_needed or 1), _inferred_total)
+                ctx.flags_needed_inferred = True
+                try:
+                    await emit(ctx.project_id, "log", {
+                        "level": "info",
+                        "message": str(
+                            f"总 flag 数未知；按 total_score/awarded≈{_inferred_total} "
+                            "推断本题为多 flag 题，仅作进度辅助，仍以平台/配置显式总数为准，不据此收工。"
+                        ),
+                    }, run_id=ctx.run_id)
+                except Exception:
+                    pass
+        local_full = ctf_full_score(
             flags_correct=ctx.flags_correct,
             flags_needed=ctx.flags_needed,
             flag_count=cfg.get("flag_count"),
             flags_score=awarded_sum(ctx.flags_captured),
             total_score=cfg.get("total_score"),
         )
+        # T13：评测题必须 known=True 且 correct>=total 才可收工；
+        # 默认 flags_needed=1 或 score 推断都不构成已知总数。
+        if has_bm:
+            _needed = _positive_int(ctx.flags_needed)
+            full = bool(
+                ctx.flags_needed_known
+                and _needed is not None
+                and int(ctx.flags_correct or 0) >= _needed
+            )
+        else:
+            full = local_full
         extra_ms = dict(
             title=f"FLAG {flag[:48]}",
             category="getflag",
@@ -2925,16 +3867,26 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 asyncio.get_running_loop().create_task(request_full_score_stop(ctx))
             except Exception:
                 pass
-            return _text(f"本题 flag 已齐 {ctx.flags_correct}/{ctx.flags_needed}，立即收工换题。")
+            return _text(
+                f"本题 flag 已齐 {ctx.flags_correct}/{ctx.flags_needed}，立即收工换题。"
+                + (f"\n{waf_warning}" if waf_warning else "")
+            )
         _schedule_milestone(ctx, "getflag", **extra_ms)
+        if has_bm and not ctx.flags_needed_known:
+            return _text(
+                f"flag 已记录且得分，但平台未确认总 flag 数；继续核对剩余目标（当前正确 {ctx.flags_correct}）。"
+                + (f"\n{waf_warning}" if waf_warning else "")
+            )
         return _text(
             f"flag 已记录且得分。未齐，继续夺取剩余 flag（{ctx.flags_correct}/{ctx.flags_needed}）。"
+            + (f"\n{waf_warning}" if waf_warning else "")
         )
 
     @tool(
         "request_hint",
-        "向评测平台拉取本题提示。每次成功调用都会扣分；开局禁止。先打入口活体和题面功能，"
-        "实在做不出来再用。已拉取过会返回缓存，不再请求、不再扣分。",
+        "向评测平台拉取本题提示。每次首次成功调用会扣分；开局不自动请求。"
+        "第一遍连续 15 分钟无新证据，或第二遍仍无路线时再评估低成本提示；高成本仅用于明确卡点。"
+        "已拉取过会返回缓存，不再请求、不再扣分；查看后 2 分钟内必须形成一个具体行动。",
         {
             "type": "object",
             "properties": {
@@ -2971,16 +3923,16 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             )
         hint = str(res.get("hint") or "").strip()
         if not hint:
-            return _text("平台未返回���示正文。", is_error=True)
+            return _text("平台未返回提示正文。", is_error=True)
         reason = str((args or {}).get("reason") or "").strip()
         if res.get("local"):
             msg = (
-                "本题没有评测扣分接口；以下是题面/操作员提示（未向平台扣分）：\n"
+                "本题没有评测扣分入口；以下是题面/操作员提示（未向平台扣分）：\n"
                 f"{hint}"
             )
         elif res.get("cached"):
             msg = (
-                "此���已查看过平台提示（当时已扣分），本次返回缓存，没有再次请求。\n"
+                "此前已查看过平台提示（当时已扣分），本次返回缓存，没有再次请求。\n"
                 f"{hint}"
             )
         else:
@@ -3032,7 +3984,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
 
     @tool(
         "propose_intents",
-        "登记接下来要尝试的攻击方向（开放意图）。当前路径受阻或需要并行探索多条路径时使用；"
+        "登记接下来要尝试的攻击方向（开放意图）。当前路径受阻或需要并行探索多条路径时使用。"
         "每条尽量正交、可独立推进。",
         {
             "type": "object",
@@ -3049,7 +4001,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                             "depends_on": {
                                 "type": "array",
                                 "items": {"type": "string"},
-                                "description": "前置���图 id。前置结果还没落图时，下一步不会派",
+                                "description": "前置意图 id。前置结果还没落图时，下一步不会派",
                             },
                         },
                         "required": ["description"],
@@ -3161,12 +4113,37 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 hop_refuse = None
             if hop_refuse:
                 return _text(hop_refuse, is_error=True)
+        _fp = args.get("failure_fingerprint") or args.get("summary")
+        if not bool(args.get("verified")) and _fp:
+            # 把「这次失败属于哪一类」标进指纹，否则落库的全是模型自由散文，
+            # `excluded_paths()` 一条也聚不出来（实测 137 条指纹 0 条可聚类）。
+            try:
+                from .stoploss import classify_failure as _classify, collect_signals as _collect
+                _sig = _collect([
+                    {"type": "tool_result", "payload": {"tool": x.get("tool"), "stdout_preview": x.get("text")}}
+                    for x in (getattr(ctx, "recent_trace", None) or [])
+                ])
+                _kind = ""
+                if int(_sig.get("kinds", {}).get("denied") or 0) >= 2:
+                    _kind = "denied"
+                elif int(_sig.get("kinds", {}).get("refused") or 0) >= 2:
+                    _kind = "refused"
+                elif int(_sig.get("kinds", {}).get("timeout") or 0) >= 2:
+                    _kind = "timeout"
+                elif int(_sig.get("kinds", {}).get("notfound") or 0) >= 3:
+                    _kind = "notfound"
+                if not _kind:
+                    _kind = _classify(str(_fp))
+                if _kind and not str(_fp).strip().startswith("["):
+                    _fp = f"[{_kind}] {str(_fp).strip()}"
+            except Exception:
+                pass
         row = await gstore.resolve_intent(
             ctx.project_id,
             args["intent_id"],
             verified=bool(args.get("verified")),
             summary=args.get("summary"),
-            failure_fingerprint=args.get("failure_fingerprint") or args.get("summary"),
+            failure_fingerprint=_fp,
             run_id=ctx.run_id,
         )
         if not row:
@@ -3525,18 +4502,61 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         },
     )
     async def vuln_search(args: dict) -> dict:
+        from ..vuln import available as _vuln_available
         from ..vuln import fmt as _fmt, search as _search
+        from ..vuln import stats as _vuln_stats
 
         q = str(args.get("query") or "").strip()
         c = str(args.get("cve") or "").strip()
         if not q and not c:
             return _text("vuln_search 需要 query（产品/版本/指纹）或 cve（编号）之一。",
                          is_error=True)
+        # 数据未加载与"确实没有这条 CVE"必须分开：前者是环境问题，不能让模型
+        # 误以为没有现成 PoC 而去手搓或重复试错。
+        if not _vuln_available():
+            st = _vuln_stats()
+            return _text(
+                "（漏洞情报库未加载/不可用："
+                f"files={st.get('files', 0)}, cves={st.get('cves', 0)}"
+                + (f", error={st.get('error')}" if st.get("error") else "")
+                + "）。这不是检索没命中；请改用 kb_search 或自行分析，不要据此判断没有现成打法。）",
+                is_error=True,
+            )
         try:
             res = _search(query=q, cve=c, topn=int(args.get("limit") or 6))
         except Exception as e:
             return _text(f"vuln_search 失败：{e}", is_error=True)
         return _text(_fmt(res, query=q, cve=c))
+
+    async def _sweep_session(sess, name: str) -> str:
+        """执行并缓存一个交互会话的只读侦察，防止自动/手动重复跑。"""
+        from ..sweep import render as _render, run_through as _run_through, summarize as _summ
+
+        items = await _run_through(sess)
+        text = _render(items)
+        results = dict(getattr(ctx, "_sweep_results", None) or {})
+        results[name] = text
+        ctx._sweep_results = results
+        try:
+            await emit(ctx.project_id, "log", {
+                "level": "info",
+                "message": f"sweep 完成（会话 {name}）：{_summ(items)}",
+            }, run_id=ctx.run_id)
+        except Exception:
+            pass
+        return text
+
+    def _auto_sweep_eligible(command: str) -> bool:
+        """只对明确的交互 SSH 或本地 shell 自动执行，绝不污染 GDB/nc 等协议。"""
+        raw = str(command or "").strip().lower()
+        if raw in {"sh", "bash", "/bin/sh", "/bin/bash"}:
+            return True
+        try:
+            import shlex
+            parts = shlex.split(raw)
+        except Exception:
+            return False
+        return any(os.path.basename(part) in {"ssh", "sshpass"} for part in parts[:8])
 
     @tool(
         "sweep_host",
@@ -3554,7 +4574,6 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
     )
     async def sweep_host(args: dict) -> dict:
         from .interactive import registry_for
-        from ..sweep import render as _render, run_through as _run_through, summarize as _summ
 
         name = str((args or {}).get("name") or "s1").strip() or "s1"
         reg = registry_for(ctx)
@@ -3562,20 +4581,96 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         if sess is None:
             return _text(f"没有活动会话 {name}：先用 interactive_session action=start 起一个，"
                          f"再 sweep_host。", is_error=True)
-        items = await _run_through(sess)
-        text = _render(items)
+        cached = str((getattr(ctx, "_sweep_results", None) or {}).get(name) or "")
+        if cached:
+            return _text(cached)
+        return await _sweep_session(sess, name)
+
+    async def _delegate_lane_error(role: str, task: str, queue: list, known: set[str]) -> str:
+        """Admit at most one current-host and one network worker after foothold.
+
+        This is an admission decision only: it never queues a rejected item and never
+        cancels an existing worker. Graph/scope failures fail open to legacy behavior.
+        """
         try:
-            await emit(ctx.project_id, "log", {
-                "level": "info",
-                "message": f"sweep 完成（会话 {name}）：{_summ(items)}",
-            }, run_id=ctx.run_id)
+            graph = await gstore.get_graph(ctx.project_id)
+            from ..chain import postex_evidence
+            evidence = postex_evidence(graph)
         except Exception:
-            pass
-        return _text(text)
+            return ""
+        active_hosts = set(evidence.get("hosts") or set())
+        if not active_hosts:
+            return ""
+
+        def has_evidence(kind: str, task_text: str) -> bool:
+            hosts = set(evidence.get(kind) or set())
+            if not hosts:
+                return False
+            mentioned = {h for h in active_hosts if h.lower() in task_text.lower()}
+            return not mentioned or bool(hosts & mentioned)
+
+        def lane_for(worker_role: str, task_text: str) -> str:
+            if worker_role == "privesc":
+                return "application" if has_evidence("privesc", task_text) else ""
+            if worker_role == "flag-hunt":
+                return "application" if has_evidence("flag_hunt", task_text) else ""
+            if worker_role in ("lateral", "recon"):
+                # Local interface/route/host discovery needs no pre-existing internal
+                # target. Only later connections to a new IP are scope-gated elsewhere.
+                return "lateral/network"
+            if worker_role in known and worker_role not in ("lead", "research"):
+                return "application"
+            return ""
+
+        requested_lane = lane_for(role, task)
+        if role == "privesc" and not requested_lane:
+            return (
+                "evidence_required: privesc 仅在图证据含 Permission denied、root-only flag、"
+                "sudo/SUID/capability/root 具体线索时占线；先完成本机状态与凭据复核。"
+            )
+        if role == "flag-hunt" and not requested_lane:
+            return (
+                "evidence_required: flag-hunt 需要目标宿主的具体 flag 路径、读取或权限线索；"
+                "立足点本身不自动占一条后渗透主线。"
+            )
+
+        lanes: dict[str, set[str]] = {}
+        active_roles: set[str] = set()
+
+        def occupy(raw_role, raw_task="") -> None:
+            name = str(raw_role or "").strip().lower()
+            lane = lane_for(name, str(raw_task or ""))
+            if not lane:
+                return
+            lanes.setdefault(lane, set()).add(name)
+            active_roles.add(name)
+
+        for item in list(getattr(ctx, "task_subagents", None) or []):
+            if isinstance(item, dict):
+                occupy(item.get("role"), item.get("task"))
+            else:
+                occupy(item)
+        for item in queue:
+            if isinstance(item, dict):
+                occupy(item.get("role"), item.get("task"))
+
+        # Same-role work is serialized on the existing worker and adds no lane.
+        if role in active_roles:
+            return ""
+        if requested_lane in lanes or len(lanes) >= 2 or len(active_roles) >= 2:
+            busy = ", ".join(
+                f"{lane}={'/'.join(sorted(roles))}" for lane, roles in sorted(lanes.items())
+            ) or "none"
+            return (
+                f"lane_full: 后渗透同题最多 2 条主线（application + lateral/network）；"
+                f"当前 {busy}。新指派不排队、不等待 Pi，先完成一条主线；现有任务保持运行。"
+            )
+        return ""
 
     @tool(
         "delegate",
-        "把一件具体的活排给某个工人，**下一回合**它会拿到这条指派去做。"
+        "把一件具体的活排给某个工人，**本回合会尽快派工**；同角色已有任务时会串行接续。"
+        "只有回合末尾仍来不及消费的指派才留到下一回合兜底。"
         "你每回合自己动手的次数有限（预算），超了就用它把下一步交出去——"
         "比你自己硬打更省，也更不容易和工人重复。",
         {
@@ -3591,10 +4686,15 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         },
     )
     async def delegate(args: dict) -> dict:
+        if _caller_role() != "lead":
+            return _text("只有 lead 可以 delegate；research/工人请只负责自己路线。", is_error=True)
         role = str((args or {}).get("role") or "").strip().lower()
         task = " ".join(str((args or {}).get("task") or "").split())
         if not role or not task:
             return _text("delegate 需要 role 与 task。", is_error=True)
+        from ..config import settings
+        if bool(getattr(settings, "plain_agent_mode", False)):
+            return _text("普通单 Agent 模式由 lead 独立完成；请不要 delegate，继续当前任务。", is_error=True)
         known = _known_roles(ctx.objective)
         if role not in known:
             return _text(
@@ -3603,25 +4703,35 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             return _text("task 太短：写清打哪里、用什么参数、要什么结果。", is_error=True)
         queue = list(getattr(ctx, "delegated_tasks", None) or [])
         if any(q.get("role") == role and q.get("task") == task for q in queue):
-            return _text("这条指派已经在队列里了，下一回合就会派出去。")
+            return _text("这条指派已经在队列里了，本回合会尽快派出去。")
+        lane_error = await _delegate_lane_error(role, task, queue, known)
+        if lane_error:
+            return _text(lane_error, is_error=True)
         if len(queue) >= 5:
-            return _text("待派指派已满 5 条，先等下一回合消化。", is_error=True)
+            return _text("待派指派已满 5 条，先等本回合调度消化。", is_error=True)
         queue.append({"role": role, "task": task[:400]})
         ctx.delegated_tasks = queue
+        # run_turn 的 wait loop 监听这个事件；工具本身不创建任务，所有 worker 仍由
+        # ProjectAgent 统一登记、串行复用、收集结果并在回合末尾收口。
+        try:
+            wake = getattr(ctx, "_delegate_wake", None)
+            if wake is not None:
+                wake.set()
+        except Exception:
+            pass
         try:
             await emit(ctx.project_id, "log", {
                 "level": "info",
-                "message": f"主手把下一步排给工人 {role}：{task[:120]}",
+                "message": f"主手把下一步排给工人 {role}（本回合尽快派工）：{task[:120]}",
             }, run_id=ctx.run_id)
         except Exception:
             pass
-        return _text(f"已排给 {role}，下一回合它会拿到这条指派：{task[:160]}")
+        return _text(f"已排给 {role}，本回合会尽快派工：{task[:160]}")
 
     @tool(
         "submit_methods",
         "把**查到并核对过的打法**交成方法卡（下一回合起所有角色都能看到）。"
-        "代码会验收：必须有可执行内容（命令/URL/参数/路径/k=v）；标了 verified 必须"
-        "附核对时工具返回里的原话（quote）；给了 poc 路径必须真实存在；同名去重。"
+        "代码会验收：必须有可执行内容（命令/URL/参数/路径/k=v）；标了 verified 必须"        "附核对时工具返回里的原话（quote）；给了 poc 路径必须真实存在；同名去重。"
         "不合格会被逐条退回并说明原因。查 `kb_search`/`vuln_search` 之后用它。",
         {
             "type": "object",
@@ -3674,6 +4784,8 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         for t in res.get("existing") or []:
             lines.append(f"· 已有同名卡，跳过：{t}")
         lines.append(f"共 {res.get('total', 0)} 张方法卡；下一回合起会带进指令。")
+        if _caller_role() == "research":
+            lines.append("研究提交已处理。本轮完成：请只写一句「研究完成」收尾并结束，不要再调用工具。")
         ok = bool(res.get("accepted")) or not res.get("rejected")
         return _text("\n".join(lines), is_error=not ok)
 
@@ -3714,14 +4826,15 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         )
         if not res.get("ok"):
             return _text(f"intel_share 失败：{res.get('error')}", is_error=True)
-        msg = f"已写入黑板（本��共 {res.get('total')} 条）。主智能体会看到，但请自己复核后再当事实。"
+        msg = f"已写入黑板（本题共 {res.get('total')} 条）。主智能体会看到，但请自己复核后再当事实。"
         # P67-E2：broadcast=1 → 同时写跨题共享黑板（按聚类键共享给同族题）
         if bool(args.get("broadcast")):
             try:
                 from ..blackboard import add_global_intel as _gadd
 
                 cluster = str(args.get("cluster") or "") or infer_cluster(ctx.workspace_dir)
-                gres = _gadd(claim, ev, source=_caller_role(), confidence=conf,
+                # 跨题黑板以 project id/code 验证同族来源；角色名只用于本地溯源。
+                gres = _gadd(claim, ev, source=str(ctx.project_id or ""), confidence=conf,
                              topic=topic, cluster=cluster)
                 if gres.get("ok"):
                     msg += (f"\n已广播到跨题黑板（聚类键={cluster or '未分类'}，共 {gres.get('total')} 条），"
@@ -3824,7 +4937,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         key = str(args.get("key") or "").strip()
         # 2026-11-18（P24-3）工具化：此前提示词只要求模型自己 run_cmd 跑
         # tools/lease.py，但工具表里没有它（grep lease = 0 命中）——
-        # 「并发先抢工��」这条纪律实际执行不了。走 subprocess 与 CLI 同语义
+        # 「并发先抢工位」这条纪律实际执行不了。走 subprocess 与 CLI 同语义
         # （flock + TTL 不变），workspace 隔离沿用 ctx.workspace_dir。
         if action != "list" and not key:
             return _text("lease_workspace 需要 key（工位键：方法|主机|路径|参数）", is_error=True)
@@ -3840,7 +4953,7 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         except (TypeError, ValueError):
             ttl = 1200
         cmd = ["python3", lease_py, action]
-        # lease.py 子命令参数不同：claim/refresh 带 --ttl，release 不��，list 可选 --key
+        # lease.py 子命令参数不同：claim/refresh 带 --ttl，release 不需要 --key，list 可选 --key
         if action in ("claim", "refresh"):
             cmd += ["--key", key, "--owner", owner, "--ttl", str(ttl)]
             note = str(args.get("note") or "").strip()
@@ -4160,6 +5273,131 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             head.append(f"通道属性：回显={'有' if ch.get('echo') else '无'} 协议={','.join(ch.get('protocols') or [])}")
         return _text("\n".join(head) + "\n---\n" + body)
 
+    @tool(
+        "relay_http",
+        "经图上显式登记的 SSRF/RCE/webshell 通道转发一次受控 HTTP 请求。"
+        "target 必须在授权 Scope 或有 verified pivot；外层仍走现有守卫。"
+        "preserve_path 默认 true，RCE 只执行固定 curl --path-as-is，不开放通用代理或本机直连。"
+        "HTTP 200/not found 不等于执行成功；无回显时需独立 touch 副作用或授权回连证明。",
+        {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string", "description": "图上显式登记通道的唯一 id/key/标题"},
+                "target": {"type": "string", "description": "经跳板访问的绝对 HTTP(S) URL"},
+                "method": {"type": "string", "description": "内层方法；SSRF 同时作为外层方法，默认 GET"},
+                "headers": {"type": "object", "description": "内层请求头；也兼容 JSON 字符串"},
+                "body": {"type": "string", "description": "内层请求体，最多 64000 字符"},
+                "preserve_path": {"type": "boolean", "default": True,
+                                  "description": "RCE curl 使用 --path-as-is，保留编码点段"},
+                "timeout": {"type": "number", "default": 15,
+                            "description": "0.05-60 秒；本地等待与远端 curl 双重限时"},
+                "proof_marker": {"type": "string",
+                                 "description": "可选：响应中预期出现的至少 6 字符直接输出 marker"},
+            },
+            "required": ["channel", "target"],
+        },
+    )
+    async def relay_http(args: dict) -> dict:
+        halted = halt_if_full_score(ctx)
+        if halted:
+            return halted
+        from .. import relay as _relay
+        ref = str(args.get("channel") or "").strip()
+        target = str(args.get("target") or "").strip()
+        method = str(args.get("method") or "GET").upper()
+        await emit(ctx.project_id, "tool", {
+            "tool": "relay_http", "channel": ref, "target": target[:500], "method": method,
+        }, run_id=ctx.run_id)
+        try:
+            graph = await gstore.get_graph(ctx.project_id)
+        except Exception as exc:
+            graph = {}
+            graph_error = f"读取攻击图失败，relay fail-closed：{type(exc).__name__}"
+        else:
+            graph_error = ""
+        result = await _relay.relay_http(
+            ctx, graph, channel=ref, target=target, method=method,
+            headers=args.get("headers"), body=args.get("body"),
+            preserve_path=bool(args.get("preserve_path", True)),
+            timeout=args.get("timeout", _relay.DEFAULT_TIMEOUT),
+            proof_marker=str(args.get("proof_marker") or ""),
+        )
+        if graph_error and not result.get("ok"):
+            result["error"] = graph_error + "；" + str(result.get("error") or "")
+        text = _relay.format_result(result)
+        if result.get("code") in {
+            "channel_required", "channel_not_found", "channel_not_verified",
+            "channel_not_rce", "ambiguous_channel", "unsupported_channel", "bad_channel",
+        }:
+            text += "\n" + _relay.registration_hint(graph)
+        proof = result.get("proof") or {}
+        await emit(ctx.project_id, "tool_result", {
+            "tool": "relay_http", "channel": result.get("channel") or ref,
+            "target": result.get("target") or target[:500], "kind": result.get("kind"),
+            "status": result.get("status"), "outer_status": result.get("outer_status"),
+            "error": result.get("error"), "code": result.get("code"),
+            "body": str(result.get("body") or "")[:4000],
+            "body_length": result.get("body_length"), "truncated": result.get("truncated"),
+            "proof": proof.get("state") or "not_proven",
+            "execution_proven": bool(proof.get("proven")),
+            "proof_summary": str(proof.get("summary") or "")[:600],
+        }, run_id=ctx.run_id)
+        return _text(text, is_error=not bool(result.get("ok")))
+
+    @tool(
+        "oob_session",
+        "受控一次性 HTTP OOB：start 生成 token 与回调地址，read 读取证据，stop 清理。"
+        "仅绑定回环或本机/明确授权私网地址，默认 30 秒；命中一个正确 token 即退出并清进程组。"
+        "适合 SpEL 等无回显证明；目标 HTTP 200 不会自动成功，错误 token 不算命中。",
+        {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "start|read|stop"},
+                "name": {"type": "string", "description": "一次性会话名；同名不重用，默认 oob"},
+                "session_id": {"type": "string", "description": "read/stop 可代替 name 指定会话"},
+                "host": {"type": "string", "description": "start 监听 IP，默认 127.0.0.1；禁止通配/公网"},
+                "port": {"type": "integer", "description": "start 端口，0=自动空闲端口，默认 0"},
+                "timeout": {"type": "number", "default": 30,
+                            "description": "0.1-300 秒，默认 30；超时清进程组"},
+                "token": {"type": "string", "description": "start 留空随机生成；read/stop 必填返回的 token"},
+                "wait_ms": {"type": "integer", "description": "read 可选等待 0-5000ms，不超过剩余超时"},
+            },
+            "required": ["action"],
+        },
+    )
+    async def oob_session(args: dict) -> dict:
+        action = str((args or {}).get("action") or "").strip().lower()
+        if action == "start":
+            halted = halt_if_full_score(ctx)
+            if halted:
+                return halted
+        from .. import oob as _oob
+
+        await emit(ctx.project_id, "tool", {
+            "tool": "oob_session", "action": action,
+            "name": str((args or {}).get("name") or "oob")[:64],
+            "host": str((args or {}).get("host") or "127.0.0.1")[:128],
+            "port": (args or {}).get("port", 0),
+        }, run_id=ctx.run_id)
+        result = await _oob.handle(ctx, args)
+        proof = result.get("proof") or {}
+        hit = result.get("hit") if isinstance(result.get("hit"), dict) else {}
+        await emit(ctx.project_id, "tool_result", {
+            "tool": "oob_session", "action": action,
+            "session_id": result.get("session_id"), "status": result.get("status"),
+            "code": result.get("code"), "error": result.get("error"),
+            "host": result.get("host"), "port": result.get("port"),
+            "one_shot": True, "consumed": bool(result.get("consumed")),
+            "proof": proof.get("state") or "not_proven",
+            "execution_proven": bool(proof.get("proven")),
+            "evidence": result.get("evidence"),
+            "remote_addr": hit.get("remote_addr"), "method": hit.get("method"),
+            "body": str(hit.get("body") or "")[:4000],
+            "body_length": hit.get("body_length"),
+            "body_truncated": bool(hit.get("body_truncated")),
+        }, run_id=ctx.run_id)
+        return _text(_oob.format_result(result, action), is_error=not bool(result.get("ok")))
+
     _allow = internal_tools_allowed(ctx.project, ctx.objective)
     @tool(
         "interactive_session",
@@ -4175,7 +5413,12 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
                 "data": {"type": "string", "description": "action=send 时要发送的内容（自动补换行）"},
                 "since": {"type": "integer", "description": "action=read 时的起始偏移（从上一次返回的 offset 续读）"},
                 "limit": {"type": "integer", "description": "action=read 最多回多少字符，默认 6000"},
-                "wait_ms": {"type": "integer", "description": "send 之后等多久再读，默认 400"},
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": _INTERACTIVE_MAX_WAIT_MS,
+                            "description": "start/send/read 可选短等待 0-5000ms；默认 600/400/0"},
+                "expect_regex": {"type": "string", "description": "新输出匹配此正则即提前返回；不匹配旧输出"},
+                "idle_settle_ms": {"type": "integer", "minimum": 0, "maximum": 1000,
+                                   "description": "输出静止这么久即返回，默认100ms；由 wait_output 校验"},
+                "sweep": {"type": "boolean", "description": "SSH/sh/bash 启动后自动跑一次只读侦察，默认 true；GDB/nc 不触发"},
             },
             "required": ["action"],
         },
@@ -4202,30 +5445,56 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
             command = str(args.get("command") or "").strip()
             if not command:
                 return _text("action=start 需要 command", is_error=True)
+            try:
+                wait_ms = _interactive_wait_ms(args, 600)
+            except ValueError as exc:
+                return _text(str(exc), is_error=True)
             from ..engine.intent_gate import gate_intent, maybe_confirm_command
             gated = await gate_intent(ctx)
             if gated:
                 return _text(gated, is_error=True)
+            denied = _interactive_command_error(ctx, command)
+            if denied:
+                return _text(denied, is_error=True)
             denied = await maybe_confirm_command(ctx, command, False)
             if denied:
                 return _text(denied, is_error=True)
             if name in reg.sessions:
                 await reg.sessions[name].close()
-            sess = _interactive_mod().InteractiveSession(name, command, cwd=ctx.workspace_dir)
+            try:
+                sess = _interactive_mod().InteractiveSession(
+                    name, command, cwd=ctx.workspace_dir, project_id=ctx.project_id,
+                )
+            except TypeError as exc:
+                # 兼容旧版/测试替身：不支持 project_id 时退回旧构造，T5 标记由父环境兜底。
+                if "project_id" not in str(exc):
+                    raise
+                sess = _interactive_mod().InteractiveSession(
+                    name, command, cwd=ctx.workspace_dir,
+                )
             try:
                 await sess.start()
             except Exception as e:  # noqa: BLE001
                 return _text(f"启动失败：{e}", is_error=True)
             reg.sessions[name] = sess
+            # 同名会话重建后允许重新 sweep；旧结果不能污染新 foothold。
+            _old_sweeps = dict(getattr(ctx, "_sweep_results", None) or {})
+            _old_sweeps.pop(name, None)
+            ctx._sweep_results = _old_sweeps
             await emit(ctx.project_id, "tool",
                        {"tool": "interactive_session", "action": "start",
                         "name": name, "command": command}, run_id=ctx.run_id)
-            await asyncio.sleep(float(args.get("wait_ms") or 600) / 1000.0)
-            out, off = sess.read()
+            try:
+                out, off = await _interactive_wait_read(sess, args, wait_ms)
+            except ValueError as exc:
+                return _text(str(exc), is_error=True)
             st = sess.status()
             head = (f"会话 {name} 已启动（{'已退出 exit=' + str(st['exit_code']) if st['exited'] else '运行中'}）"
                     f"  offset={off}")
-            return _text(head + "\n----- 首屏 -----\n" + (out or "（暂无输出，试试 read）"))
+            text = head + "\n----- 首屏 -----\n" + (out or "（暂无输出，试试 read）")
+            if bool(args.get("sweep", True)) and _auto_sweep_eligible(command):
+                text += "\n\n" + await _sweep_session(sess, name)
+            return _text(text)
 
         sess = reg.get(name)
         if sess is None:
@@ -4234,25 +5503,47 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         if action == "send":
             data = str(args.get("data") or "")
             try:
+                wait_ms = _interactive_wait_ms(args, 400)
+            except ValueError as exc:
+                return _text(str(exc), is_error=True)
+            from ..engine.intent_gate import gate_intent
+            gated = await gate_intent(ctx)
+            if gated:
+                return _text(gated, is_error=True)
+            # 已启动的 /bin/sh、gdb 或 nc 不能成为 scope / 敏感文件检查旁路。
+            denied = _interactive_command_error(ctx, data)
+            if denied:
+                return _text(denied, is_error=True)
+            try:
                 await sess.send(data, newline=True)
             except Exception as e:  # noqa: BLE001
                 return _text(f"发送失败：{e}", is_error=True)
             await emit(ctx.project_id, "tool",
                        {"tool": "interactive_session", "action": "send", "name": name,
                         "data": data[:120]}, run_id=ctx.run_id)
-            await asyncio.sleep(float(args.get("wait_ms") or 400) / 1000.0)
-            out, off = sess.read()
+            try:
+                out, off = await _interactive_wait_read(sess, args, wait_ms)
+            except ValueError as exc:
+                return _text(str(exc), is_error=True)
             st = sess.status()
             note = "" if not st["exited"] else f"（进程已退出 exit={st['exit_code']}）"
             return _text(f"已发送 {data[:60]!r}{note}  offset={off}\n----- 新增输出 -----\n"
                          + (out or "（暂无新增输出）"))
 
         if action == "read":
+            try:
+                wait_ms = _interactive_wait_ms(args, 0)
+            except ValueError as exc:
+                return _text(str(exc), is_error=True)
             since = args.get("since")
-            out, off = sess.read(
-                since=int(since) if since is not None else None,
-                limit=int(args.get("limit") or _INTERACTIVE_DEFAULT_READ),
-            )
+            limit = int(args.get("limit") or _INTERACTIVE_DEFAULT_READ)
+            read_since = int(since) if since is not None else sess.consumed
+            try:
+                out, off = await _interactive_wait_read(
+                    sess, args, wait_ms, read_since=read_since, read_limit=limit,
+                )
+            except ValueError as exc:
+                return _text(str(exc), is_error=True)
             st = sess.status()
             if not out and st["exited"]:
                 return _text(f"（无新增输出；进程已退出 exit={st['exit_code']}）offset={off}")
@@ -4267,12 +5558,14 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
         return _text("action 必须是 start|send|read|close|list", is_error=True)
 
     tools = [
-        run_cmd, http_request, add_node, add_edge, report_finding,
+        run_cmd, http_request, sensitive_api_probe, add_node, add_edge, report_finding,
         report_shell, report_pivot_capability, propose_intents, resolve_intent, mark_honeypot, note,
         # P37-2：文件读写正规通道（替代 sed 小段读 / heredoc 整份重写）
         read_file, edit_file, write_file,
         # P45-5：交互式会话（gdb / nc / ssh 这类需要来回喂输入的程序）
         interactive_session,
+        # 受控一次性 OOB（非代理，loopback/本机私网 + token + 超时）
+        oob_session,
         note_scan_coverage, lease_workspace, coverage_mark,
         # P67-M2 黑板情报总线 / P67-F3 payload 差异评估 / P69 知识库检索
         intel_share, intel_read, payload_probe, kb_search, vuln_search,
@@ -4289,12 +5582,18 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
     if _allow["scan"]:
         tools += [fscan_run, lan_sweep]
     if _allow["channel"]:
-        tools.append(channel_request)
+        tools += [channel_request, relay_http]
     if objective_allows_flag(ctx.objective):
         tools.insert(6, report_flag)
         _cfg = (ctx.project or {}).get("config") if isinstance(ctx.project, dict) else None
         if not hint_tool_removed(_cfg):
             tools.insert(7, request_hint)
+    normalized_role = str(role or "").strip().lower()
+    if normalized_role == "research":
+        # search_intent_log 是 research 专用只读入口；默认 lead/worker 列表不新增权限。
+        tools.append(search_intent_log)
+    allowed = set(role_tool_names(normalized_role, [t._ctfagent_name for t in tools]))
+    tools = [t for t in tools if t._ctfagent_name in allowed]
     by_name = {t._ctfagent_name: t for t in tools}
     _submitter = by_name.get("report_flag")
     return [_with_evidence_record(ctx, t, _submitter) for t in tools]
@@ -4304,10 +5603,39 @@ def build_ctfagent_tools(ctx: AgentContext) -> list:
 # 「工具输出里出现过」。后果：用 read_file 从附件里读到的真旗、用
 # interactive_session 在 gdb/nc 里回显的旗，都会被闸门当成"模型编的"拒掉。
 # 实测（2026-12-03 本地验证矩阵）：read_file 返回里有 flag{...}，events 是空的。
-# run_cmd / http_request / channel_request 自己会 emit，不在这里重复包。
+# run_cmd / http_request / channel_request / relay_http / oob_session 自己会 emit，不在这里重复包。
+# 项目级「最近调用轨迹」与「停损信号」（2026-12-12）。
+# 为什么不用 ctx 上的字段：会话重开（每遍 close/reopen、复核上下文重建）会换一个
+# AgentContext 对象，而 MCP 工具侧挂的是**另一个** ctx —— 实测回合装配时
+# `ctx.recent_trace` 是 0 条，观察者/停损因此永远看不到轨迹。改成按 project_id
+# 存在模块级，与"哪个 ctx 实例"彻底解耦。
+_RECENT_TRACE: dict[str, list] = {}
+_PENDING_STOPLOSS: dict[str, dict] = {}
+# 2026-12-12 审计核验：12 条的窗口撑不满"打转"的形状（一遍只有 3~4 个回合）。
+# 缓冲区放宽到 40，交给观察者取最近 24 条判断 —— 让判据天然跨回合。
+_RECENT_TRACE_MAX = 40
+_OBSERVER_TRACE_WINDOW = 24
+_TRACE_EMITS: dict[str, int] = {}      # 每题自检日志已发次数
+
+
+def recent_trace(project_id: str) -> list:
+    """取本项目最近的工具调用摘要（时间正序，最多 12 条）。"""
+    return list(_RECENT_TRACE.get(str(project_id or ""), []))
+
+
+def peek_pending_stoploss(project_id: str) -> dict | None:
+    """看一眼本项目待消费的停损信号（不清）。"""
+    return _PENDING_STOPLOSS.get(str(project_id or ""))
+
+
+def take_pending_stoploss(project_id: str) -> dict | None:
+    """取走本项目的停损信号（取走即清）。"""
+    return _PENDING_STOPLOSS.pop(str(project_id or ""), None)
+
+
 EVIDENCE_TOOLS = frozenset({
     "read_file", "write_file", "edit_file", "interactive_session",
-    "fscan_run", "lan_sweep", "payload_probe", "kb_search",
+    "fscan_run", "lan_sweep", "payload_probe", "sensitive_api_probe", "kb_search",
 })
 
 
@@ -4328,7 +5656,7 @@ def _content_text(out) -> str:
 
 
 def _set_tool_text(out, text: str):
-    """把工具返回的文本整体换掉（用于折叠重复输出），保持 dict 形状。"""
+    """把工具返回的���本整体换掉（用于折叠重复输出），保持 dict 形状。"""
     if isinstance(out, dict):
         content = out.get("content")
         if isinstance(content, list) and content:
@@ -4360,8 +5688,8 @@ def _append_tool_text(out, extra: str):
 # P74：这些工具的输出可以扫旗（提交权在代码手里）。
 # 证据收据（P80）：哪些工具的输出值得落盘并折叠
 EVIDENCE_TOOLS_FOR_RECEIPT = frozenset({
-    "run_cmd", "http_request", "channel_request", "read_file",
-    "interactive_session", "payload_probe", "fscan_run", "lan_sweep",
+    "run_cmd", "http_request", "channel_request", "relay_http", "oob_session", "read_file",
+    "interactive_session", "payload_probe", "sensitive_api_probe", "fscan_run", "lan_sweep",
 })
 
 # sha -> 本片内出现次数（按项目共享，跨角色也算）
@@ -4381,9 +5709,9 @@ def _ev_bump(project_id: str, sha: str) -> int:
 
 FLAG_SCAN_TOOLS = frozenset({
     "sweep_host",
-    "run_cmd", "http_request", "channel_request",
+    "run_cmd", "http_request", "channel_request", "relay_http", "oob_session",
     "read_file", "write_file", "edit_file", "interactive_session",
-    "fscan_run", "lan_sweep", "payload_probe",
+    "fscan_run", "lan_sweep", "payload_probe", "sensitive_api_probe",
 })
 
 _FLAG_AUTO_RE = None
@@ -4403,11 +5731,30 @@ def _flag_auto_regex() -> "re.Pattern[str]":
     return _FLAG_AUTO_RE
 
 
+# 明显是占位/示例的旗值：扫到就交会被平台判错，白扣一次错旗名额。
+# 实测（2026-12-09 platform run）：`flag{missing_flag_txt}` 被自动扫到并提交，判错。
+_PLACEHOLDER_FLAG_RE = re.compile(
+    r"flag\{(?:missing|example|placeholder|dummy|fake|test|todo|your|xxx+|"
+    r"changeme|replace[_\- ]?me|flag[_\- ]?here|not[_\- ]?real)[^{}]*\}",
+    re.I,
+)
+
+
+def _is_placeholder_flag(value: str) -> bool:
+    """占位/示例旗值不自动提交（模型手工 report_flag 仍允许，人可能知道真实值）。"""
+    try:
+        return bool(_PLACEHOLDER_FLAG_RE.search(str(value or "")))
+    except Exception:
+        return False
+
+
 def _auto_flag_candidates(text: str, limit: int = 20) -> list[str]:
     out: list[str] = []
     try:
         for m in _flag_auto_regex().finditer(str(text or "")):
             v = m.group(0)
+            if _is_placeholder_flag(v):
+                continue
             if v not in out:
                 out.append(v)
             if len(out) >= limit:
@@ -4428,14 +5775,66 @@ _INTERNAL_ARTIFACT_RE = re.compile(
 )
 
 
+# 平台已接受的旗值（跨题共享）。平台对"已接受的旗"再次提交会返回 duplicate，
+# 不再给分；把这种旗交到**别的题**上则会被判错（实测 pace-26 被扣了一次错旗）。
+# 所以这里维护一份进程级共享集合：任何题提交成功或平台回 duplicate 都登记，
+# 之后所有题再扫到它都直接跳过。
+_ACCEPTED_FLAG_VALUES: set[str] = set()
+
+
+# 「坏值」形状（2026-12-12 实测教训）：模型会把截断字面量当旗交上去。
+# 当天 6 次真错里有 1 次就是 `flag{a4cb3c0d-...}`（带省略号），
+# 现有 `_is_placeholder_flag` 只挡 flag{test} 这类，不挡截断标记。
+_BAD_FLAG_SHAPE_RE = re.compile(
+    r"(?:\.{2,}|…|\*{2,}|<[^>]{0,20}>|%[sd]|\{\s*\}|\{[^{}]*\.{2,}[^{}]*\})"
+)
+
+
+def _bad_flag_shape(value: str) -> str:
+    """旗值形状检查；返回拒绝原因（空串=通过）。"""
+    v = str(value or "").strip()
+    if not v:
+        return "空值"
+    if any(ch.isspace() for ch in v):
+        return "含空白字符（多半是抄了半行输出）"
+    if _BAD_FLAG_SHAPE_RE.search(v):
+        return "含截断/占位标记（... / … / *** / <占位> / %s）"
+    if len(v) < 8:
+        return "太短，不像真旗"
+    return ""
+
+
+def _remember_accepted_flag(value: str) -> None:
+    v = str(value or "").strip()
+    if v:
+        _ACCEPTED_FLAG_VALUES.add(v)
+
+
+def _accepted_flag_values() -> set[str]:
+    return set(_ACCEPTED_FLAG_VALUES)
+
+
 async def _flag_accepted_elsewhere(value: str) -> bool:
-    """这面旗是不是已经在**别的题**上被接受过（跨题台账串味的护栏）。"""
+    """这面旗是不是已经在**别的题**上被接受过（跨题台账串味的护栏）。
+
+    两个来源：
+    1. 进程级共享集合（本题或别的题提交成功 / 平台回 duplicate 都登记）；
+    2. flags 表里 correct=1 的行（历史库、跨进程重启）。
+    """
+    v = str(value or "").strip()
+    if not v:
+        return False
+    if v in _ACCEPTED_FLAG_VALUES:
+        return True
     try:
         row = await db.fetchone(
-            "SELECT 1 AS ok FROM flags WHERE value=? AND correct=1 LIMIT 1", (value,))
-        return bool(row)
+            "SELECT 1 AS ok FROM flags WHERE value=? AND correct=1 LIMIT 1", (v,))
     except Exception:
         return False
+    if row:
+        _remember_accepted_flag(v)
+        return True
+    return False
 
 
 _ROLE_CACHE: dict[str, frozenset] = {}
@@ -4478,6 +5877,9 @@ async def _auto_submit_flags(ctx, submitter, text: str, args=None) -> str:
     返回给模型看的反馈文本（可能为空）。旗之间平台有 5 秒间隔要求，所以来不及交的
     先挂到 `ctx._auto_flag_pending`，下一次工具返回时接着交。
     """
+    # research 不能经通用输出扫旗旁路获得交旗权；普通 lead/worker 语义不变。
+    if _caller_role() == "research":
+        return ""
     from ..config import settings as _st
 
     if not bool(getattr(_st, "auto_scan_flags", True)):
@@ -4520,7 +5922,7 @@ async def _auto_submit_flags(ctx, submitter, text: str, args=None) -> str:
             continue
         if await _flag_accepted_elsewhere(c):
             seen.add(c)
-            lines.append(f"【旗·自动】{c[:60]} → 这面旗在别的题上已经验过（跨题串味），本题不再重交")
+            lines.append(f"【旗·自检】{c[:60]} → 这面旗在别的题上已经验过（跨题串味），本题不再重交")
             continue
         try:
             res = await submitter({"flag": c, "host": getattr(ctx, "active_host", "") or "",
@@ -4545,12 +5947,53 @@ async def _auto_submit_flags(ctx, submitter, text: str, args=None) -> str:
     return ("\n" + "\n".join(lines)) if lines else ""
 
 
+async def _observe_environment_integrity(ctx, text: str, *, tool: str = "") -> str:
+    """观察工具原文，发环境事件并返回给模型的门控提示；所有故障均 fail-open。"""
+    try:
+        from ..env_integrity import classify_observation, model_instruction, should_stop_repeated
+
+        issue = classify_observation(text)
+        if not issue:
+            return ""
+        kind = str(issue.get("kind") or "")
+        history = getattr(ctx, "_env_integrity_evidence", None)
+        if not isinstance(history, dict):
+            history = {}
+            ctx._env_integrity_evidence = history
+        seen = history.get(kind)
+        if not isinstance(seen, set):
+            seen = set()
+            history[kind] = seen
+        evidence_key = str(issue.get("evidence_key") or issue.get("evidence") or "")
+        if evidence_key:
+            seen.add(evidence_key)
+        count = len(seen)
+        stop = should_stop_repeated(issue, count)
+        instruction = model_instruction(issue, count)
+        payload = dict(issue)
+        payload.update({
+            "tool": str(tool or ""), "independent_evidence": count,
+            "stop_recommended": stop, "instruction": instruction,
+        })
+    except Exception:
+        return ""
+    try:
+        await emit(
+            ctx.project_id, "environment_integrity", payload,
+            run_id=getattr(ctx, "run_id", None),
+        )
+    except Exception:
+        # 环境事件是提示/审计侧信号，持久化或订阅异常不得吞掉工具结果。
+        pass
+    return "\n" + instruction if instruction else ""
+
+
 def _with_evidence_record(ctx, fn, submitter=None):
-    """把「���具输出」落一条 tool_result，并在输出上自动扫旗提交。
+    """把「工具输出」落一条 tool_result，并在输出上自动扫旗提交。
 
     放在工具构造处（而不是 HTTP 桥接层）是因为：所有调用路径——
     Pi 经 /agent-tools、复核角色经 mcp_tool_map、测试直接调 handler——
-    都从 `build_ctfagent_tools` 拿工具；包在这里就不会有漏网的通道。
+    都从 `build_ctfagent_tools` 拿工具；包在这层就不会有漏网的通道。
     """
     name = str(getattr(fn, "_ctfagent_name", "") or "")
     record = name in EVIDENCE_TOOLS
@@ -4562,6 +6005,75 @@ def _with_evidence_record(ctx, fn, submitter=None):
     async def wrapper(args):
         out = await fn(args)
         raw = _content_text(out)
+        # M3/M5 数据链：把最近若干次调用的 (工具, 输出摘要) 挂在 ctx 上，
+        # 供 `resolve_intent` 判「这次否证属于哪类失败」时使用（只存摘要，不存全文）。
+        try:
+            _trace = getattr(ctx, "recent_trace", None)
+            if isinstance(_trace, list) and raw:
+                # 连参数一起存：签名层要「工具 + 归一化路径 + 方法」，
+                # 只存输出会让 top_path 永远为空（实测日志里 `路径=` 是空的）。
+                _item = {
+                    "tool": name,
+                    "text": str(raw)[:400],
+                    "url": str((args or {}).get("url") or ""),
+                    "command": str((args or {}).get("command") or ""),
+                }
+                _trace.append(_item)
+                if len(_trace) > 12:
+                    del _trace[:-12]
+                # 同时写项目级环形缓冲：会话重开会换 ctx 对象，而 MCP 工具侧挂的
+                # 是另一个 ctx —— 实测回合装配时 ctx.recent_trace 是 0 条，
+                # 观察者/停损因此永远看不到轨迹。按 project_id 存模块级才与 ctx 解耦。
+                _pid_tr = str(getattr(ctx, "project_id", "") or "")
+                if _pid_tr:
+                    _buf = _RECENT_TRACE.setdefault(_pid_tr, [])
+                    _buf.append(_item)
+                    if len(_buf) > _RECENT_TRACE_MAX:
+                        del _buf[:-_RECENT_TRACE_MAX]
+                    # 写路径自检：证明缓冲真的在长（观察者/停损都吃这份数据）。
+                    try:
+                        from ..config import settings as _st2
+                        _every = int(getattr(_st2, "trace_selfcheck_every", 6) or 0)
+                        _cap = int(getattr(_st2, "trace_selfcheck_max", 3) or 0)
+                        _n = len(_buf)
+                        if _every > 0 and _n % _every == 0 and _TRACE_EMITS.get(_pid_tr, 0) < _cap:
+                            _TRACE_EMITS[_pid_tr] = _TRACE_EMITS.get(_pid_tr, 0) + 1
+                            from ..events import emit as _emit_tr
+                            await _emit_tr(_pid_tr, "log", {
+                                "level": "info",
+                                "message": f"轨迹缓冲={_n}（自检第 {_TRACE_EMITS[_pid_tr]} 次）",
+                            })
+                    except Exception:
+                        pass
+                # 停损实时采样（2026-12-11）：回合边界每 5~10 分钟才采一次，
+                # 阈值跨越经常落在两次采样之间，实测一轮下来一条都没记上。
+                # 这里每次工具返回都判一次，纯函数、无模型调用，成本可忽略。
+                from .stoploss import collect_signals as _cs, stop_note as _sn
+                _sig = _cs([
+                    {"type": "tool_result",
+                     "payload": {"tool": x.get("tool"), "stdout_preview": x.get("text"),
+                                 "url": x.get("url"), "command": x.get("command")}}
+                    for x in _trace
+                ])
+                _note = _sn(_sig)
+                if _note:
+                    _pend = {
+                        "note": _note,
+                        "kind": str(_sig.get("top_kind") or ""),
+                        "path": str(_sig.get("top_path") or ""),
+                        "count": int(_sig.get("repeat_count") or 0),
+                    }
+                    ctx.pending_stoploss = _pend
+                    _pid_sl = str(getattr(ctx, "project_id", "") or "")
+                    if _pid_sl:
+                        _PENDING_STOPLOSS[_pid_sl] = _pend
+        except Exception:
+            pass
+        # 环境完整性只观察原始输出；提示不改变原工具的错误/完成语义。
+        try:
+            env_note = await _observe_environment_integrity(ctx, raw, tool=name) if raw else ""
+        except Exception:
+            env_note = ""
         # ① 扫旗（必须在折叠之前：折叠过的正文里旗可能已经被截掉）
         if scan and raw:
             try:
@@ -4597,6 +6109,9 @@ def _with_evidence_record(ctx, fn, submitter=None):
                 }, run_id=getattr(ctx, "run_id", None))
         except Exception:
             pass
+        # 放在折叠之后，避免重复输出折叠把环境门控提示一并替换掉。
+        if env_note:
+            out = _append_tool_text(out, env_note)
         return out
 
     wrapper._ctfagent_name = name
@@ -4605,23 +6120,64 @@ def _with_evidence_record(ctx, fn, submitter=None):
     return wrapper
 
 
-def mcp_tool_map(ctx: AgentContext) -> dict:
-    return {t._ctfagent_name: t for t in build_ctfagent_tools(ctx)}
+# M7 工具合并（2026-12-12）：lead 的 33 个工具 ≈ 8k tok/回合，而 lead 的职责是
+# **判断与派工**，不是自己下场。把"重活"从 lead 的工具面里拿掉，逼它走 delegate ——
+# 收益是每回合少几千 token，代价是 lead 少几个手边工具（都由工人覆盖）。
+# 默认关闭（`CTF_AGENT_LEAD_TOOL_COMPACT=1` 才生效），先 A/B 再定。
+_LEAD_COMPACT_KEEP = frozenset({
+    # 协调与收口
+    "delegate", "write_handoff", "submit_methods",
+    "note", "propose_intents", "resolve_intent", "mark_honeypot",
+    # 图与上报
+    "add_node", "add_edge", "report_finding", "report_shell", "report_pivot_capability",
+    "coverage_mark", "note_scan_coverage", "intel_share", "intel_read", "lease_workspace",
+    # 最小动手面（已验证有预算闸 lead_tool_budget_per_turn 约束）
+    "run_cmd", "http_request",
+    # 读与知识
+    "read_file", "edit_file", "write_file", "kb_search", "vuln_search",
+})
+# 从 lead 面上拿掉的（都交给工人）：
+#   payload_probe / sensitive_api_probe / interactive_session / oob_session /
+#   sweep_host / fscan_run / lan_sweep / channel_request / relay_http
+def _lead_compact_enabled() -> bool:
+    try:
+        from ..config import settings as _st
+        return bool(getattr(_st, "lead_tool_compact", False))
+    except Exception:
+        return False
 
 
-def mcp_tool_defs(ctx: AgentContext) -> list[dict]:
+def _filter_lead_tools(items):
+    """lead + 合并开关打开时才裁剪；其它角色与默认行为完全不变。"""
+    if not _lead_compact_enabled():
+        return items
+    return [x for x in items if getattr(x, "_ctfagent_name", "") in _LEAD_COMPACT_KEEP]
+
+
+def mcp_tool_map(ctx: AgentContext, *, role: str = "") -> dict:
+    tools = build_ctfagent_tools(ctx, role=role)
+    if (role or "") == "lead":
+        tools = _filter_lead_tools(tools)
+    return {t._ctfagent_name: t for t in tools}
+
+
+def mcp_tool_defs(ctx: AgentContext, *, role: str = "") -> list[dict]:
     return [
         {
             "name": t._ctfagent_name,
             "description": t._ctfagent_description,
             "inputSchema": t._ctfagent_schema,
         }
-        for t in build_ctfagent_tools(ctx)
+        for t in (
+            _filter_lead_tools(build_ctfagent_tools(ctx, role=role))
+            if (role or "") == "lead"
+            else build_ctfagent_tools(ctx, role=role)
+        )
     ]
 
 
 _INTERNAL_STRONG_RE = re.compile(
-    r"ssrf|gopher|跳板|横向|三层|多跳|内网渗透|运维(?:网络|网段)|域渗透|域控|端口扫描|网段|"
+    r"ssrf|gopher|跳板|横向|三层|多跳|多阶段|multi-?stage|内网渗透|运维(?:网络|网段)|域渗透|域控|端口扫描|网段|"
     r"连通性检测|任意\s*url|请求任意|内网主机|内网资产",
     re.I,
 )
@@ -4638,8 +6194,10 @@ def _internal_clue_text(project: dict | dict | None) -> str:
     if isinstance(cfg, str):
         cfg = {}
     parts = [str(cfg.get(k) or "") for k in
-             ("description", "title", "brief", "ctf_name", "highlight", "summary")]
+             ("description", "title", "brief", "ctf_name", "highlight", "summary",
+              "category", "ctf_category", "track")]
     parts.append(str(p.get("name") or ""))
+    parts.append(str(p.get("category") or ""))
     scope = p.get("scope") or {}
     if isinstance(scope, dict):
         for t in scope.get("targets") or []:
@@ -4725,19 +6283,21 @@ def internal_tools_allowed(project: dict | None, objective: str | None = None) -
 
 def tool_names(objective: str | None = None, *, project_cfg: dict | None = None,
                project: dict | None = None) -> list[str]:
-    names = ["run_cmd", "http_request", "add_node", "add_edge", "report_finding",
+    names = ["run_cmd", "http_request", "sensitive_api_probe", "add_node", "add_edge", "report_finding",
              "report_shell", "report_pivot_capability", "propose_intents",
              "resolve_intent", "mark_honeypot", "note",
              # P37-2：读写工作区文件的正规通道，替代 sed 小段读 / heredoc 整份重写
              "read_file", "edit_file", "write_file",
              # P45-5：交互式会话（gdb/nc/ssh 长连接）
-             "interactive_session"]
+             "interactive_session",
+             # 一次性 token OOB；不作为内网扫描/通用 relay 门控
+             "oob_session"]
     # P44：内网工具按局面门控（纯 Web 题不再被诱去扫内网）
     _allow = internal_tools_allowed(project or {"config": project_cfg or {}}, objective)
     if _allow["scan"]:
         names += ["fscan_run", "lan_sweep"]
     if _allow["channel"]:
-        names.append("channel_request")
+        names += ["channel_request", "relay_http"]
     if objective is None or objective_allows_flag(objective):
         names.insert(6, "report_flag")
         # bctf-2026 实测语义：易题/低分/手动 off 把 request_hint 工具整个移除

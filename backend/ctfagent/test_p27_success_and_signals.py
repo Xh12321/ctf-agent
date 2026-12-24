@@ -75,9 +75,10 @@ def test_signals_count_deferred():
 
 
 def test_signals_count_repeat_failures():
-    sig = direction_stall_signals(_intents(fail_family="fingerprint", fails=4))
+    # 2026-12-09 平台实测修正：同族失败阈值 5（4 次属正常变体探索，不算停滞）。
+    sig = direction_stall_signals(_intents(fail_family="fingerprint", fails=5))
     assert sig["repeat_fail"] == "fingerprint"
-    assert sig["max_repeat"] == 4
+    assert sig["max_repeat"] == 5
     assert sig["stalled"] is True
 
 

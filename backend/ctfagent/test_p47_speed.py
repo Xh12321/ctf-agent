@@ -19,16 +19,20 @@ from backend.ctfagent.objective import flag_closure_block  # noqa: E402
 
 
 def test_readonly_detection():
-    assert is_readonly("curl -s http://x/")
-    assert is_readonly("ls -la /tmp")
+    assert not is_readonly("curl -s http://x/")  # 网络 GET 也可能改变目标状态
+    assert is_readonly("pwd")
+    assert is_readonly("cat notes.txt")
+    assert not is_readonly("ls -la /tmp")  # 避免为目录 freshness 引入扫描开销
     assert not is_readonly("echo x > /tmp/a")
     assert not is_readonly("rm -f /tmp/a")
-    assert not is_readonly("curl -X POST -d 'a=1' http://x/")  # 写操作不缓存
+    assert not is_readonly("curl -X POST -d 'a=1' http://x/")
+    assert not is_readonly("python3 -c 'print(1)'")
 
 
-def test_cache_roundtrip():
+def test_cache_roundtrip(tmp_path):
+    (tmp_path / "notes.txt").write_text("ok", encoding="utf-8")
     c = CmdCache()
-    k = cache_key("curl -s http://x/", "/ws")
+    k = cache_key("cat notes.txt", str(tmp_path))
     assert c.get(k) is None
     c.put(k, {"text": "ok"})
     assert c.get(k)["text"] == "ok"

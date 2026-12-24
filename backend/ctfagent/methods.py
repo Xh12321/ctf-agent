@@ -18,7 +18,7 @@ rui 的做法是专门一个研究员角色查库、再把结果**对着靶标�
 ## 存储
 
 `<workspace>/methods.json`（一题一份，原子写）。条目：
-`{title, steps[], poc, verified, quote, source, ts}`
+`{title, applies, steps[], poc, verified, quote, source, ts}`（旧卡没有 applies 时按空串处理）
 """
 from __future__ import annotations
 
@@ -31,13 +31,16 @@ MAX_CARDS = 12
 MAX_STEPS_PER_CARD = 6
 MAX_TITLE = 80
 MAX_STEP = 300
+MAX_APPLIES = 300
 MIN_TITLE = 4
 
 # "具体可执行"的判据：命令 / URL / 参数 / 路径 / k=v 之一。
 _CONCRETE_RE = re.compile(
     r"(?:^|[\s`'\"])(?:curl|wget|python3?|bash|sh|nmap|nc|ncat|ffuf|gobuster|dirsearch|"
     r"sqlmap|hydra|ssh|mysql|psql|redis-cli|openssl|java|jar|perl|ruby|node|php|gdb|"
-    r"objdump|readelf|jadx|frida|mitmproxy|impacket|evil-winrm)\b"
+    r"objdump|readelf|jadx|frida|mitmproxy|impacket|evil-winrm|checksec|r2|radare2|"
+    r"ROPgadget|ropper|sage|tshark|binwalk|steghide|zsteg|foremost|bkcrack|exiftool|"
+    r"pwntools|z3|angr|ghidra|uncompyle6|apktool)\b"
     r"|https?://|\bfile://|\bgopher://|--[a-z][a-z0-9-]{1,}"
     r"|[A-Za-z_][A-Za-z0-9_]{1,}=\S|(?:^|\s)/[A-Za-z0-9_.\-]+/",
     re.I,
@@ -90,21 +93,26 @@ def _as_steps(raw) -> list[str]:
     return [p[:MAX_STEP] for p in parts if p][:MAX_STEPS_PER_CARD]
 
 
-def _poi_exists(poc: str) -> tuple[bool, str]:
-    """PoC 路径必须真的存在（相对仓库根或绝对路径）。"""
+def _poi_exists(poc: str, workspace: str = "") -> tuple[bool, str]:
+    """PoC 路径必须真实存在：工作区相对、仓库相对或绝对路径。"""
     raw = str(poc or "").strip()
     if not raw:
         return True, ""
     try:
         p = Path(raw)
-        if not p.is_absolute():
-            p = Path(__file__).resolve().parents[2] / raw
-        return p.exists(), str(p)
+        candidates = [p] if p.is_absolute() else [
+            Path(workspace) / p if workspace else p,
+            Path(__file__).resolve().parents[2] / p,
+        ]
+        for candidate in candidates:
+            if candidate.exists():
+                return True, str(candidate)
+        return False, str(candidates[0])
     except Exception:
         return False, raw
 
 
-def validate(items, *, quote_blob: str = "") -> tuple[list[dict], list[dict]]:
+def validate(items, *, quote_blob: str = "", workspace: str = "") -> tuple[list[dict], list[dict]]:
     """逐条验收。返回 (accepted, rejected)。rejected 里带 reason，便于回给模型。"""
     accepted: list[dict] = []
     rejected: list[dict] = []
@@ -131,16 +139,21 @@ def validate(items, *, quote_blob: str = "") -> tuple[list[dict], list[dict]]:
             if len(quote) < 12:
                 rejected.append({"title": title, "reason": "标了已核对却没给核对时的原话（quote）"})
                 continue
-            if quote_blob and quote[:200] not in _squash(quote_blob):
+            if not quote_blob:
+                rejected.append({"title": title,
+                                 "reason": "当前无法读取工具输出，不能确认 verified；请重试或改成 verified=false"})
+                continue
+            if quote[:200] not in _squash(quote_blob):
                 rejected.append({"title": title,
                                  "reason": "quote 对不上任何工具返回——按未核对处理，别标 verified"})
                 continue
-        ok_poc, resolved = _poi_exists(str(raw.get("poc") or ""))
+        ok_poc, resolved = _poi_exists(str(raw.get("poc") or ""), workspace)
         if not ok_poc:
             rejected.append({"title": title, "reason": f"PoC 路径不存在：{resolved}"})
             continue
         accepted.append({
             "title": title,
+            "applies": _squash(raw.get("applies") or "")[:MAX_APPLIES],
             "steps": steps,
             "poc": resolved if raw.get("poc") else "",
             "verified": verified,
@@ -153,7 +166,7 @@ def validate(items, *, quote_blob: str = "") -> tuple[list[dict], list[dict]]:
 
 def add(workspace: str, items, *, quote_blob: str = "") -> dict:
     """验收 + 去重 + 落盘。返回 {accepted:[...], rejected:[{title,reason}], existing:[...]}。"""
-    accepted, rejected = validate(items, quote_blob=quote_blob)
+    accepted, rejected = validate(items, quote_blob=quote_blob, workspace=workspace)
     cur = load(workspace)
     seen = {_norm_title(c.get("title")) for c in cur}
     added: list[dict] = []
@@ -186,6 +199,9 @@ def render(workspace: str, *, limit: int = 5, max_chars: int = 1200) -> str:
     for c in cards:
         mark = "已核对" if c.get("verified") else "未核对"
         lines.append(f"· {c.get('title')}  [{mark}]")
+        applies = _squash(c.get("applies") or "")[:MAX_APPLIES]
+        if applies:
+            lines.append(f"  依据/前提：{applies}")
         for s in (c.get("steps") or [])[:3]:
             lines.append(f"  - {s}")
         if c.get("poc"):

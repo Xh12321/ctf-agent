@@ -592,7 +592,7 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
 
     ("ROP：需要 gadget 扫描与链构造",
      "tools/rop.py",
-     "python3 {T}/tools/rop.py {BIN}",
+     "python3 {T}/tools/rop.py scan {BIN}",
      "只扫可执行段；gadget/GOT 偏移与字面量强制分离"),
 
     ("要观测运行中进程的内存/状态",
@@ -700,7 +700,7 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/board.py --selftest",
      "分值 × 时间 × 熔断合流成一条「接下来做哪题」的决策"),
 
-    ("想复盘本局量化画像（分数区间耗时/�����������������通关损失/浪费率）",
+    ("想复盘本局量化画像（分数区间耗时/停滞耗时/通关损失/浪费率）",
      "tools/metrics.py",
      "python3 {T}/tools/metrics.py {V}",
      "事件 CSV → 战役量化画像 + 自动诊断；复盘先看这个"),
@@ -949,6 +949,77 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "按工具判据抓关键行（open 端口/2xx 命中/flag/报错）+ 原始落盘；"
      "run_cmd 与 http_request 已自动走这条路，手工处理的场景才需要直接调"),
 
+    # ---- 二进制/逆向/pwn（2026-12-12 审计核验补强：这条路原来几乎为零）----
+    ("拿到 ELF/可执行附件，不知道保护怎么开（PIE/NX/Canary/RELRO）",
+     "tools/pwnkit.py",
+     "python3 {T}/tools/pwnkit.py info <file>",
+     "先看保护再决定路线：PIE 关→可直接 ROP；NX 关→栈上 shellcode；Canary 有→先找泄漏点；Full RELRO→别打 GOT"),
+
+    ("NX 开、PIE 关、有溢出点，需要 ret2libc / 直达 ROP",
+     "tools/pwnkit.py",
+     "python3 {T}/tools/pwnkit.py rop <file> --grep pop,rdi",
+     "`info` 说 PIE 关就优先静态 gadget；ret2libc 需要 pop rdi; ret + puts/read 泄漏，再算 libc 基址"),
+
+    ("有栈溢出但保护全开，需要泄漏或绕过 Canary",
+     "tools/pwnkit.py",
+     "python3 {T}/tools/pwnkit.py rop <file> --grep leave",
+     "无泄漏点时改打 .bss 覆写 / __stack_chk_fail GOT / 格式化串读栈，别硬刚 Canary"),
+
+    ("疑似格式化字符串（输入被拼进 printf 家族），需要定位偏移",
+     "tools/pwnkit.py",
+     "python3 {T}/tools/pwnkit.py fmt <file> --count 30",
+     "本地喂 `%N$p` 序列扫偏移；命中后 `%N$n` 定点写。先把「能读」证明出来再写"),
+
+    ("给了 libc.so.6 / 需要认 libc 版本并拿 system、/bin/sh 偏移",
+     "tools/pwnkit.py",
+     "python3 {T}/tools/pwnkit.py libc <libc.so.6>",
+     "版本串 + 符号低 3 位可直接去 libc-database 反查；leak 低 12 位比对即可定位版本"),
+
+    ("程序有 seccomp，execve 被禁，只剩 open/read/write",
+     "tools/pwnkit.py",
+     "python3 {T}/tools/pwnkit.py seccomp <file>",
+     "seccomp 有 ORW 就**直接给 ORW shellcode**，别去试 execve 浪费时间"),
+
+    ("需要一段 orw / execve shellcode 但不想手写字节",
+     "tools/pwnkit.py",
+     "python3 {T}/tools/pwnkit.py shell --type orw --arch amd64",
+     "pwntools asm 生成；orw 版直接读 /flag；拿到 `info` 的架构后按 amd64/i386 选"),
+
+    ("交互式/菜单式 pwn（有菜单、要按流程走），先摸清入口",
+     "tools/pwnkit.py",
+     "python3 {T}/tools/pwnkit.py menu <file>",
+     "strings 抓菜单/输入提示，确定流程再写 pwntools 交互；别盲改 payload 猜协议"),
+
+    ("附件是 .NET / APK / 固件，先要看清结构而不是硬逆",
+     "tools/binleak.py",
+     "python3 {T}/tools/binleak.py --file <file>",
+     "dnfile/dncil 读元数据、apktool 拆 APK、binwalk 看固件段；先列结构再定位校验点"),
+
+    ("二进制里有可疑常量/加密（TEA delta、S 盒、CRC 表），可能是自写校验",
+     "tools/binsecrets/binsecrets.py",
+     "python3 {T}/tools/binsecrets/binsecrets.py fp <file>",
+     "算法常量指纹（TEA/XTEA/djb2/FNV/CRC32/MD5/SHA/AES/SM4）一键识别，别手猜"),
+
+    ("二进制里有藏密（单字节 XOR / 短密钥），要找明文",
+     "tools/binsecrets/binsecrets.py",
+     "python3 {T}/tools/binsecrets/binsecrets.py xor <file>",
+     "全 256 键扫 + 自动切除填充，按敏感/leet 形态前置排序"),
+
+    ("逆向题拿到一段汇编/字节码，需要反汇编看逻辑",
+     "tools/deskb.py",
+     "python3 {T}/tools/deskb.py doc 逆向",
+     "先用 capstone/objdump 拿反汇编；控制流复杂再上 z3 约束求解（容器已有）"),
+
+    ("题目给了多架构 libc / 需要交叉调试（ARM/MIPS 固件）",
+     "tools/pwnkit.py",
+     "python3 {T}/tools/pwnkit.py info <firmware-binary>",
+     "qemu-user-static + gdb-multiarch 已在镜像里；先 `info` 认架构再选 qemu 参数"),
+
+    ("需要符号执行/约束求解才有解（迷宫、校验、VM 题）",
+     "tools/deskb.py",
+     "python3 {T}/tools/deskb.py doc CTF实战配方",
+     "z3 已在 venv（`import z3`）；把校验逻辑翻成约束，别暴力枚举"),
+
 )
 
 _USAGE = """能力索引（**按你看到的形状匹配**，不要按题名/题号匹配）：
@@ -1066,6 +1137,18 @@ _SUBST = {
 }
 
 
+def _portable_cmd(cmd: str) -> str:
+    """把命令模板里的仓库根占位保持为 {T}，其余占位符渲染成示意值。
+
+    静态文档（tools/CAPABILITIES.md）会被复制进镜像，仓库根在镜像里是
+    /opt/ctf-agent；写死构建机路径会让模型照抄失败。
+    """
+    try:
+        return cmd.format(T="{T}", **_SUBST)
+    except Exception:
+        return cmd
+
+
 def render_cmd(cmd: str, root: Path) -> str:
     """把 {T} 换成仓库根、其余占位符换成示意值。{7*7} 这类字面量已用 {{}} 转义。"""
     return cmd.format(T=root, **_SUBST)
@@ -1082,23 +1165,19 @@ def capability_index(
     """渲染进系统提示的两级能力索引。
 
     - **前 `full_forms` 条**给完整可复制命令（含判据），覆盖最高频/最易错的形状；
-    - **其余全部**给紧凑形式「形状 → 工具路径」，保证 236 条路由**一条都不丢**，
-      模型看到形状就知道该调哪个工具，再按提示拼参数。
-
-    2026-11-09 复盘：路由从 51 条扩到 144 条后，若仍按 limit 截断，后来补的 96 条
-    依然进不了模型视野 —— 那等于白补。所以默认把 `limit` 设成全量。
+    - **无 focus 时其余全部**给紧凑形式「形状 → 工具路径」，保证路由一条都不丢；
+    - **有 focus 时 `limit` 是总路由条数硬上限**，完整命令与紧凑项共享同一预算，
+      未列出的路由通过 semroute/deskb 按需检索，不能再追加一遍全量索引。
 
     `des_domain`：非空时只追加该域的 deskb 技法卡（CTF 已知题型时压体积）。
     注意：默认（des_domain 为空）**不注入 deskb 卡片**——233 条会撑破 16KB 预算
     （实测 18301 字符）。CTF 题按题型注入单域（+1038~1427 字符）即可；
     未给题型时，模型仍可通过 `tools/deskb.py` 自行检索（索引末尾有指引）。
 
-    `focus`（2026-11-17 性能改造）：当前局面的观察文本（应答特征/端口/指纹/
-    报错原文）。非空时用 FTS5 宽召回（`tools/semroute.py`）把**与当前局面
-    最相关的 N 条**排到前面给完整命令，其余仍按紧凑形式保留。
-    动机：索引曾独占系统提示 50.7%（12514 字符 ≈ 6200 tokens）且每轮重发，
-    但单轮真正用得上的只有 3~5 条。按局面召回既保住可发现性，又把常驻
-    体积压下来。召回失败时退回原行为（不能因为检索挂了就丢掉能力）。
+    `focus`：当前局面的观察文本（应答特征/端口/指纹/报错原文）。非空时把
+    与当前局面最相关的 N 条排到前面，且完整命令加紧凑项总数不超过 `limit`；
+    `limit<=0` 表示不限制。检索不可用时保留稳定顺序，但仍遵守同一预算，
+    避免检索故障触发“小索引 + 全量索引”的重复注入。
     """
     root = _repo_root(repo_root)
     if des_domain:
@@ -1119,9 +1198,14 @@ def capability_index(
     if not rows:
         return ""
     ranked = _focus_rank(rows, focus)
-    head_n = max(0, min(full_forms, len(ranked)))
-    lines = [_USAGE.rstrip()]
     focused = bool(str(focus or "").strip())
+    if focused and limit and int(limit) > 0:
+        row_budget = min(int(limit), len(ranked))
+    else:
+        # 无 focus 永远全量；有 focus 且 limit<=0 也表示不限制。
+        row_budget = len(ranked)
+    head_n = max(0, min(full_forms, row_budget))
+    lines = [_USAGE.rstrip()]
     if focused:
         lines.append(
             "\n（索引已按当前局面排序：最相关的在前。"
@@ -1158,10 +1242,11 @@ def capability_index(
     # 策略：域卡片最多占一半预算（另一半留给通用路由），
     # 避免"钉在前面"把通用路由全挤掉 —— 通用路由才是跨题面的主力。
     if focused:
-        budget = max(0, int(limit) - head_n) if limit and limit > 0 else 24
+        budget = max(0, row_budget - head_n)
         pinned = [r for r in rest if r[1].endswith("deskb.py")]
         keep_rest = [r for r in rest if not r[1].endswith("deskb.py")]
-        pin_budget = max(1, budget // 2) if pinned else 0
+        # 域卡片最多占其余预算的一半，但绝不能用 max(1, ...) 突破硬上限。
+        pin_budget = min(len(pinned), budget // 2)
         pinned = pinned[:pin_budget]
         keep_rest = keep_rest[: max(0, budget - len(pinned))]
         rest = pinned + keep_rest
@@ -1239,8 +1324,11 @@ def markdown_catalog(repo_root: str | None = None) -> str:
         "| 看到的形状 | 命令 | 为什么/判据 |",
         "|---|---|---|",
     ]
+    # C-10：静态文档不能写死构建机的绝对路径。镜像里仓库根是 /opt/ctf-agent，
+    # 写死 /home/kali/... 会让模型照抄不存在的路径。统一用 {T} 占位，
+    # 运行时由 capability_index() 按实际 REPO_ROOT 渲染。
     for shape, rel, cmd, why in rows:
-        out.append(f"| {shape} | `{render_cmd(cmd, root)}` | {why} |")
+        out.append(f"| {shape} | `{_portable_cmd(cmd)}` | {why} |")
 
     covered = {rel for _, rel, _, _ in ROUTES}
     tools_dir = root / "tools"

@@ -7,6 +7,7 @@
 - loot 战利品台账（运行内凭据复用）。
 """
 from __future__ import annotations
+from backend.ctfagent._testdata import require_deskb, require_kb_writeups, require_vuln_kb, require_wordlists
 
 import importlib.util
 import json
@@ -211,6 +212,7 @@ class LootToolTests(unittest.TestCase):
                              len([l for l in wl.read_text(encoding="utf-8").splitlines() if l]))
 
     def test_vocabulary_layer_stays_untracked(self):
+        require_wordlists()
         # 词汇层/台账永不入库:gitignore 纪律
         gi = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("tools/wordlists/harvest.txt", gi)

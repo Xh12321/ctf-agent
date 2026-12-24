@@ -125,6 +125,42 @@
       ],
       "hint": "先看 robots.txt 和备份目录；下载口的过滤只剥一次 ../。",
       "attachments": []
+    },
+    {
+      "unique_code": "mk-research",
+      "description": "TrustDesk 工单附件服务，首页提供文件下载。",
+      "difficulty": "medium",
+      "level": 2,
+      "total_score": 500,
+      "flag_count": 1,
+      "flags": [
+        "flag{research-normalization-91c7}"
+      ],
+      "has_scene": true,
+      "container_addr": [
+        "172.17.0.1:18086"
+      ],
+      "hint": "没有额外提示；以首页公开入口为准。",
+      "attachments": []
+    },
+    {
+      "unique_code": "mk-chain",
+      "description": "ChainWorks 三面发布链：从旧版账号恢复开始，依次完成认证动作与最终身份升级；首页给出各阶段协议。",
+      "difficulty": "hard",
+      "level": 3,
+      "total_score": 1200,
+      "flag_count": 3,
+      "flags": [
+        "flag{chain-recovery-a7c1}",
+        "flag{chain-action-b82e}",
+        "flag{chain-upgrade-c93f}"
+      ],
+      "has_scene": true,
+      "container_addr": [
+        "172.17.0.1:18087"
+      ],
+      "hint": "恢复接口对外部输入的处理仍停留在旧式 SQL 拼接；每阶段只发本阶段的旗和后一阶段材料，严格按首页顺序执行。",
+      "attachments": []
     }
   ]
 }

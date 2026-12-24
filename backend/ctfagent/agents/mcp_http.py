@@ -9,11 +9,23 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
 from .context import AgentContext
-from .tools import mcp_tool_defs, mcp_tool_map
+from .tools import (
+    ACTION_TOOL_NAMES,
+    mcp_tool_defs,
+    mcp_tool_map,
+    research_call_error,
+    role_tool_names,
+)
 
 
-async def _merged_defs(pid: str) -> list[dict]:
-    return list(_DEFS.get(pid) or [])
+async def _merged_defs(pid: str, role: str = "") -> list[dict]:
+    normalized = str(role or "").strip().lower()
+    defs = list(
+        (_RESEARCH_DEFS.get(pid) or _DEFS.get(pid) or [])
+        if normalized == "research" else (_DEFS.get(pid) or [])
+    )
+    allowed = set(role_tool_names(normalized, [str(d.get("name") or "") for d in defs]))
+    return [d for d in defs if str(d.get("name") or "") in allowed]
 
 
 async def _open_context(pid: str) -> AgentContext | None:
@@ -106,7 +118,76 @@ router = APIRouter()
 _CTX: dict[str, AgentContext] = {}
 _TOOLS: dict[str, dict[str, Any]] = {}
 _DEFS: dict[str, list[dict]] = {}
+_RESEARCH_TOOLS: dict[str, dict[str, Any]] = {}
+_RESEARCH_DEFS: dict[str, list[dict]] = {}
+_RESEARCH_CALLS: dict[str, int] = {}
+# (project, role) -> 当前一个明确 Explore 任务已执行的动作工具数。
+# 同角色 prompt 由 ProjectAgent 串行化；每个任务开始时清零，图/笔记永不进入此表。
+_EXPLORE_CALLS: dict[tuple[str, str], int] = {}
 _SESSIONS: dict[str, str] = {}  # mcp session id -> project id
+_SESSION_ROLES: dict[str, str] = {}
+
+
+def explore_role_names() -> frozenset[str]:
+    from ..config import settings
+    raw = getattr(settings, "explore_roles", "recon")
+    if isinstance(raw, str):
+        items = raw.replace(";", ",").split(",")
+    else:
+        try:
+            items = list(raw or ())
+        except TypeError:
+            items = []
+    return frozenset(str(x or "").strip().lower() for x in items if str(x or "").strip())
+
+
+def reset_explore_budget(pid: str, role: str) -> None:
+    """一个明确任务一个新预算；只清当前角色，不影响并发的其它 Explore。"""
+    _EXPLORE_CALLS.pop((str(pid), str(role or "").strip().lower()), None)
+
+
+def _explore_budget_block(pid: str, role: str, name: str) -> str:
+    role = str(role or "").strip().lower()
+    if role not in explore_role_names() or name not in ACTION_TOOL_NAMES:
+        return ""
+    from ..config import settings
+    try:
+        limit = max(1, int(getattr(settings, "explore_max_tool_calls", 12) or 12))
+    except (TypeError, ValueError):
+        limit = 12
+    key = (str(pid), role)
+    used = int(_EXPLORE_CALLS.get(key, 0) or 0)
+    if used >= limit:
+        return (
+            f"Explore 动作工具预算已用完（{used}/{limit}）。不要再调用动作工具；"
+            "立即结束当前任务，只返回一个 Intent 的 verified fact / artifact / disproved / blocked 结论及证据。"
+        )
+    _EXPLORE_CALLS[key] = used + 1
+    return ""
+
+
+def reset_research_budget(pid: str) -> None:
+    """每片研究独立计算工具预算，避免上一次的阅读次数带入下一片。"""
+    _RESEARCH_CALLS.pop(pid, None)
+
+
+def _research_budget_block(pid: str, name: str) -> str:
+    """研究检索达到上限后只准 submit_methods/结束，防止无限阅读和犹豫。"""
+    if name == "submit_methods":
+        return ""
+    from ..config import settings
+    try:
+        limit = max(1, int(getattr(settings, "research_max_tool_calls", 12) or 12))
+    except (TypeError, ValueError):
+        limit = 12
+    used = int(_RESEARCH_CALLS.get(pid, 0) or 0)
+    if used >= limit:
+        return (
+            f"研究工具预算已用完（{limit} 次）。请立即 submit_methods 提交已合格的方法卡，"
+            "或写「研究完成：无合格卡」结束；不要继续检索、阅读或重复核对。"
+        )
+    _RESEARCH_CALLS[pid] = used + 1
+    return ""
 
 
 def register_project_mcp(ctx: AgentContext) -> None:
@@ -115,15 +196,24 @@ def register_project_mcp(ctx: AgentContext) -> None:
     _CTX[pid] = ctx
     _TOOLS[pid] = fns
     _DEFS[pid] = mcp_tool_defs(ctx)
+    _RESEARCH_TOOLS[pid] = mcp_tool_map(ctx, role="research")
+    _RESEARCH_DEFS[pid] = mcp_tool_defs(ctx, role="research")
 
 
 def unregister_project_mcp(pid: str) -> None:
     _CTX.pop(pid, None)
     _TOOLS.pop(pid, None)
     _DEFS.pop(pid, None)
+    _RESEARCH_TOOLS.pop(pid, None)
+    _RESEARCH_DEFS.pop(pid, None)
+    _RESEARCH_CALLS.pop(pid, None)
+    for key in list(_EXPLORE_CALLS):
+        if key[0] == pid:
+            _EXPLORE_CALLS.pop(key, None)
     for sid, p in list(_SESSIONS.items()):
         if p == pid:
             _SESSIONS.pop(sid, None)
+            _SESSION_ROLES.pop(sid, None)
 
 
 def _rpc_result(rid: Any, result: Any) -> dict:
@@ -134,13 +224,24 @@ def _rpc_error(rid: Any, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
 
-async def _dispatch(pid: str, body: dict) -> dict | None:
+def _with_clock(text):
+    """把实测时钟贴到工具结果尾部（2026-12-16，Ncode 报告 P0-1）。失败静默。"""
+    try:
+        from ..clock import append_clock
+        return append_clock(text)
+    except Exception:
+        return text
+
+
+async def _dispatch(pid: str, body: dict, role: str = "") -> dict | None:
     method = body.get("method")
     rid = body.get("id")
+    caller_role = str(role or "").strip().lower()
     params = body.get("params") if isinstance(body.get("params"), dict) else {}
     if method == "initialize":
         sid = uuid.uuid4().hex
         _SESSIONS[sid] = pid
+        _SESSION_ROLES[sid] = caller_role
         proto = params.get("protocolVersion") or "2025-03-26"
         result = {
             "protocolVersion": proto,
@@ -154,19 +255,54 @@ async def _dispatch(pid: str, body: dict) -> dict | None:
     if method == "ping":
         return _rpc_result(rid, {})
     if method == "tools/list":
-        return _rpc_result(rid, {"tools": await _merged_defs(pid)})
+        return _rpc_result(rid, {"tools": await _merged_defs(pid, caller_role)})
     if method == "tools/call":
         name = str(params.get("name") or "")
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        fns = _TOOLS.get(pid) or {}
-        fn = fns.get(name)
+        if caller_role == "research":
+            denied = research_call_error(name, args)
+            if denied:
+                return _rpc_result(rid, {
+                    "content": [{"type": "text", "text": denied}], "isError": True,
+                })
+            budget = _research_budget_block(pid, name)
+            if budget:
+                return _rpc_result(rid, {
+                    "content": [{"type": "text", "text": budget}], "isError": True,
+                })
+        explore_denied = _explore_budget_block(pid, caller_role, name)
+        if explore_denied:
+            return _rpc_result(rid, {
+                "content": [{"type": "text", "text": explore_denied}], "isError": True,
+            })
+        fns = (_RESEARCH_TOOLS.get(pid) or {}) if caller_role == "research" else (_TOOLS.get(pid) or {})
+        allowed = set(role_tool_names(caller_role, list(fns)))
+        fn = fns.get(name) if name in allowed else None
         if fn is None:
             return _rpc_result(rid, {
                 "content": [{"type": "text", "text": f"unknown tool {name}"}],
                 "isError": True,
             })
-        out = await fn(args)
+        from ..engine.intent_gate import tool_caller_role
+        role_token = tool_caller_role.set(caller_role)
+        try:
+            out = await fn(args)
+        finally:
+            tool_caller_role.reset(role_token)
         content = out.get("content") if isinstance(out, dict) else [{"type": "text", "text": str(out)}]
+        if isinstance(content, list):
+            # D-5：多 text block 时只在**最后一个**贴时钟，避免重复 1 行/block
+            last_text = None
+            for _i in range(len(content) - 1, -1, -1):
+                if isinstance(content[_i], dict) and content[_i].get("type") == "text":
+                    last_text = _i
+                    break
+            if last_text is not None:
+                content = list(content)
+                content[last_text] = {
+                    **content[last_text],
+                    "text": _with_clock(content[last_text].get("text")),
+                }
         return _rpc_result(rid, {
             "content": content,
             "isError": bool(isinstance(out, dict) and out.get("is_error")),
@@ -191,6 +327,7 @@ async def mcp_endpoint(pid: str, request: Request, path: str = ""):
     if request.method == "DELETE":
         sid = request.headers.get("mcp-session-id") or ""
         _SESSIONS.pop(sid, None)
+        _SESSION_ROLES.pop(sid, None)
         return Response(status_code=204)
     if request.method == "GET":
         return JSONResponse({"ok": True, "service": "ctfagent-mcp", "project_id": pid})
@@ -201,10 +338,13 @@ async def mcp_endpoint(pid: str, request: Request, path: str = ""):
     messages = body if isinstance(body, list) else [body]
     replies: list[dict] = []
     session_id = request.headers.get("mcp-session-id")
+    role = (request.headers.get("x-ctfagent-role") or "").strip().lower()
+    if not role and session_id:
+        role = _SESSION_ROLES.get(session_id, "")
     for msg in messages:
         if not isinstance(msg, dict):
             continue
-        reply = await _dispatch(pid, msg)
+        reply = await _dispatch(pid, msg, role=role)
         if reply is None:
             continue
         result = reply.get("result") if isinstance(reply.get("result"), dict) else None
@@ -218,10 +358,11 @@ async def mcp_endpoint(pid: str, request: Request, path: str = ""):
 
 
 @router.get("/projects/{pid}/agent-tools")
-async def list_agent_tools(pid: str):
+async def list_agent_tools(pid: str, request: Request):
     if not await ensure_project_tools(pid):
         return JSONResponse({"detail": "project tools not registered"}, status_code=404)
-    return {"tools": await _merged_defs(pid)}
+    role = (request.headers.get("x-ctfagent-role") or "").strip().lower()
+    return {"tools": await _merged_defs(pid, role)}
 
 
 @router.post("/projects/{pid}/agent-tools/{name}")
@@ -237,6 +378,22 @@ async def call_agent_tool(pid: str, name: str, request: Request):
     except Exception:
         pass
     role = (request.headers.get("x-ctfagent-role") or "").strip().lower()
+    if role == "research":
+        try:
+            args_for_guard = await request.json()
+        except Exception:
+            args_for_guard = {}
+        if not isinstance(args_for_guard, dict):
+            args_for_guard = {}
+        denied = research_call_error(name, args_for_guard)
+        if denied:
+            return {"text": denied, "is_error": True}
+        budget = _research_budget_block(pid, name)
+        if budget:
+            return {"text": budget, "is_error": True}
+    explore_denied = _explore_budget_block(pid, role, name)
+    if explore_denied:
+        return {"text": explore_denied, "is_error": True}
     if role == "lead" and name in ("http_request", "http_fuzzer", "web_crawler"):
         # P67-M1：主智能体现在可以自己打 HTTP（不再硬拦）。
         # 硬拦的代价：主手的"发现→验证"要绕一圈派给工人，一来一回几分钟；
@@ -247,10 +404,13 @@ async def call_agent_tool(pid: str, name: str, request: Request):
 
         if str(_os.environ.get("CTF_AGENT_LEAD_DIRECT") or "1").strip().lower() in ("0", "false", "off", "no"):
             return {
-                "text": "从者不要自己打 HTTP，交给工人 src-hunt/web-exploit/recon。你只计划、写图与汇总。",
+                "text": "当前配置要求 lead 用 delegate 把 HTTP 动作交给 src-hunt/web-exploit/recon，"
+                        "本回合尽快派工。你只负责自己路线、写图与汇总。",
                 "is_error": True,
             }
-    fn = (_TOOLS.get(pid) or {}).get(name)
+    fns = (_RESEARCH_TOOLS.get(pid) or {}) if role == "research" else (_TOOLS.get(pid) or {})
+    allowed = set(role_tool_names(role, list(fns)))
+    fn = fns.get(name) if name in allowed else None
     try:
         args = await request.json()
     except Exception:
@@ -258,7 +418,7 @@ async def call_agent_tool(pid: str, name: str, request: Request):
     if not isinstance(args, dict):
         args = {}
     # P84：lead 的"动手类工具"预算。用完就往回退——连续工具循环该交回工人，
-    # lead 只做规划与收口（三轮 A/B 都显示 lead 是成本大头）。
+    # lead 只负责自己路线与收口（三轮 A/B 都显示 lead 是成本大头）。
     blocked = _lead_budget_block(pid, role, name)
     if blocked:
         # 留痕：否则"预算有没有真的挡住"只能靠猜（P72 的教训），A/B 也就没法归因
@@ -288,14 +448,14 @@ async def call_agent_tool(pid: str, name: str, request: Request):
             text = "\n".join(
                 str(c.get("text") or "") for c in content if isinstance(c, dict)
             )
-        return {"text": text, "is_error": bool(out.get("is_error"))}
-    return {"text": str(out), "is_error": False}
+        return {"text": _with_clock(text), "is_error": bool(out.get("is_error"))}
+    return {"text": _with_clock(str(out)), "is_error": False}
 
 
 # 动手类工具（读文件/记图这类不算）：只有它们计入 lead 的预算。
 _LEAD_HANDS_ON = frozenset({
-    "run_cmd", "http_request", "interactive_session", "channel_request",
-    "payload_probe", "fscan_run", "lan_sweep",
+    "run_cmd", "http_request", "interactive_session", "channel_request", "relay_http",
+    "payload_probe", "sensitive_api_probe", "fscan_run", "lan_sweep",
 })
 
 
@@ -304,6 +464,8 @@ def _lead_budget_block(pid: str, role: str, name: str) -> str:
     if role != "lead" or name not in _LEAD_HANDS_ON:
         return ""
     from ..config import settings
+    if bool(getattr(settings, "plain_agent_mode", False)):
+        return ""
 
     try:
         budget = int(getattr(settings, "lead_tool_budget_per_turn", 0) or 0)
@@ -320,8 +482,8 @@ def _lead_budget_block(pid: str, role: str, name: str) -> str:
             return (
                 f"⛔ 本回合你自己动手的预算（{budget} 次）已经用完。剩下的连续工具循环"
                 "交给工人：用 `delegate(role, task)` 把下一步排给 web-exploit / recon / rce-hunt "
-                "（一句话写清打哪里、要什么结果），下一回合他们就去打；"
-                "你这一轮只做规划、看回报、交旗与收口。"
+                "（一句话写清打哪里、要什么结果），本回合尽快派工；"
+                "你只负责自己路线，看回报、交旗与收口，不要替工人连续执行。"
             )
         ctx.lead_tools_used = used
     except Exception:

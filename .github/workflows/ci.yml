@@ -1,0 +1,54 @@
+name: ci
+
+# 2026-12-12 审计建议：机制层新增的 150+ 条测试是这轮最大的资产，
+# 但目前没有任何东西保证它不被下一次改动碰坏。这里做三件最轻的事：
+#   1) ruff 只查"会炸"的三类（F821 未定义名 / F811 重复定义 / E9 语法级）
+#   2) 跑后端测试（跳过依赖大数据包的用例）
+#   3) 注入块字数上限（防止哪天有人加第 12 段把指令顶爆）
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装最小依赖（只跑测试）
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-asyncio ruff
+          if [ -f backend/requirements.txt ]; then pip install -r backend/requirements.txt; fi
+
+      - name: ruff（F821 / F811 / E9）
+        run: ruff check --select F821,F811,E9 backend/ctfagent scripts
+
+      - name: 后端测试（跳过需要大体积数据包的用例）
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          pytest backend/ctfagent -q \
+            --ignore=backend/ctfagent/agents/test_bctf_convergence.py \
+            --ignore=backend/ctfagent/agents/test_capability_discovery.py \
+            --ignore=backend/ctfagent/agents/test_toolkit_cloud.py \
+            --ignore=backend/ctfagent/agents/test_tsecbench_p5.py \
+            --ignore=backend/ctfagent/memory/test_campaign_reflex.py \
+            --ignore=backend/ctfagent/test_p23_capability_fixes.py \
+            --ignore=backend/ctfagent/test_p29_skill_refs.py \
+            --ignore=backend/ctfagent/test_p69_kb.py \
+            --ignore=backend/ctfagent/test_p76_vuln.py \
+            --ignore=backend/ctfagent/test_p86_knowledge.py \
+            --ignore=backend/ctfagent/test_process_reaper.py
+
+      - name: 注入块字数上限
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: pytest backend/ctfagent/test_injection_budget.py -q

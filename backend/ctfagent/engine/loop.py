@@ -6,10 +6,20 @@
 from __future__ import annotations
 
 import asyncio
+# 2026-12-10 审计复核：本模块有 6 处裸用 json/re 但从未顶层导入（ruff F821 10 条里占 8 条），
+# 全部被 try/except 吞掉，导致：空转检测瞎、研究进展恒为空、**两个「flag 已出现但未交」的
+# 催交提示从来没生效过**。顶层导入一次。
+import json
+import re
 import time
 import traceback
 
 from ..config import settings
+
+try:
+    from ..mechanisms import describe as _mech_describe
+except Exception:  # pragma: no cover
+    _mech_describe = None
 from ..db import db, new_id, now, _dumps
 from ..events import emit
 from ..graph import store as gstore
@@ -23,13 +33,27 @@ from ..graph.hypothesize import (
 from ..graph.model import NodeIn
 from ..memory import store as memory
 from ..projects import build_scope, get_project, update_config, update_status
+from .. import retry as retry_policy
+from ..wrapup import (
+    WRAP_SECONDS,
+    begin_wrap,
+    finish_wrap,
+    should_finish_wrap,
+    wrap_event,
+    wrap_remaining,
+    wrap_tool_allowed,
+)
 from ..project_status import (
-    ctf_pass_index,
+    ENVIRONMENT_BLOCKED_REASON,
+    environment_closure_decision,
     final_project_status,
     format_duration_zh,
     hunt_hard_stop_info,
     hunt_max_turns,
     hunt_runtime_hard_stop_sec,
+    pass_has_room_for_turn,
+    pass_state_overrides_hunt_reset,
+    resolve_pass_state,
     uses_ctf_hunt_clocks,
 )
 from .escalation import (
@@ -42,7 +66,6 @@ from .hunt_clock import (
     graph_idle_plans_due,
     hunt_should_reset,
     note_graph_idle_plans,
-    parse_hunt,
     reconstruct_hunt,
     fill_hunt_from_last_run,
     resume_completed_turn,
@@ -59,6 +82,7 @@ from .hunt_clock import (
 )
 from .hunt_resume import cancel_project_status, forget_resume, remember_resume
 from .scheduler import RunManager
+from .critic import CriticBackground as _CriticBackground
 from .supervise import (
     LoopSupervisor,
     chain_next_tactics,
@@ -68,6 +92,70 @@ from .supervise import (
     should_consult_after_exec_fault,
     verified_finding_categories,
 )
+
+
+# 与 agents.tools 保持同一线路标识：熔断只收官，不代表达成目标。
+WRONG_FLAG_CAP_STOP_REASON = "wrong_flag_cap"
+TURN_CLEANUP_STOP_REASON = "turn_cleanup_failed"
+
+
+class TurnCleanupError(RuntimeError):
+    """旧回合或其子任务无法终结；不得进入下一轮复用同一上下文/会话。"""
+
+
+STALL_CHECKPOINT_SEC = 900.0
+
+
+def stall_checkpoint_decision(
+    *,
+    now_ts: float,
+    last_progress_at: float,
+    pass_n: int,
+    evidence_revision: int,
+    checkpoint_pass_n: int = 0,
+    checkpoint_evidence_revision: int = -1,
+    threshold_sec: float = STALL_CHECKPOINT_SEC,
+) -> dict | None:
+    """返回本回合应发的检查点事件；纯决策，不停止循环、不修改预算。
+
+    同一遍、同一证据版本至多提示一次。证据推进会改变 revision，换遍会改变
+    pass_n，两者都会重新开放一次评估；调用方持久化返回事件所用的一对标记，
+    因而同遍重启不会重发已经发送的检查点。
+    """
+    try:
+        now_value = float(now_ts)
+        progress_at = max(0.0, float(last_progress_at or 0))
+        current_pass = max(1, int(pass_n or 1))
+        revision = max(0, int(evidence_revision or 0))
+        prompted_pass = max(0, int(checkpoint_pass_n or 0))
+        prompted_revision = int(checkpoint_evidence_revision)
+        threshold = max(0.0, float(threshold_sec))
+    except (TypeError, ValueError):
+        return None
+    stalled_sec = max(0.0, now_value - progress_at)
+    if stalled_sec < threshold:
+        return None
+    if current_pass == prompted_pass and revision == prompted_revision:
+        return None
+    return {
+        "pass_n": current_pass,
+        "stalled_sec": round(stalled_sec, 3),
+        "last_progress_at": progress_at,
+        "evidence_revision": revision,
+    }
+
+
+def _stall_checkpoint_lead_note(event: dict) -> str:
+    """只注入 lead 的一次性纠偏；不是停止、换遍或加时指令。"""
+    return (
+        f"【遍内无进展检查点｜第 {event['pass_n']} 遍｜"
+        f"已连续 {event['stalled_sec']:.0f} 秒未推进证据】\n"
+        "这是检查点，不是停止信号；不得因此提前结束 20/40/60 分钟预算，"
+        "也不得给第三遍自动加时。\n"
+        "1. 先检查工具结果、黑板与台账是否已有尚未吸收的新证据；有则先核实并落图。\n"
+        "2. 结束同族重复：不要只换参数、路径或 payload 重试已有否定证据的打法。\n"
+        "3. 考虑请求低成本提示，或让位给不同角度的副手/御主；选择最小可证伪动作。"
+    )
 
 
 def model_name(model: str | None) -> str:
@@ -88,7 +176,7 @@ async def _try_escalate_on_stall(
     返回新模型名；**升级不了返回 None**（交回原判定，走暂停 run）。
 
     关键细节（2026-11-18）：
-    - 升级后**重开会话**（`begin_fresh_session`），让新模型从当前攻击图
+    - 升级后**重开会话**（`restart_hunt_sessions`），让新模型从当前攻击图
       接手，而不是带着旧模型的失败历史（新模型若继承旧上下文，
       会重复旧模型的思路 —— 那正是我们要避免的）；
     - 重开会话会 abort 当前 Pi 进程池，因此必须在**轮次边界**调用，
@@ -106,34 +194,15 @@ async def _try_escalate_on_stall(
         return None
     if not new_model:
         return None
-    # 重开会话：新模型从当前攻击图接手（上下文由图 + 台账承载，不继承旧历史）
+    # 新模型从当前攻击图接手；必须真正关闭旧 hunt Pi，后台 review 保留。
     try:
         if agent is not None:
-            # 关键：ProjectAgent 的 self.model 是**构造时**取的（session.py:100），
-            # 升级只改了 projects.config.model，agent 还握着旧模型 —— 必须刷新，
-            # 否则升级了也还是旧模型在跑（等于白升级）。
             try:
                 from ..agents.pi_runtime import project_model
                 agent.model = project_model(new_model)
             except Exception:
                 agent.model = new_model
-            # 清掉已缓存的 Pi 进程（旧模型的长驻进程），让下一轮用新模型重建
-            try:
-                for _role in list(getattr(agent, "_pi_pool", {}) or {}):
-                    _sess = (getattr(agent, "_pi_pool") or {}).pop(_role, None)
-                    if _sess is None:
-                        continue
-                    try:
-                        await _sess.close()
-                    except Exception:
-                        pass
-                    try:
-                        agent._sessions.remove(_sess)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-            await agent.begin_fresh_session(connect=True)
+            await agent.restart_hunt_sessions(connect=True)
     except Exception:
         pass
     return new_model
@@ -345,6 +414,222 @@ async def _compute_direction_signals(project_id: str) -> dict:
         return {}
 
 
+
+# ---------------------------------------------------------------------------
+# 战术族耗尽：项目级持久化 + 每回合硬约束注入（2026-12-09）
+# ---------------------------------------------------------------------------
+#
+# 平台实测 pace-24：同族 access_control 连续失败 10 次、deferred 28 条才触发
+# 停滞信号；Critic 被请了但结论只是一段 steer（**一次性**注入，下回合清零），
+# 模型继续同族尝试 → 该题 $1.75/553 次调用（同批另一题的 2 倍）。
+#
+# 这里把「战术族耗尽」变成**可持久化且真正约束后续**的东西：
+#   - 落点：项目 config 的 `exhausted_families` = {族名: 失败次数}（随项目持久化）；
+#   - 注入：**每回合**无条件拼一条硬约束文本（像 _family_text 那样进 coverage=），
+#     不走 critic_block 一次性通道（否则下一回合就消失，约束等于没写）；
+#   - 事件：耗尽时 emit 一条含族名与失败次数的 log（可观测）。
+
+
+def _exhausted_families_of(project: dict | None) -> dict[str, int]:
+    """读项目 config 里的「已耗尽战术族」集合。"""
+    try:
+        from .critic import merge_exhausted_families
+        cfg = (project or {}).get("config") or {}
+        if not isinstance(cfg, dict):
+            return {}
+        return merge_exhausted_families({}, cfg.get("exhausted_families") or {})
+    except Exception:
+        return {}
+
+
+def _exhausted_violations_of(project: dict | None) -> dict[str, int]:
+    """读项目 config 里的「无视约束又被尝试」计数（跨回合持久）。"""
+    try:
+        from .critic import merge_violation_counts
+        cfg = (project or {}).get("config") or {}
+        if not isinstance(cfg, dict):
+            return {}
+        return merge_violation_counts({}, cfg.get("exhausted_family_violations") or {})
+    except Exception:
+        return {}
+
+
+async def _persist_exhausted_families(
+    project_id: str,
+    project: dict | None,
+    new_families: dict | None,
+    *,
+    rid: str = "",
+) -> dict[str, int]:
+    """把新耗尽的战术族写进项目 config（随项目持久化），并 emit 事件。
+
+    返回合并后的集合（写失败则返回原集合，绝不抛）。
+    """
+    if not new_families:
+        return _exhausted_families_of(project)
+    try:
+        from .critic import merge_exhausted_families
+        from ..projects import get_project as _get_project, update_config as _update_config
+    except Exception:
+        return _exhausted_families_of(project)
+    try:
+        current = _exhausted_families_of(project)
+        merged = merge_exhausted_families(current, new_families)
+        if merged == current:
+            return current
+        row = await _get_project(project_id)
+        cfg = dict((row or {}).get("config") or {}) if isinstance(row, dict) else {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        cfg["exhausted_families"] = merged
+        await _update_config(project_id, cfg)
+        # 事件：族名 + 失败次数（可观测）
+        for name, n in sorted(merged.items()):
+            if int(new_families.get(name, 0) or 0) <= 0:
+                continue
+            try:
+                await emit(
+                    project_id, "log",
+                    {"level": "warn",
+                     "message": (
+                         f"战术族耗尽：{name} 已连续失败 {n} 次"
+                         f"（阈值 {int(getattr(settings, 'critic_repeat_fail_signal', 2) or 2)}）"
+                         " —— 禁止再作为主线，已写入项目 exhausted_families 并常驻注入后续回合"
+                     )},
+                    run_id=rid or None,
+                )
+            except Exception:
+                pass
+        return merged
+    except Exception:
+        return _exhausted_families_of(project)
+
+
+def _exhausted_note(project: dict | None, *, violations: dict | None = None) -> str:
+    """渲染「已耗尽战术族」硬约束文本（每回合常驻，空集合 → 空串）。
+
+    violation 计数 = 项目 config 里持久化的计数 + 本回合实时观测到的
+    （无视约束又被当成主线尝试的族）。
+    """
+    try:
+        from .critic import exhausted_family_note, merge_violation_counts
+        return exhausted_family_note(
+            _exhausted_families_of(project),
+            violations=merge_violation_counts(
+                _exhausted_violations_of(project), violations or {},
+            ),
+        ) or ""
+    except Exception:
+        return ""
+
+
+async def _persist_exhausted_violations(
+    project_id: str,
+    project: dict | None,
+    violations: dict | None,
+    *,
+    rid: str = "",
+) -> dict[str, int]:
+    """把「无视约束又被尝试」的计数写进项目 config（跨回合升级措辞用）。"""
+    if not violations:
+        return _exhausted_violations_of(project)
+    try:
+        from .critic import merge_violation_counts
+        from ..projects import get_project as _get_project, update_config as _update_config
+    except Exception:
+        return _exhausted_violations_of(project)
+    try:
+        current = _exhausted_violations_of(project)
+        merged = merge_violation_counts(current, violations)
+        if merged == current:
+            return current
+        row = await _get_project(project_id)
+        cfg = dict((row or {}).get("config") or {}) if isinstance(row, dict) else {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        cfg["exhausted_family_violations"] = merged
+        await _update_config(project_id, cfg)
+        for name, n in sorted(merged.items()):
+            if int((violations or {}).get(name, 0) or 0) <= 0:
+                continue
+            try:
+                await emit(
+                    project_id, "log",
+                    {"level": "warn",
+                     "message": (
+                         f"无视已耗尽战术族约束：{name} 又被当作主线尝试"
+                         f"（累计 {n} 次）—— 后续措辞升级为「禁止」"
+                     )},
+                    run_id=rid or None,
+                )
+            except Exception:
+                pass
+        return merged
+    except Exception:
+        return _exhausted_violations_of(project)
+
+
+def _exhausted_violations(
+    project: dict | None,
+    current_fails: dict | None,
+) -> dict[str, int]:
+    """统计「已耗尽族又被当成主线尝试」的次数（无视约束 → 升级措辞用）。
+
+    口径：**当前失败次数 - 判为耗尽时记录的次数** = 判死之后又试了几次。
+    比「数开放意图」准 —— 判死时残留的旧意图不算模型无视约束，
+    只有判死之后**新增**的失败才说明模型又回头打同族。
+    """
+    try:
+        exhausted = _exhausted_families_of(project)
+        if not exhausted:
+            return {}
+        out: dict[str, int] = {}
+        for fam, base in exhausted.items():
+            try:
+                base_n = int(base)
+            except (TypeError, ValueError):
+                base_n = 0
+            try:
+                now_n = int((current_fails or {}).get(fam, 0) or 0)
+            except (TypeError, ValueError):
+                now_n = 0
+            delta = now_n - base_n
+            if delta > 0:
+                out[fam] = delta
+        return out
+    except Exception:
+        return {}
+
+
+
+async def _compute_family_fail_counts(project_id: str) -> dict[str, int]:
+    """算本项目各战术族的当前失败次数 {族: n}（无视约束的度量基准）。"""
+    try:
+        from .critic import family_fail_counts
+        from ..graph import store as _gs
+        rows = await _gs.list_open_intents(project_id, limit=60)
+        rows += await _gs.list_disproved_intents(project_id, limit=60)
+        return family_fail_counts(rows)
+    except Exception:
+        return {}
+
+
+async def _compute_family_exhaustion(project_id: str) -> dict[str, int]:
+    """算本项目「已耗尽战术族」候选 = {族名: 失败次数}（达阈值才算）。
+
+    阈值走 settings（`critic_repeat_fail_signal`，默认 2）；未达阈值的族不返回
+    （不误伤普通族）。失败返回空字典（调用方按"无耗尽"处理，绝不抛）。
+    """
+    try:
+        from .critic import families_to_exhaust
+        from ..graph import store as _gs
+        rows = await _gs.list_open_intents(project_id, limit=60)
+        rows += await _gs.list_disproved_intents(project_id, limit=60)
+        return families_to_exhaust(rows)
+    except Exception:
+        return {}
+
+
 async def _maybe_consult_critic(
     *,
     project_id: str,
@@ -358,11 +643,16 @@ async def _maybe_consult_critic(
     workspace_dir: str = "",
     stall_class: str = "",
     signals: dict | None = None,
+    turn: int = 0,
+    flags: int = 0,
+    background: _CriticBackground | None = None,
 ) -> dict | None:
     """按触发口径咨询 Critic；不该问/问失败/已到次数上限 → 返回 None。
 
     Critic **无工具**（tools=False），只读局面快照 —— 它的结论绝不写进攻击图。
-    返回 None 表示本轮没有 Critic 意见（下一轮不注入）。
+    传入 background 时只入队，返回 ``_background`` 状态标记；真实 verdict 由
+    下一回合 consume 后注入。未传 background 保留旧的单次同步调用契约，便于
+    独立工具与旧调用方使用。
     """
     try:
         from .critic import (
@@ -391,14 +681,21 @@ async def _maybe_consult_critic(
             except Exception:
                 _all_intents = []
             _sig = direction_stall_signals(_all_intents)
-        if not critic_due(
+        due = critic_due(
             no_progress=no_progress,
             idle_plans=idle_plans,
             critic_limit=int(getattr(settings, "critic_trigger_rounds", 3) or 3),
             already_ran=critic_ran,
             deferred=int(_sig.get("deferred") or 0),
             max_repeat_fail=int(_sig.get("max_repeat") or 0),
-        ):
+        )
+        # 已有后台结果/在飞调用时仍进入 schedule，让它观察关键新事实并返回
+        # pending 状态；不能因本回合普通 due=false 就把在飞复核误判成“无意见”并暂停。
+        active = bool(background is not None and background.has_pending)
+        forced_review = bool(
+            background is not None and background.review_pending and int(critic_ran or 0) < 2
+        )
+        if not due and not active and not forced_review:
             return None
         if _sig.get("stalled"):
             try:
@@ -430,6 +727,13 @@ async def _maybe_consult_critic(
             no_progress=no_progress,
             stall_class=str(stall_class or ""),
         )
+        if background is not None:
+            started = background.schedule(
+                turn=turn, prompt=prompt, graph=graph, flags=flags,
+            )
+            if started or background.has_pending:
+                return {"_background": True, "_scheduled": started}
+            return None
         verdict = await consult_critic(prompt, project_id=project_id)
         return verdict if (verdict and verdict.get("verdict") != "on_track") or verdict.get("steer") else None
     except Exception:
@@ -448,6 +752,11 @@ def critic_steer_block_text(critic: dict | None) -> str:
 def _clip_critic(critic: dict | None) -> str:
     """事件日志用的单行摘要。"""
     try:
+        if (critic or {}).get("_background"):
+            return (
+                "后台复核已启动，结果下一回合消费" if critic.get("_scheduled")
+                else "后台复核在飞/待消费，不重复调用"
+            )
         v = str((critic or {}).get("verdict") or "")
         steer = str((critic or {}).get("steer") or "")
         un = "; ".join(str(x) for x in ((critic or {}).get("unexplored") or [])[:2])
@@ -641,6 +950,17 @@ def _graph_summary_for_turn(
     return "\n".join(lines)
 
 
+def _retry_frontier(
+    intents: list[dict], graph: dict | None, enabled: bool, *, limit: int = 5,
+) -> list[dict]:
+    """fresh 遍使用新排序；历史否定仅作评分事实，不作为可执行候选。"""
+    if not enabled:
+        return list(intents or [])
+    history = list((graph or {}).get("disproved") or [])
+    history += list((graph or {}).get("verified") or [])
+    return retry_policy.fresh_angle_frontier([*(intents or []), *history], limit=limit)
+
+
 def _intents_text(intents: list[dict], *, assigned: list[dict] | None = None,
                   peer_entries: list[str] | None = None, lock: bool = False) -> str:
     from .supervisor_brief import _intent_cites_peer
@@ -758,6 +1078,37 @@ def _disproved_text(graph: dict) -> str:
             line += f" — 因 {why[:80]}"
         out.append(line)
     return "\n".join(out)
+
+
+def _verified_evidence_keys(graph: dict | None) -> set[str]:
+    """已验证证据的稳定键，用于识别本回合新增项，不携带证据正文。"""
+    out: set[str] = set()
+    for finding in (graph or {}).get("findings") or []:
+        if str(finding.get("verification_status") or "verified").lower() != "verified":
+            continue
+        key = str(
+            finding.get("id") or finding.get("node_key")
+            or f"{finding.get('category') or 'finding'}:{finding.get('title') or ''}"
+        ).strip()
+        if key:
+            out.add(f"finding:{key}")
+    for node in (graph or {}).get("nodes") or []:
+        tags = node.get("tags") or []
+        if isinstance(tags, str):
+            tags = [tags]
+        verified = (
+            str(node.get("verification_status") or "").lower() == "verified"
+            or "verified" in {str(tag).lower() for tag in tags}
+        )
+        if not verified:
+            continue
+        key = str(
+            node.get("key") or node.get("id")
+            or f"{node.get('type') or 'node'}:{node.get('title') or ''}"
+        ).strip()
+        if key:
+            out.add(f"node:{key}")
+    return out
 
 
 def _verified_findings_snapshot(graph: dict) -> tuple[str, int, int]:
@@ -1247,6 +1598,114 @@ async def _refresh_entry_identity(
     supervisor.entry_identity_mismatch = mismatch
 
 
+_FRUITLESS_REBINDS_KEY = "fruitless_rebinds"
+
+
+async def _bump_fruitless_rebinds(project_id: str, project: dict) -> int:
+    """重建容器后入口仍不可达 → 记一次「白做」，跨 pass 累计。"""
+    cfg = dict(project.get("config") or {})
+    try:
+        n = int(cfg.get(_FRUITLESS_REBINDS_KEY) or 0) + 1
+    except (TypeError, ValueError):
+        n = 1
+    cfg[_FRUITLESS_REBINDS_KEY] = n
+    project["config"] = cfg
+    try:
+        from ..projects import update_config as _persist
+        await _persist(project_id, cfg)
+    except Exception:
+        pass
+    return n
+
+
+async def _reset_fruitless_rebinds(project_id: str, project: dict) -> None:
+    """入口恢复了 → 清零，下次仍允许正常重建。"""
+    cfg = dict(project.get("config") or {})
+    if not cfg.get(_FRUITLESS_REBINDS_KEY):
+        return
+    cfg.pop(_FRUITLESS_REBINDS_KEY, None)
+    project["config"] = cfg
+    try:
+        from ..projects import update_config as _persist
+        await _persist(project_id, cfg)
+    except Exception:
+        pass
+
+
+def _refuter_enabled() -> bool:
+    """反驳者这一回合能不能请模型（纯函数，2026-12-15）。
+
+    与 `_observer_gate` 同理：把"档案开关"从大段 try/except 里抽出来，
+    杜绝"只在关闭分支赋值"导致未绑定局部变量的形态。
+    """
+    try:
+        from ..mechanisms import enabled as _mech_on
+        return bool(_mech_on("refuter"))
+    except Exception:
+        return False
+
+
+def _observer_gate(trace: list | None, *, min_results: int = 6,
+                    min_kinds: int = 2, min_repeat: int = 3) -> bool:
+    """观察者这一回合要不要请模型（纯函数，2026-12-15 P0 修复后抽出来的）。
+
+    抽成纯函数的原因很直接：原来的写法把"档案开关"和"门槛判定"两件事
+    写在一个 `try` 里，且 `_obs_gate` **只在关闭分支赋值** ——
+    默认档案 `all` 走到读取时是未绑定局部变量 → NameError → 被外层吞掉 →
+    观察者静默消失（功能打开反而崩）。这种 bug 单测抓不到，
+    因为它藏在"赋值顺序"里。
+
+    现在：两个条件各自独立求值，顺序无歧义。
+    """
+    from ..agents.observer import should_observe
+    from ..mechanisms import enabled as _mech_on
+
+    if not _mech_on("observer"):
+        return False
+    try:
+        return bool(should_observe(
+            trace, min_results=min_results,
+            min_kinds=min_kinds, min_repeat=min_repeat,
+        ))
+    except Exception:
+        return False
+
+
+def _pass_frame_note(pass_n: int, excluded: list | None = None) -> str:
+    """第 2/3 遍的「反向开局」框架（机制 M12，2026-12-11）。
+
+    出处 tinyctfer：赛时调度里明确有「多次失败后提示词动态变换」。
+    我们原来三遍用的是**同一套提示结构**，只把预算变长 —— 第 2 遍进来的模型
+    看到的还是「你是 XX 专家，去打这道题」，于是大概率重走第 1 遍的死路
+    （`excluded_paths()` 积累的失败数据等于白攒）。
+
+    这里只做两件事，都很便宜：
+    - 第 2 遍：把「上一遍已排除」的 (战术, 失败类型) 列在开头，并要求换维度；
+    - 第 3 遍：要求换角度（换攻击面/身份/利用链），不重复前两遍路线。
+
+    不做「换模型」：那属于 `pi_role_models`（M8）的部署配置，单 provider 下无意义。
+    """
+    try:
+        n = max(1, int(pass_n or 1))
+    except (TypeError, ValueError):
+        n = 1
+    if n <= 1:
+        return ""
+    bits: list[str] = []
+    ex = [x for x in (excluded or []) if isinstance(x, dict)]
+    if ex:
+        items = "；".join(
+            f"{str(x.get('strategy') or '?')}（{str(x.get('kind') or '?')} ×{int(x.get('count') or 0)}）"
+            for x in ex[:5]
+        )
+        bits.append(f"上一遍已排除（同一战术同类失败 ≥2 次，禁止原样重试）：{items}。")
+    if n == 2:
+        bits.append("本遍要求换维度：换入口 / 换协议 / 换工具链；同一条命令与同一路径签名不得再出现。")
+    else:
+        bits.append("本遍要求换角度：换攻击面 / 换身份 / 换利用链；不要重复前两遍的路线。")
+    return f"【本遍框架 · 第 {n} 遍】" + "".join(bits)
+
+
 async def _revive_ephemeral_entry(
     *, project: dict, agent, supervisor, project_id: str, rid: str, is_benchmark: bool,
 ):
@@ -1272,6 +1731,28 @@ async def _revive_ephemeral_entry(
             {"level": "warn",
              "message": f"入口 {host}:{port} 传输层不可达（持久目标，不自动重建）。"
                         f"检查路由后继续已验证链，不要换无关策略族。"},
+            run_id=rid,
+        )
+        return project, scope, target
+
+    # 通道闸（2026-12-09 HostTrio 复盘）：入口不通有两种完全不同的原因 ——
+    # 「本题容器僵尸」和「本机到靶场的通道断了」。后者重建容器救不回来，还会
+    # 白烧 attempt、换掉本可用的实例、搁置一堆仍指向同题别台主机的 Intent。
+    # 用靶场网段内的已知网关当探针把它区分开；探针不通就按环境故障让槽。
+    try:
+        path_ok = await bmk.vpn_path_ok()
+    except Exception:
+        path_ok = True
+    if not path_ok:
+        supervisor.halt_env = "env_unreachable"
+        await emit(
+            project_id, "log",
+            {"level": "warn",
+             "message": (
+                 f"入口 {probed} 不可达，且通道探针（"
+                 f"{str(getattr(settings, 'vpn_canary_addr', '') or '')}）同样不可达："
+                 "判定为本机到靶场的通道故障，本题不重建容器、让槽等恢复。"
+             )},
             run_id=rid,
         )
         return project, scope, target
@@ -1371,6 +1852,124 @@ async def _revive_ephemeral_entry(
     return project, scope, target
 
 
+def _wrong_flag_cap_stop(agent) -> bool:
+    """错旗熔断是独立的非成功停止信号，不能从 goal_reached 推断。"""
+    ctx = getattr(agent, "ctx", None)
+    return bool(
+        getattr(ctx, "wrong_flag_cap_hit", False)
+        or str(getattr(ctx, "stop_reason", "") or "").strip() == WRONG_FLAG_CAP_STOP_REASON
+    )
+
+
+async def _environment_decision_for_run(
+    project: dict, rid: str, graph: dict | None, intents: list[dict] | None,
+) -> dict:
+    """读取本 run 已有的环境事件，不在工具执行中途打断当前回合。"""
+    try:
+        rows = await db.fetchall(
+            "SELECT payload FROM events WHERE project_id=? AND run_id=? "
+            "AND type='environment_integrity' ORDER BY id",
+            (str(project.get("id") or ""), rid),
+        )
+    except Exception:
+        return {"action": "continue", "recommended": False, "evidence_keys": []}
+    current_host = str(project.get("target") or "").split(":")[0].strip().lower()
+    return environment_closure_decision(
+        rows, graph=graph, intents=intents, current_host=current_host,
+    )
+
+
+async def _persist_environment_blocked(project_id: str, decision: dict) -> None:
+    """只冻结当前项目；绝不设置父任务 env_closed，也不停其它主机/子题。"""
+    row = await get_project(project_id)
+    if not row:
+        return
+    cfg = dict(row.get("config") or {})
+    cfg["environment_blocked"] = True
+    cfg["completion_reason"] = ENVIRONMENT_BLOCKED_REASON
+    cfg["autopilot"] = False
+    cfg["environment_block"] = {
+        "source": "environment_integrity",
+        "kind": str(decision.get("kind") or "environment"),
+        "host": str(decision.get("host") or ""),
+        "evidence": str(decision.get("evidence") or "")[:300],
+        "evidence_keys": list(decision.get("evidence_keys") or [])[:16],
+        "independent_evidence": int(decision.get("independent_evidence") or 0),
+    }
+    await update_config(project_id, cfg)
+
+
+async def _close_environment_blocked_run(
+    *, project_id: str, rid: str, turn: int, summary: str, decision: dict | None = None,
+) -> None:
+    """统一环境终态：run=stopped、goal=0、项目=error，禁止写成 completed。"""
+    if decision is not None:
+        await _persist_environment_blocked(project_id, decision)
+    await _finish_run(rid, "stopped", False, turn, summary)
+    await update_status(project_id, "error")
+
+
+async def _steer_away_from_environment_route(
+    *, project_id: str, rid: str, decision: dict, intents: list[dict] | None,
+    graph: dict | None, supervisor,
+) -> None:
+    """其它主机仍有开放前沿时，只defer当前坏路线并继续本 run。"""
+    host = str(decision.get("host") or "")
+    if host:
+        try:
+            from ..host_triage import intent_hosts, triage_hosts
+            rows = triage_hosts(graph or {})
+            for intent in intents or []:
+                iid = str((intent or {}).get("id") or "")
+                if not iid or host not in intent_hosts(intent, graph or {}, triages=rows):
+                    continue
+                await gstore.set_intent_status(
+                    project_id, iid, "deferred",
+                    result_summary=(
+                        f"environment_integrity {decision.get('kind')}: "
+                        "当前路线有两项独立证据，改打其它可推进主机"
+                    ),
+                    run_id=rid,
+                )
+        except Exception:
+            pass
+    alternates = ", ".join(decision.get("alternate_hosts") or [])
+    note = (
+        f"【环境路线收口】{decision.get('kind')} 已有 "
+        f"{decision.get('independent_evidence')} 项独立证据。"
+        + (f"停止 {host} 当前路线；" if host else "停止当前路线；")
+        + f"只继续其它仍可推进主机：{alternates}。禁止把环境故障标为完成或虚构 flag。"
+    )
+    try:
+        previous = str(getattr(supervisor, "pending_steer", "") or "")
+        supervisor.pending_steer = (previous + "\n" + note).strip()
+    except Exception:
+        pass
+    await emit(project_id, "log", {"level": "warn", "message": note}, run_id=rid)
+
+
+def _completion_state(agent, *, goal: bool, exhausted: bool, pause_reason: str | None) -> dict:
+    """统一计算 run/project 收官状态；错旗/环境阻塞强制走非成功路径。"""
+    if _wrong_flag_cap_stop(agent):
+        goal = False
+        pause_reason = WRONG_FLAG_CAP_STOP_REASON
+    if pause_reason == ENVIRONMENT_BLOCKED_REASON:
+        goal = False
+    project_status = final_project_status(
+        goal=bool(goal), exhausted=bool(exhausted), pause_reason=pause_reason,
+    )
+    run_status = "completed" if goal else (
+        "stopped" if pause_reason == ENVIRONMENT_BLOCKED_REASON
+        else "error" if project_status == "error" else "stopped"
+    )
+    return {
+        "goal": bool(goal),
+        "pause_reason": pause_reason,
+        "project_status": project_status,
+        "run_status": run_status,
+    }
+
+
 def _ultimate_goal_met(graph: dict, agent, objective: str | None) -> bool:
     """已有至少一个赛道终极目标（须已验证）。红队达一即等于可停机。"""
     if getattr(agent.ctx, "goal_reached", False):
@@ -1453,7 +2052,7 @@ async def _finish_run(rid: str, status: str, goal: bool, turns: int, summary: st
 
 async def _previous_run_row(project_id: str, current_rid: str) -> dict | None:
     rows = await db.fetchall(
-        "SELECT id, status, turns, started_at, ended_at FROM runs "
+        "SELECT id, status, turns, summary, started_at, ended_at FROM runs "
         "WHERE project_id=? AND id!=? ORDER BY started_at DESC LIMIT 1",
         (project_id, current_rid),
     )
@@ -1550,8 +2149,148 @@ async def _evaluate_supervisor(
             pass
 
 
+class _SupervisorBackground:
+    """每回合至多一个在飞御主调用；worker 从不等待它。
+
+    evaluate 仍在回合末取得完整快照，但由后台 task 执行。已完成结果只在下一回合
+    开头收割；pending_steer 因而也由下一回合已有的 drain_steer 路径注入。旧 binding
+    在等待期间保持可用。若等待中出现凭证/漏洞/立足点等关键新事实，则保留旧调用，
+    并为下一次评估标记强制复核，而不是重复拉起同一个顾问。
+    """
+
+    def __init__(self, supervisor, project_id: str, rid: str):
+        self.supervisor = supervisor
+        self.project_id = project_id
+        self.rid = rid
+        self._task: asyncio.Task | None = None
+        self._task_turn = 0
+        self._task_facts: tuple | None = None
+        self._last_facts: tuple | None = None
+        self._scheduled_turns: set[int] = set()
+        self._review_pending = False
+
+    @staticmethod
+    def _critical_facts(graph: dict | None, flags: int) -> tuple:
+        keys: list[str] = []
+        for node in (graph or {}).get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            if str(node.get("type") or "").lower() not in {
+                "credential", "vuln", "foothold", "goal", "flag",
+            }:
+                continue
+            key = str(node.get("key") or node.get("id") or node.get("title") or "")
+            if key:
+                keys.append(key)
+        findings: list[str] = []
+        for finding in (graph or {}).get("findings") or []:
+            if not isinstance(finding, dict):
+                continue
+            if str(finding.get("verification_status") or "").lower() not in {"verified", "flaky"}:
+                continue
+            findings.append(str(finding.get("id") or finding.get("key") or finding.get("title") or ""))
+        try:
+            nflags = int(flags or 0)
+        except (TypeError, ValueError):
+            nflags = 0
+        return nflags, tuple(sorted(set(keys))), tuple(sorted(set(findings)))
+
+    @property
+    def in_flight(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    @property
+    def review_pending(self) -> bool:
+        return self._review_pending
+
+    def consume(self) -> bool:
+        """下一回合非阻塞收割；未完成的调用继续后台运行。"""
+        task = self._task
+        if task is None or not task.done():
+            return False
+        self._task = None
+        try:
+            task.result()
+        except (asyncio.CancelledError, Exception):
+            # _evaluate_supervisor 已负责普通异常留痕；取消/超时也不能拖垮 worker。
+            pass
+        if self._review_pending:
+            self.supervisor.force_bundle_review = True
+            self._review_pending = False
+        return True
+
+    def schedule(self, **kwargs) -> bool:
+        """回合末仅入队；同回合去重、全局单在飞，返回是否新启动。"""
+        turn = int(kwargs.get("turn") or 0)
+        if turn in self._scheduled_turns:
+            return False
+        self._scheduled_turns.add(turn)
+        facts = self._critical_facts(kwargs.get("graph"), kwargs.get("flags", 0))
+        changed = self._last_facts is not None and facts != self._last_facts
+        self._last_facts = facts
+        if self._task is not None:
+            if changed and (
+                self.in_flight or self._task_facts != facts
+            ):
+                self._review_pending = True
+            return False
+        if changed and getattr(self.supervisor, "active_steer", None):
+            # 没有旧调用占路时，关键新事实可以让本次评估越过普通 dwell。
+            self.supervisor.force_bundle_review = True
+        if self._review_pending:
+            self.supervisor.force_bundle_review = True
+            self._review_pending = False
+        self._task_turn = turn
+        self._task_facts = facts
+        self._task = asyncio.create_task(
+            self._run(kwargs), name=f"supervisor:{self.rid}:turn-{turn}",
+        )
+        return True
+
+    async def _run(self, kwargs: dict) -> None:
+        # 保留 consult_supervisor 的单次/总超时；这里再兜住 evaluate 的前后处理，
+        # 避免非模型步骤把后台任务变成永不结束的在飞锁。
+        wait = _probe_setting_seconds("supervisor_timeout_sec", 360.0)
+        try:
+            evaluator = globals()["_evaluate_supervisor"]
+            await asyncio.wait_for(evaluator(**kwargs), timeout=max(0.01, wait))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            try:
+                self.supervisor.last_fail_ts = time.monotonic()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(emit(
+                    self.project_id, "log",
+                    {"level": "warn", "message": (
+                        f"御主后台复核已在总预算内停止（{type(exc).__name__}: {exc}）；"
+                        "下一轮沿用现有局面。"
+                    )[:500]},
+                    run_id=self.rid,
+                ), timeout=1.0)
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def cancel(self) -> None:
+        task = self._task
+        self._task = None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        # 不等协程无视取消；正常 Pi 查询会立即传播 CancelledError。
+        await asyncio.wait({task}, timeout=1.0)
+        if task.done():
+            try:
+                task.exception()
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
 async def _ended_real_attempts(project_id: str) -> int:
-    """已结束且够长的 run 数。进行中的本遍不计，用来决定 40/120/180 墙钟。"""
+    """旧无 pass 状态项目的遍次回退输入；进行中的 run 不计，不参与新版状态判遍。"""
     from ..benchmark import count_real_attempts_from_runs
     try:
         rows = await db.fetchall(
@@ -1586,6 +2325,359 @@ async def _persist_hunt_clock(project_id: str, rid: str, hunt: dict) -> None:
         pass
 
 
+def _attack_budget_remaining(remaining: float, *, ctf_clocks: bool) -> float:
+    """攻击可用时间；CTF 的最后 30 秒只用于 wrap，不形成额外解题窗口。"""
+    return max(0.0, float(remaining) - (WRAP_SECONDS if ctf_clocks else 0.0))
+
+
+def _wrap_tool_denied(ctx, name: str, args: dict | None = None) -> str:
+    """项目级 wrap 工具门；不改变正常阶段的任何工具语义。"""
+    if not bool(getattr(ctx, "wrap_read_only", False)):
+        return ""
+    values = args if isinstance(args, dict) else {}
+    action = str(values.get("action") or "").strip().lower()
+    # OOB/交互会话的读取与关闭属于收尾；新建、发送和 start 一律本地拒绝。
+    if name == "oob_session" and action in {"read", "stop"}:
+        return ""
+    if name == "interactive_session" and action in {"read", "list", "close"}:
+        return ""
+    if wrap_tool_allowed(name):
+        return ""
+    return f"wrap_up 只读收尾：本地拒绝攻击/非记录工具 {name or '(empty)'}；只保存现有证据与 handoff"
+
+
+def _install_wrap_tool_gate(project_id: str, ctx) -> None:
+    """只包当前项目的已注册处理器；其它项目和平台进程完全不受影响。"""
+    if ctx is None or not project_id:
+        return
+    try:
+        from ..agents import mcp_http as bridge
+    except Exception:
+        return
+    for registry_name in ("_TOOLS", "_RESEARCH_TOOLS"):
+        registry = getattr(bridge, registry_name, {})
+        functions = registry.get(project_id) if isinstance(registry, dict) else None
+        if not isinstance(functions, dict):
+            continue
+        for name, fn in list(functions.items()):
+            if getattr(fn, "_ctfagent_wrap_gate", False):
+                continue
+
+            async def gated(args, _fn=fn, _name=name):
+                denied = _wrap_tool_denied(ctx, _name, args)
+                if denied:
+                    return {"content": [{"type": "text", "text": denied}], "is_error": True}
+                return await _fn(args)
+
+            gated._ctfagent_name = getattr(fn, "_ctfagent_name", name)
+            gated._ctfagent_description = getattr(fn, "_ctfagent_description", "")
+            gated._ctfagent_schema = getattr(fn, "_ctfagent_schema", {})
+            gated._ctfagent_wrap_gate = True
+            functions[name] = gated
+
+
+def _wrap_instance_epoch(project: dict | None):
+    cfg = (project or {}).get("config") or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    hunt = cfg.get("hunt") if isinstance(cfg.get("hunt"), dict) else {}
+    benchmark = cfg.get("benchmark") if isinstance(cfg.get("benchmark"), dict) else {}
+    for container in (benchmark, cfg, hunt):
+        if container.get("instance_epoch") is not None:
+            return container.get("instance_epoch")
+    return None
+
+
+async def _wrap_call(awaitable, state: dict, *, default=None):
+    """在 state 的绝对截止时间内 await；到期取消子任务而不延长 wrap。"""
+    remaining = wrap_remaining(state, time.monotonic())
+    if remaining <= 0:
+        close = getattr(awaitable, "close", None)
+        if callable(close):
+            close()
+        else:
+            cancel = getattr(awaitable, "cancel", None)
+            if callable(cancel):
+                cancel()
+        return False, default
+    task = asyncio.ensure_future(awaitable)
+    done, _ = await asyncio.wait({task}, timeout=remaining)
+    if task not in done:
+        task.cancel()
+        return False, default
+    try:
+        return True, task.result()
+    except (asyncio.CancelledError, Exception):
+        return False, default
+
+
+async def _save_wrap_artifacts(
+    agent, project_id: str, rid: str, state: dict, *, summary: str,
+) -> None:
+    """保存既有图快照和交接；不执行目标请求，也不新增攻击证据。"""
+    workspace = str(getattr(agent, "workspace_dir", "") or "")
+    if not workspace:
+        from pathlib import Path
+        workspace = str(Path(settings.workspaces_dir) / project_id)
+    _ok, graph = await _wrap_call(gstore.get_graph(project_id), state, default={})
+    if not isinstance(graph, dict):
+        graph = {}
+    try:
+        from ..chain import write_checkpoint
+        write_checkpoint(
+            workspace, graph, run_id=rid,
+            extra={"wrap_up": {
+                "reason": state.get("reason"), "pass_n": state.get("pass_n"),
+                "instance_epoch": state.get("instance_epoch"),
+            }},
+        )
+    except Exception:
+        pass
+    try:
+        from ..handoff import collect, render
+        _ok, parts = await _wrap_call(collect(project_id, rid), state, default={})
+        if not isinstance(parts, dict):
+            parts = {}
+        text = str(parts.get("model_text") or "").strip()
+        if not text:
+            text = render(parts, status=str(state.get("reason") or "wrap_up"), summary=summary)
+        if not text:
+            text = render({}, status=str(state.get("reason") or "wrap_up"), summary=summary)
+        if text:
+            from pathlib import Path
+            root = Path(workspace)
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "handoff.md").write_text(text, encoding="utf-8")
+            if not parts.get("model_text"):
+                await _wrap_call(emit(
+                    project_id, "handoff",
+                    {"text": text[:4000], "run_id": rid, "automatic": True,
+                     "reason": state.get("reason")},
+                    run_id=rid,
+                ), state)
+    except Exception:
+        pass
+
+
+async def _cleanup_wrap_interactive(ctx, state: dict) -> int:
+    """关闭本项目交互终端；即使 close 等超时也强制 kill 其自有进程组。"""
+    if ctx is None:
+        return 0
+    try:
+        from ..agents.interactive import registry_for
+        registry = registry_for(ctx)
+        sessions = list(registry.sessions.values())
+    except Exception:
+        return 0
+    if not sessions:
+        return 0
+    await _wrap_call(registry.close_all(), state)
+    import os
+    import signal
+    for session in sessions:
+        proc = getattr(session, "proc", None)
+        if proc is not None and getattr(proc, "returncode", None) is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        reader = getattr(session, "_reader", None)
+        if reader is not None and not reader.done():
+            reader.cancel()
+    try:
+        registry.sessions.clear()
+    except Exception:
+        pass
+    return len(sessions)
+
+
+async def _cancel_wrap_background(agent, state: dict) -> int:
+    tasks = set(getattr(agent, "_hunt_tasks", set()) or set())
+    for name in ("_review_task", "_page_task"):
+        task = getattr(agent, name, None)
+        if task is not None:
+            tasks.add(task)
+    tasks.discard(asyncio.current_task())
+    tasks = {task for task in tasks if not task.done()}
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await _wrap_call(asyncio.gather(*tasks, return_exceptions=True), state)
+    return len(tasks)
+
+
+async def _wrap_up_impl(
+    agent, project: dict, project_id: str, rid: str, *, reason: str, pass_n: int,
+    summary: str, save_hunt=None, allow_model: bool = True,
+) -> dict:
+    started = time.monotonic()
+    state = begin_wrap(
+        None, reason, pass_n, started, instance_epoch=_wrap_instance_epoch(project),
+    )
+    # 以 loop 暴露的常量为准，测试可缩短；生产始终是 30 秒硬上限。
+    state["ends_at"] = started + max(0.0, float(WRAP_SECONDS))
+    ctx = getattr(agent, "ctx", None)
+    if ctx is not None:
+        ctx.wrap_read_only = True
+        ctx._wrap_state = state
+    guard = getattr(agent, "guard", None) or getattr(ctx, "guard", None)
+    if guard is not None:
+        guard.wrap_read_only = True
+    _install_wrap_tool_gate(project_id, ctx)
+    payload = wrap_event(state)
+    if payload.get("instance_epoch") is None:
+        payload.pop("instance_epoch", None)
+    payload["timeout_sec"] = max(0.0, float(WRAP_SECONDS))
+    await _wrap_call(emit(project_id, "wrap_up", payload, run_id=rid), state)
+
+    model_attempted = False
+    if allow_model and agent is not None and wrap_remaining(state, time.monotonic()) > 0:
+        instruction = (
+            "【遍末 wrap_up｜只读收尾】攻击阶段已经结束。不得侦察、扫描、利用、"
+            "提交 flag、delegate 或新建会话；只能读取现有证据并 write_handoff。"
+            "立即用不超过四段写清现状、恢复步骤、下一步、死路，然后结束。"
+        )
+        run_one = getattr(agent, "_run_one", None)
+        if callable(run_one):
+            lead_system = getattr(agent, "_lead_system", None)
+            system = lead_system() if callable(lead_system) else ""
+            model_call = run_one("lead", system, instruction)
+        else:
+            model_call = agent.run_turn(instruction, worker_splits={}, worker_instruction="")
+        # 默认留约 5 秒给 checkpoint/OOB/进程组清理，总窗口仍是 30 秒。
+        remaining = wrap_remaining(state, time.monotonic())
+        reserve = min(5.0, remaining / 2.0)
+        model_state = dict(state)
+        model_state["ends_at"] = time.monotonic() + max(0.0, remaining - reserve)
+        model_attempted = True
+        await _wrap_call(model_call, model_state)
+
+    # 保存同样受绝对 deadline 约束；至少给后面的 kill/OOB 留一个清理窗口。
+    artifact_state = dict(state)
+    remaining = wrap_remaining(state, time.monotonic())
+    artifact_state["ends_at"] = time.monotonic() + max(0.0, remaining - min(2.0, remaining / 2.0))
+    await _save_wrap_artifacts(agent, project_id, rid, artifact_state, summary=summary)
+    if callable(save_hunt):
+        await _wrap_call(save_hunt(), artifact_state)
+
+    from ..oob import cleanup_project_sessions
+    _oob_ok, oob_stats = await _wrap_call(
+        cleanup_project_sessions(project_id, reason="wrap_up"), state, default={},
+    )
+    from ..exec.runner import kill_cmds_for_project
+    killed_commands = kill_cmds_for_project(project_id)
+    cancelled_tasks = await _cancel_wrap_background(agent, state) if agent is not None else 0
+    interactive_sessions = await _cleanup_wrap_interactive(ctx, state)
+    try:
+        from ..agents.pi_runtime import kill_live_for_project
+        await _wrap_call(asyncio.to_thread(kill_live_for_project, project_id), state)
+    except Exception:
+        pass
+    if agent is not None:
+        close = getattr(agent, "close", None)
+        if callable(close):
+            # close 可能 schedule_drain；给关闭后的第二次项目 Pi 清理留窗口。
+            close_state = dict(state)
+            remaining = wrap_remaining(state, time.monotonic())
+            close_state["ends_at"] = time.monotonic() + max(0.0, remaining - min(1.0, remaining / 2.0))
+            await _wrap_call(close(), close_state)
+    try:
+        from ..agents.pi_runtime import kill_live_for_project
+        await _wrap_call(asyncio.to_thread(kill_live_for_project, project_id), state)
+    except Exception:
+        pass
+    # close/interrupt 边界若有 straggler 又登记命令，再做一次幂等项目清理。
+    killed_commands += kill_cmds_for_project(project_id)
+    cleanup_done = True
+    should_finish_wrap(state, time.monotonic(), cleanup_done=cleanup_done)
+    timed_out = wrap_remaining(state, time.monotonic()) <= 0
+    state = finish_wrap(state, time.monotonic())
+    if ctx is not None:
+        ctx._wrap_state = state
+        # 终态 latch：即使某个 stubborn 工具稍后才恢复，也仍不能重新攻击。
+        ctx.wrap_read_only = True
+    return {
+        "reason": state.get("reason"), "pass_n": state.get("pass_n"),
+        "instance_epoch": state.get("instance_epoch"), "model_attempted": model_attempted,
+        "oob": oob_stats or {}, "killed_commands": killed_commands,
+        "cancelled_tasks": cancelled_tasks, "interactive_sessions": interactive_sessions,
+        "timed_out": timed_out,
+        "duration_sec": max(0.0, time.monotonic() - started), "cleanup_done": cleanup_done,
+    }
+
+
+async def _wrap_up_and_cleanup(agent, project: dict, project_id: str, rid: str, **kwargs) -> dict:
+    """同一 agent/run 只执行一次；信号取消也等待同一收尾完成。"""
+    if agent is None:
+        return await _wrap_up_impl(agent, project, project_id, rid, **kwargs)
+    previous = getattr(agent, "_wrap_up_result", None)
+    if isinstance(previous, dict):
+        return previous
+    task = getattr(agent, "_wrap_up_task", None)
+    if task is None:
+        task = asyncio.create_task(_wrap_up_impl(agent, project, project_id, rid, **kwargs))
+        agent._wrap_up_task = task
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            agent._wrap_up_result = result
+            return result
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            if task.done():
+                continue
+            # manager.stop/进程信号可能再次 cancel；清理仍在 30 秒内有界完成。
+            continue
+        except Exception as exc:
+            result = {"cleanup_done": False, "error": f"{type(exc).__name__}: {exc}"}
+            agent._wrap_up_result = result
+            return result
+
+
+async def _terminate_turn_tasks(agent, task: asyncio.Task) -> bool:
+    """interrupt + cancel + restart/close，并确认旧回合及全部 hunt 子任务终结。
+
+    返回 False 时调用方必须停止本 run，不能再走“普通 TimeoutError → 下一轮”。
+    有界等待避免不响应 CancelledError 的任务把整个项目假死。
+    """
+    hunt = set(getattr(agent, "_hunt_tasks", set()) or set())
+    watched = {task, *hunt}
+    try:
+        await agent.interrupt(halt=False)
+    except Exception:
+        pass
+    for item in watched:
+        if not item.done():
+            item.cancel()
+    try:
+        restart = asyncio.create_task(agent.restart_hunt_sessions(connect=False))
+    except Exception:
+        return False
+    watched.add(restart)
+    try:
+        join_sec = max(0.0, float(getattr(settings, "turn_cleanup_join_sec", 5) or 0))
+    except (TypeError, ValueError):
+        join_sec = 5.0
+    done, _ = await asyncio.wait(watched, timeout=join_sec)
+    # 取回异常，避免清理路径产生 "exception was never retrieved"；原超时语义由调用方重建。
+    for item in done:
+        try:
+            item.exception()
+        except (asyncio.CancelledError, Exception):
+            pass
+    restart_ok = restart in done and not restart.cancelled() and restart.exception() is None
+    # cancel 期间旧协程可能又登记了子任务，所以必须重新读取一次全集。
+    hunt_after = set(getattr(agent, "_hunt_tasks", set()) or set())
+    tasks_ok = task.done() and all(item.done() for item in hunt_after)
+    if not restart.done():
+        restart.cancel()
+    return bool(restart_ok and tasks_ok)
+
+
 async def _run_turn_guarded(
     agent, instruction: str, timeout: float, *, hang_sec: float = 0,
     project_id: str = "", worker_splits: dict[str, str] | None = None,
@@ -1593,9 +2685,11 @@ async def _run_turn_guarded(
 ):
     """跑一轮；timeout<=0 时不限墙钟。hang_sec>0 时，无思考/工具且无命令才当卡死。
 
-    不能用裸 asyncio.wait_for：Py3.11+ 在子协程不响应 CancelledError 时会一直等取消完成，
-    导致“回合卡死保护”失效、整题假死。这里用 wait+cancel，超时后最多再等几秒即放弃僵尸任务。
-    人工强制指令会打断本轮，尽快把控制权还给 loop。
+    不能用裸 asyncio.wait_for：子协程不响应 CancelledError 时会一直等取消完成。
+    这里用有界 wait；超时后先终结并重建 hunt 会话。只有旧任务全部终结才允许
+    返回普通 TimeoutError 进入下一轮，否则抛 TurnCleanupError 非成功停止本 run。
+    人工强制指令走同一隔离流程，绝不与旧任务共享 AgentContext/PiSession。
+    清理由 _terminate_turn_tasks 执行 interrupt(halt=False)，不会停后台 review。
     """
     task = asyncio.create_task(agent.run_turn(
         instruction, worker_splits=worker_splits,
@@ -1619,7 +2713,11 @@ async def _run_turn_guarded(
             slice_wait = min(float(slice_wait or remaining), max(0.05, remaining))
         done, _ = await asyncio.wait({task}, timeout=slice_wait)
         if task in done:
-            return task.result()
+            try:
+                return task.result()
+            except asyncio.TimeoutError:
+                # run_turn 发现自己的子任务无法终结时也走同一隔离/确认路径。
+                break
         from .scheduler import manager as _mgr
         if pid and _mgr.has_pending_human(pid):
             human_cut = True
@@ -1646,12 +2744,8 @@ async def _run_turn_guarded(
         if wait_timeout is None and hang <= 0 and not human_cut:
             # 不限墙钟也不看 hang 时仍要能被人工打断：上面 slice_wait=2s 已轮询。
             continue
-    try:
-        await agent.interrupt(halt=False)
-    except Exception:
-        pass
-    task.cancel()
-    await asyncio.wait({task}, timeout=5)
+    if not await _terminate_turn_tasks(agent, task):
+        raise TurnCleanupError("旧回合任务未终结或 hunt 会话重建失败；禁止开始下一轮")
     if human_cut:
         return {
             "text": "",
@@ -1659,27 +2753,76 @@ async def _run_turn_guarded(
             "task_subagents": list(getattr(getattr(agent, "ctx", None), "task_subagents", None) or []),
             "human_interrupt": True,
         }
-    # 若仍未结束：留下后台僵尸任务，但必须把控制权还给 loop 继续下一轮
     raise asyncio.TimeoutError()
 
 
-async def _record_memory(project: dict, project_id: str, goal: bool, turn: int, summary: str, rid: str,
-                         applied_lesson_ids: list[str] | None = None) -> None:
-    """把本次 run 沉淀为版本化 episode，并蒸馏进跨局剧本。"""
+async def _memory_log(project_id: str, rid: str, message: str, *, level: str = "warn") -> None:
+    """记忆后台任务的留痕也必须 bounded；日志失败不能反向拖垮 run。"""
+    try:
+        await asyncio.wait_for(emit(
+            project_id, "log", {"level": level, "message": message[:500]},
+            run_id=rid or None,
+        ), timeout=1.0)
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+def _cfg_bool(value) -> bool:
+    """配置值可能是 bool / "true" / 1；字符串 "false" 不能当真。"""
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _memory_evolve_skip(project: dict | None) -> bool:
+    """竞速(ai_race)/plain 场景可配置跳过模型蒸馏。
+
+    必须在**发起请求之前**判断：旧的收尾逻辑先让蒸馏跑起来、再在 finally
+    里 1 秒后取消，白花一次模型调用还留下半截状态。这里提前跳过，等于
+    "可配置跳过 evolve，而不是发请求后再取消"。
+    """
+    cfg = project.get("config") if isinstance(project, dict) else None
+    if not isinstance(cfg, dict):
+        cfg = {}
+    for key in ("skip_evolve", "memory_skip_evolve", "no_evolve"):
+        if key in cfg:
+            return _cfg_bool(cfg.get(key))
+    platform = str(
+        cfg.get("platform") or cfg.get("benchmark_platform")
+        or getattr(settings, "benchmark_platform", "") or ""
+    ).strip().lower()
+    plain = _cfg_bool(cfg.get("plain_agent_mode")) or _cfg_bool(
+        getattr(settings, "plain_agent_mode", False)
+    )
+    race = platform == "ai_race" or _cfg_bool(cfg.get("race"))
+    if plain or race:
+        # 默认跳过；想保留蒸馏可显式配置 memory_skip_evolve_plain=False。
+        return _cfg_bool(getattr(settings, "memory_skip_evolve_plain", True))
+    return _cfg_bool(getattr(settings, "memory_skip_evolve", False))
+
+
+async def _record_memory_impl(project: dict, project_id: str, goal: bool, turn: int,
+                              summary: str, rid: str,
+                              applied_lesson_ids: list[str] | None = None) -> None:
+    """实际写入 episode/蒸馏；只在后台 worker 中运行，异常就地留痕。"""
     try:
         final_graph = await gstore.get_graph(project_id, heal=True)
-        ep = await memory.summarize_run(project, final_graph, {"goal_reached": goal, "turns": turn, "summary": summary})
+        ep = await memory.summarize_run(
+            project, final_graph,
+            {"goal_reached": goal, "turns": turn, "summary": summary},
+        )
         try:
             from ..memory.evolve import episode_qualifies_for_evolve, evolve_after_run
-            qualifies = bool(isinstance(ep, dict) and episode_qualifies_for_evolve(ep))
-            if ep.get("skipped"):
+            episode = ep if isinstance(ep, dict) else {}
+            qualifies = bool(episode and episode_qualifies_for_evolve(episode))
+            if episode.get("skipped"):
                 if qualifies:
                     await emit(
                         project_id, "log",
                         {"level": "info",
                          "message": (
                              f"经验已在记忆库（同思路跳过重复写入"
-                             f"{' · ' + str(ep.get('reason') or '') if ep.get('reason') else ''}）"
+                             f"{' · ' + str(episode.get('reason') or '') if episode.get('reason') else ''}）"
                          )},
                         run_id=rid,
                     )
@@ -1687,15 +2830,26 @@ async def _record_memory(project: dict, project_id: str, goal: bool, turn: int, 
                 await emit(
                     project_id, "log",
                     {"level": "info",
-                     "message": f"经验已沉淀到记忆库 v{ep.get('version')}（{ep.get('outcome')}）"},
+                     "message": f"经验已沉淀到记忆库 v{episode.get('version')}（{episode.get('outcome')}）"},
                     run_id=rid,
                 )
-            evo = await evolve_after_run(
-                episode=ep if isinstance(ep, dict) else None,
-                applied_ids=list(applied_lesson_ids or []),
-                won=bool(goal),
-                project_id=project_id,
-            )
+            evo: dict = {}
+            if _memory_evolve_skip(project):
+                # 竞速/plain 或显式配置：请求发出前就跳过，避免"发了再取消"。
+                if qualifies:
+                    await emit(
+                        project_id, "log",
+                        {"level": "info",
+                         "message": "自进化：本题按配置跳过模型蒸馏（未发起请求）"},
+                        run_id=rid,
+                    )
+            else:
+                evo = await evolve_after_run(
+                    episode=ep if isinstance(ep, dict) else None,
+                    applied_ids=list(applied_lesson_ids or []),
+                    won=bool(goal),
+                    project_id=project_id,
+                )
             if qualifies and (evo.get("distilled") or evo.get("ai_revised") or evo.get("reinforced")):
                 await emit(
                     project_id, "log",
@@ -1708,16 +2862,339 @@ async def _record_memory(project: dict, project_id: str, goal: bool, turn: int, 
                      ).strip()},
                     run_id=rid,
                 )
-        except Exception:
-            pass
-    except Exception:
-        pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await _memory_log(
+                project_id, rid,
+                f"记忆蒸馏/自进化保存失败（不影响 run 收官）：{type(exc).__name__}: {exc}",
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        await _memory_log(
+            project_id, rid,
+            f"记忆快照保存失败（不影响 run/checkpoint 收官）：{type(exc).__name__}: {exc}",
+        )
+
+
+def _memory_max_concurrency() -> int:
+    """全局记忆蒸馏并发上限（默认 2，可用 settings 覆盖）。"""
+    try:
+        n = int(getattr(settings, "memory_max_concurrency", 2) or 2)
+    except (TypeError, ValueError):
+        n = 2
+    return max(1, min(n, 8))
+
+
+def _memory_project_join_sec() -> float:
+    """项目收尾最多等这么久的检查点；到点就走，不取消后台蒸馏。"""
+    try:
+        return max(0.0, float(getattr(settings, "memory_project_join_sec", 0.5) or 0))
+    except (TypeError, ValueError):
+        return 0.5
+
+
+def _memory_shutdown_join_sec() -> float:
+    """进程 shutdown 统一 drain 的默认时限。"""
+    try:
+        return max(0.0, float(getattr(settings, "memory_shutdown_join_sec", 8.0) or 0))
+    except (TypeError, ValueError):
+        return 8.0
+
+
+class _MemoryQueue:
+    """进程级有界记忆蒸馏队列（取代"每项目 finally 1 秒强杀"）。
+
+    - 全局最多 ``max_concurrency`` 个蒸馏 worker；不占 ``ctf_sem``，与项目槽位解耦。
+    - 每项目只保留**最新快照**：在飞期间的多次 submit 合并成最后一个 pending，
+      最终快照优先于中间遍快照。
+    - ``wait_project`` 只做短暂检查点等待，**绝不取消**最终蒸馏；蒸馏跑完
+      （或进程 drain）后才释放 worker 槽位。
+    - ``drain(timeout)`` 是进程 shutdown 的统一收尾：先等，超时才取消残留。
+    - 任何单题失败只留 warn，不外溢、不阻塞 run/checkpoint/项目槽位释放。
+    """
+
+    def __init__(self, max_concurrency: int | None = None):
+        self.max_concurrency = max(1, int(max_concurrency or _memory_max_concurrency()))
+        self._sem = asyncio.Semaphore(self.max_concurrency)
+        self._latest: dict[str, dict] = {}
+        self._running: dict[str, asyncio.Task] = {}
+        self._closed = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _bind_loop(self) -> bool:
+        """Semaphore 不能跨事件循环复用（pytest/进程重启会换 loop）。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        if self._loop is None:
+            self._loop = loop
+        return self._loop is loop
+
+    def submit(self, project_id: str, **job) -> bool:
+        """提交/合并最新快照；同步非阻塞，永不抛。"""
+        pid = str(project_id or "")
+        if not pid or self._closed or not self._bind_loop():
+            return False
+        payload = dict(job)
+        payload["project_id"] = pid
+        # 容量严格为 1/项目：只留最新最终状态，旧待办被 coalesce。
+        self._latest[pid] = payload
+        task = self._running.get(pid)
+        if task is None or task.done():
+            self._running[pid] = asyncio.create_task(
+                self._drain_project(pid), name=f"memory:{pid}",
+            )
+        return True
+
+    async def _drain_project(self, pid: str) -> None:
+        try:
+            while True:
+                job = self._latest.pop(pid, None)
+                if job is None:
+                    return
+                async with self._sem:
+                    # 槽位只在蒸馏真正跑完后释放；取消只可能来自进程 drain。
+                    await self._execute(job)
+        finally:
+            self._running.pop(pid, None)
+            # pop 与检查之间没有 await：submit 插不进来造成重复 worker。
+            if not self._closed and pid in self._latest:
+                self._running[pid] = asyncio.create_task(
+                    self._drain_project(pid), name=f"memory:{pid}",
+                )
+
+    async def _execute(self, job: dict) -> None:
+        pid = str(job.get("project_id") or "")
+        rid = str(job.get("rid") or "")
+        try:
+            await _record_memory_impl(**job)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # 失败只 warn
+            await _memory_log(
+                pid, rid,
+                f"记忆蒸馏后台任务失败（不影响 run/checkpoint/槽位）："
+                f"{type(exc).__name__}: {exc}",
+            )
+
+    # ---- 查询（兼容旧 _MemoryBackground 视图）----
+    def is_running(self, project_id: str) -> bool:
+        task = self._running.get(str(project_id or ""))
+        return task is not None and not task.done()
+
+    def latest_for(self, project_id: str) -> dict | None:
+        return self._latest.get(str(project_id or ""))
+
+    def has_latest(self, project_id: str) -> bool:
+        return str(project_id or "") in self._latest
+
+    # ---- 项目收尾：短等检查点，不取消 ----
+    async def wait_project(self, project_id: str, timeout: float | None = None) -> bool:
+        pid = str(project_id or "")
+        if timeout is None:
+            timeout = _memory_project_join_sec()
+        task = self._running.get(pid)
+        if task is None or task.done():
+            return True
+        join = max(0.0, float(timeout or 0))
+        if join > 0:
+            try:
+                await asyncio.wait({task}, timeout=join)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        return task.done()
+
+    # ---- 进程 shutdown：统一 drain ----
+    async def drain(self, timeout: float | None = None) -> bool:
+        self._closed = True
+        join = _memory_shutdown_join_sec() if timeout is None else max(0.0, float(timeout or 0))
+        tasks = {t for t in self._running.values() if t is not None and not t.done()}
+        if tasks and join > 0:
+            try:
+                await asyncio.wait(tasks, timeout=join)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        leftover = {t for t in tasks if not t.done()}
+        if leftover:
+            await _memory_log(
+                "", "",
+                f"进程关闭：记忆蒸馏未在 {join:.1f}s 内完成，取消 {len(leftover)} 个残留任务"
+                "（必要 checkpoint 已落盘）。",
+            )
+            for task in leftover:
+                task.cancel()
+            try:
+                await asyncio.wait(leftover, timeout=0.5)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        self._latest.clear()
+        self._running.clear()
+        return not leftover
+
+
+_MEMORY_QUEUE: _MemoryQueue | None = None
+
+
+def _memory_queue() -> _MemoryQueue:
+    """取当前事件循环的进程级队列；换 loop（重启/测试）时新建。"""
+    global _MEMORY_QUEUE
+    queue = _MEMORY_QUEUE
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if queue is None or (loop is not None and queue._loop is not None and queue._loop is not loop):
+        queue = _MemoryQueue()
+        if loop is not None:
+            queue._loop = loop
+        _MEMORY_QUEUE = queue
+    return queue
+
+
+class _MemoryBackground:
+    """每项目视图（兼容旧调用点），真正调度在进程级 ``_MemoryQueue``。"""
+
+    def __init__(self, project_id: str, queue: _MemoryQueue | None = None):
+        self.project_id = str(project_id or "")
+        self.queue = queue or _memory_queue()
+
+    @property
+    def in_flight(self) -> bool:
+        return self.queue.is_running(self.project_id)
+
+    @property
+    def queued(self) -> int:
+        return int(self.queue.has_latest(self.project_id))
+
+    @property
+    def _pending(self) -> dict | None:
+        return self.queue.latest_for(self.project_id)
+
+    @property
+    def _closed(self) -> bool:
+        return self.queue.closed
+
+    def schedule(self, **job) -> bool:
+        # job 里可能已带 project_id（_record_memory 会传），避免与位置参数冲突。
+        job.pop("project_id", None)
+        return self.queue.submit(self.project_id, **job)
+
+    async def finish(self, timeout: float | None = None) -> bool:
+        """短等检查点；不取消最终蒸馏（由进程级队列继续跑完）。"""
+        return await self.queue.wait_project(self.project_id, timeout=timeout)
+
+
+_MEMORY_QUEUES: dict[str, _MemoryBackground] = {}
+
+
+async def _record_memory(project: dict, project_id: str, goal: bool, turn: int, summary: str, rid: str,
+                         applied_lesson_ids: list[str] | None = None) -> None:
+    """非阻塞入队；调用方可以立即继续 wrap/关容器，实际保存由后台执行。"""
+    pid = str(project_id or "")
+    queue = _memory_queue()
+    view = _MEMORY_QUEUES.get(pid)
+    if view is None or view.queue is not queue:
+        view = _MemoryBackground(pid, queue=queue)
+        _MEMORY_QUEUES[pid] = view
+    view.schedule(
+        project=dict(project or {}), project_id=pid, goal=bool(goal), turn=int(turn or 0),
+        summary=str(summary or ""), rid=str(rid or ""),
+        applied_lesson_ids=list(applied_lesson_ids or []),
+    )
+
+
+async def _finish_record_memory(project_id: str, *, timeout: float | None = None) -> None:
+    """run 末尾唯一的有界检查点等待。
+
+    只等一小会儿让最终快照开始落盘；绝不取消最终蒸馏 —— 后者由进程级
+    有界队列继续跑完，失败只 warn。项目槽位不因此被长期占用（不占 ctf_sem）。
+    """
+    pid = str(project_id or "")
+    view = _MEMORY_QUEUES.get(pid)
+    if view is None:
+        return
+    try:
+        await view.finish(timeout=timeout)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        # finish 自身也不允许成为退出故障源。
+        await _memory_log(pid, "", f"记忆后台收尾失败（已忽略）：{type(exc).__name__}: {exc}")
+    finally:
+        if _MEMORY_QUEUES.get(pid) is view:
+            _MEMORY_QUEUES.pop(pid, None)
+
+
+async def drain_memory_queue(timeout: float | None = None) -> bool:
+    """进程 shutdown 统一收尾：等队列跑完，超时才取消；失败只 warn。
+
+    必须在关闭数据库之前调用（蒸馏要写记忆库）。返回 True 表示全部跑完。
+    """
+    queue = _MEMORY_QUEUE
+    if queue is None:
+        return True
+    try:
+        return await queue.drain(timeout=timeout)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        await _memory_log("", "", f"记忆队列 drain 失败（已忽略）：{type(exc).__name__}: {exc}")
+        return False
 
 
 async def run_project_loop(manager: RunManager, project_id: str) -> None:
     handle = manager.get(project_id)
     project = await get_project(project_id)
     if not project or not handle:
+        return
+    # 平台已因错旗上限关闭提交通道时，自动续跑只会再次撞墙。显式 hard_restart
+    # 仍可人工开新猎；普通启动/autopilot 在建 run、起容器之前就拦住。
+    cfg0 = (project.get("config") or {})
+    previous_status = str(project.get("status") or "")
+    if (
+        cfg0.get("completion_reason") == WRONG_FLAG_CAP_STOP_REASON
+        and not bool(getattr(handle, "hard_restart", False))
+    ):
+        handle.status = "done"
+        manager._drop_handle(project_id, handle)
+        await update_status(project_id, "idle")
+        await emit(project_id, "log", {
+            "level": "warn",
+            "message": "本题已因错误 flag 达到上限停止，提交通道不可再用；不自动重试，也不记为通关。",
+        })
+        await emit(project_id, "status", {
+            "status": "stopped", "goal_reached": False,
+            "reason": WRONG_FLAG_CAP_STOP_REASON,
+        })
+        return
+    if (
+        (cfg0.get("environment_blocked") or cfg0.get("completion_reason") == ENVIRONMENT_BLOCKED_REASON)
+        and not bool(getattr(handle, "hard_restart", False))
+    ):
+        handle.status = "done"
+        manager._drop_handle(project_id, handle)
+        await update_status(project_id, "error")
+        await emit(project_id, "log", {
+            "level": "warn",
+            "message": "环境完整性已有独立证据收口；本题不自动重排，也不记为通关。",
+        })
+        await emit(project_id, "status", {
+            "status": "stopped", "goal_reached": False,
+            "reason": ENVIRONMENT_BLOCKED_REASON,
+        })
         return
     scope = build_scope(project)
     target = project.get("target") or (scope.targets[0] if scope.targets else "")
@@ -1730,6 +3207,40 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
     from .scheduler import hunt_slot_kind
 
     is_benchmark = bmk.is_benchmark_sub(project)
+    ctf_clocks = uses_ctf_hunt_clocks(objective)
+    pass_plan = {
+        "hunt": empty_hunt(), "advanced": False, "allowed": True,
+        "block_reason": "", "legacy": False, "targeted_retry": False,
+        "targeted_retry_reason": "",
+    }
+    ended_att = 0
+    if ctf_clocks:
+        try:
+            ended_att = await _ended_real_attempts(project_id)
+        except Exception:
+            ended_att = 0
+        pass_plan = resolve_pass_state(
+            cfg0,
+            ended_real_attempts=ended_att,
+            completion_reason=str(cfg0.get("completion_reason") or ""),
+            hard_restart=bool(getattr(handle, "hard_restart", False)),
+        )
+        if not pass_plan.get("allowed"):
+            # 不建 run、不起容器：第二遍耗尽后不能“启动即停”再触发一次重排。
+            handle.status = "done"
+            manager._drop_handle(project_id, handle)
+            await update_status(project_id, "idle")
+            current_pass = int((pass_plan.get("hunt") or {}).get("pass_n") or 1)
+            if current_pass < 3:
+                message = "当前遍状态不可启动；请核对持久化预算状态。"
+            else:
+                message = "第三遍累计预算已耗尽；三遍共 120 分钟已收口，绝不自动第四遍。请明确 hard restart 开新猎。"
+            await emit(project_id, "log", {"level": "info", "message": message})
+            await emit(project_id, "status", {
+                "status": "stopped", "goal_reached": False,
+                "reason": str(pass_plan.get("block_reason") or "pass_budget_exhausted"),
+            })
+            return
 
     if is_benchmark:
         refuse = await bmk.gate_start_against_closed_env(project)
@@ -1769,6 +3280,14 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
     exhausted = False
     pause_reason: str | None = None
     prev_completion_reason = None
+    fresh_armed_pass = 0
+    pass_budget_exhausted = False
+    pass_n = 1
+    run_error_reason = ""
+    wrap_save_hunt = None
+    probe_batch: _OpeningProbeBatch | None = None
+    supervisor_background: _SupervisorBackground | None = None
+    critic_background: _CriticBackground | None = None
     turn = 0
     completed_turn = 0
     summary = ""
@@ -1798,10 +3317,16 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             proj0 = await get_project(project_id)
             cfg0 = dict((proj0 or {}).get("config") or {})
             prev_completion_reason = cfg0.get("completion_reason")
-            if cfg0.pop("completion_reason", None) is not None:
+            armed = cfg0.pop("retry_fresh_angle_pending", None)
+            try:
+                fresh_armed_pass = int(armed or 0)
+            except (TypeError, ValueError):
+                fresh_armed_pass = 0
+            if cfg0.pop("completion_reason", None) is not None or fresh_armed_pass:
                 await update_config(project_id, cfg0)
         except Exception:
             prev_completion_reason = None
+            fresh_armed_pass = 0
         await emit(project_id, "status", {"status": "running", "run_id": rid}, run_id=rid)
         if is_benchmark:
             hard = bool(getattr(handle, "hard_restart", False))
@@ -1855,7 +3380,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
         await _restore_flag_progress(agent, project_id)
         handle.agent = agent
         agent.set_run(rid)
-        brief = agent.brief  # 题目���������报：每轮指令都带上，防题面信息被上下文压缩丢弃
+        brief = agent.brief  # 题目简报：每轮指令都带上，防题面信息被上下文压缩丢弃
         try:
             from ..scope_pivot import peer_challenge_entry_addrs, peer_challenge_entry_hosts
             from ..entry_fingerprint import project_entry_addrs
@@ -2003,8 +3528,13 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
         supervisor = LoopSupervisor(
             project_id=project_id, run_id=rid, objective=objective,
         )
+        probe_batch = _OpeningProbeBatch(project_id, rid)
+        supervisor_background = _SupervisorBackground(supervisor, project_id, rid)
+        critic_background = _CriticBackground(project_id, rid)
         import time as _time
         t_start = _time.monotonic()
+        # 仅供单次进程保护/诊断；正式预算使用下面可跨进程恢复的 pass_started_mono。
+        attempt_started_mono = t_start
         hard_restart = bool(getattr(handle, "hard_restart", False))
         has_live_foothold = False
         _g_boot = None
@@ -2018,7 +3548,14 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             completion_reason=prev_completion_reason,
             has_live_foothold=has_live_foothold,
         )
-        hunt_state = empty_hunt()
+        # 关键优先级：新版 pass 状态优先于旧 HUNT_RESET_REASONS。
+        # runtime_cap 是换遍；其它旧 reset 理由也不能把 pass_n/pass_elapsed 打回第一遍。
+        if ctf_clocks and pass_state_overrides_hunt_reset(
+            pass_plan, hard_restart=hard_restart, completion_reason=prev_completion_reason,
+        ):
+            hunt_reset = False
+        persisted_hunt = dict(cfg0.get("hunt") or {}) if isinstance(cfg0.get("hunt"), dict) else {}
+        hunt_state = dict(pass_plan.get("hunt") or empty_hunt())
         completed_turn = 0
         # P24-2：Critic 状态（一次咨询只影响下一轮指令；一场最多 2 次）
         critic_ran = 0
@@ -2030,11 +3567,6 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             completed_turn = 0
             await _persist_hunt_clock(project_id, rid, hunt_state)
         else:
-            try:
-                cfg_h = dict((await get_project(project_id) or {}).get("config") or {})
-            except Exception:
-                cfg_h = {}
-            hunt_state = parse_hunt(cfg_h)
             if int(hunt_state.get("turn") or 0) <= 0:
                 prev_run = await _previous_run_row(project_id, rid)
                 last_turn = await _last_status_turn(project_id, (prev_run or {}).get("id"))
@@ -2053,6 +3585,68 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 persisted_turn=turn, supervised_turns=supervised,
             )
             completed_turn = turn
+        pass_n = max(1, int(hunt_state.get("pass_n") or 1))
+        pass_elapsed = max(0.0, float(hunt_state.get("pass_elapsed_sec") or 0))
+        # M2 确定性检查点：上一遍结束 → 代码快照（不靠模型记忆），本遍开局读回注入。
+        _ckpt_text = ""
+        try:
+            from ..checkpoint import capture as _ck_capture, latest as _ck_latest, render_note as _ck_render
+            if pass_n >= 2:
+                await _ck_capture(
+                    project_id, pass_n=int(pass_n) - 1, reason="pass_end",
+                )
+            _ckpt_text = _ck_render(await _ck_latest(project_id))
+        except Exception:
+            _ckpt_text = ""
+        # 档案控制：off 时不注入（但**照常捕获**——检查点是数据源，别处也要读）
+        try:
+            from ..mechanisms import enabled as _mech_on
+            if not _mech_on("ckpt"):
+                _ckpt_text = ""
+        except Exception:
+            pass
+        # 检查点去重状态随 hunt 落盘；parse_hunt 只解析预算字段，所以这里从原始
+        # config 恢复。只有同遍续跑继承已发标记，换遍/新开猎会重新开放评估。
+        try:
+            persisted_pass = max(1, int(persisted_hunt.get("pass_n") or 1))
+        except (TypeError, ValueError):
+            persisted_pass = 1
+        same_pass_resume = bool(
+            not hunt_reset and not pass_plan.get("advanced") and persisted_pass == pass_n
+        )
+        try:
+            evidence_revision = (
+                max(0, int(persisted_hunt.get("evidence_revision") or 0))
+                if not hunt_reset else 0
+            )
+        except (TypeError, ValueError):
+            evidence_revision = 0
+        stall_checkpoint_pass_n = 0
+        stall_checkpoint_evidence_revision = -1
+        if same_pass_resume:
+            try:
+                stall_checkpoint_pass_n = max(
+                    0, int(persisted_hunt.get("stall_checkpoint_pass_n") or 0)
+                )
+                stall_checkpoint_evidence_revision = int(
+                    persisted_hunt.get("stall_checkpoint_evidence_revision", -1)
+                )
+            except (TypeError, ValueError):
+                stall_checkpoint_pass_n = 0
+                stall_checkpoint_evidence_revision = -1
+        if (
+            pass_plan.get("legacy") and pass_n == 1 and ended_att <= 0
+            and str(prev_completion_reason or "") != "runtime_cap"
+        ):
+            # 旧无状态 run 若被重建补齐总时长，本遍也接上同一段时间。
+            pass_elapsed = max(pass_elapsed, float(hunt_state.get("elapsed_sec") or 0))
+        pass_started_mono = _time.monotonic() - pass_elapsed
+        pass_budget_exhausted = False
+        if pass_plan.get("advanced"):
+            # 换遍只清本遍预算及一遍内空转控制；turn/elapsed 仍续接。
+            hunt_state["idle_sec"] = 0.0
+            hunt_state["idle_plans"] = 0
+            hunt_state["empty_rounds"] = 0
         # 攻击图空转：CTF 看连续御主方案数；墙钟上限默认关闭
         graph_idle_limit = int(getattr(settings, "graph_idle_pause_sec", 0) or 0)
         graph_idle_plans_limit = int(getattr(settings, "graph_idle_empty_plans", 6) or 0)
@@ -2087,7 +3681,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
         except Exception:
             agent.ctx.achievements_at_start = []
         last_node_growth_mono = _time.monotonic()
-        last_progress_wall = _time.time()
+        last_progress_at = _time.time()
         last_flag_event_ts = 0.0
         idle_plans = 0 if hunt_reset else max(0, int(hunt_state.get("idle_plans") or 0))
         last_counted_pivots = 0
@@ -2102,7 +3696,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 idle_carry = 0.0
             if idle_carry > 0:
                 last_node_growth_mono = _time.monotonic() - idle_carry
-                last_progress_wall = _time.time() - idle_carry
+                last_progress_at = _time.time() - idle_carry
             if last_flag_event_ts > 0 and graph_idle_limit > 0:
                 age = now() - last_flag_event_ts
                 if 0 <= age < graph_idle_limit:
@@ -2187,7 +3781,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     await emit(
                         project_id, "log",
                         {"level": "info",
-                         "message": "新开猎不恢复已空转的探索方案，按全局重开多���线审查。"},
+                         "message": "新开猎不恢复已空转的探索方案，按全局重开多路线审查。"},
                         run_id=rid,
                     )
         await supervisor.emit_ready_probe()
@@ -2203,19 +3797,75 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
         )
         runtime_after = int(getattr(settings, "runtime_review_after_sec", 0) or 0)
         runtime_interval = int(getattr(settings, "runtime_review_interval_sec", 0) or 0)
-        ctf_clocks = uses_ctf_hunt_clocks(objective)
-        ended_att = 0
-        if ctf_clocks:
+        # pass_n/pass_started_mono 已在恢复猎钟时由持久化状态确定；不再按 run 数重算。
+        fresh_angle_active = False
+        fresh_angle_lead = ""
+        if not hard_restart:
             try:
-                ended_att = await _ended_real_attempts(project_id)
+                previous_run = await _previous_run_row(project_id, rid)
             except Exception:
-                ended_att = 0
-        pass_n = ctf_pass_index(ended_real_attempts=ended_att)
+                previous_run = None
+            fresh_note, fresh_kind = retry_policy.prepare_fresh_angle(
+                cfg0, pass_n,
+                status=previous_status,
+                summary=str((previous_run or {}).get("summary") or ""),
+                completion_reason=str(prev_completion_reason or ""),
+                supervisor=supervisor,
+            )
+            if fresh_note:
+                fresh_angle_active = True
+                fresh_angle_lead = fresh_note
+                # Critic 与 supervisor 一样只是一遍内的瞬态控制，不跨 fresh 边界。
+                # 旧遍在飞结果必须取消，不能污染 fresh-angle 的下一轮指令。
+                if critic_background is not None:
+                    await critic_background.cancel()
+                    critic_background = _CriticBackground(project_id, rid)
+                critic_ran = 0
+                critic_block_pending = ""
+                critic_verdict = None
+                try:
+                    agent.ctx.retry_fresh_angle = True
+                    agent.ctx.retry_failure_class = fresh_kind
+                except Exception:
+                    pass
+                try:
+                    # Intent 上的 pending_steer 也是一次性控制输入；终态事实绝不动。
+                    await db.execute(
+                        "UPDATE intents SET pending_steer=NULL WHERE project_id=? "
+                        "AND status NOT IN ('verified','disproved')",
+                        (project_id,),
+                    )
+                except Exception:
+                    pass
+                last_counted_pivots = int(getattr(supervisor, "pivots", 0) or 0)
+                await emit(
+                    project_id, "log",
+                    {"level": "info", "message": (
+                        f"第 {pass_n} 遍进入 fresh-angle（分类={fresh_kind}"
+                        + (f"，autopilot 已标记第 {fresh_armed_pass} 遍" if fresh_armed_pass else "")
+                        + "）：保留图/正确旗/证据/否决事项，清旧控制绑定、不动工作区，不强制升模。"
+                    )},
+                    run_id=rid,
+                )
+        if ctf_clocks and pass_n == 3:
+            why = str(pass_plan.get("targeted_retry_reason") or "").strip()
+            await emit(
+                project_id, "log",
+                {"level": "info", "message": (
+                    "进入最终第三遍（本遍 60 分钟，无需 targeted retry；之后绝不自动第四遍）"
+                    + (f"；人工备注：{why[:240]}" if why else "")
+                )},
+                run_id=rid,
+            )
         runtime_hard = hunt_runtime_hard_stop_sec(objective, pass_n=pass_n)
         _clocks = ((project or {}).get("config") or {}).get("template_clocks") or {}
         if isinstance(_clocks, dict) and _clocks:
             if uses_ctf_hunt_clocks(objective):
-                _clock_keys = ("runtime_hard_stop_sec",)
+                _clock_keys = (
+                    "runtime_hard_stop_sec" if pass_n <= 1 else
+                    "runtime_hard_stop_pass2_sec" if pass_n == 2 else
+                    "runtime_hard_stop_pass3_sec",
+                )
             else:
                 _clock_keys = (
                     "agent_runtime_hard_stop_sec",
@@ -2226,6 +3876,24 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 if _clocks.get(_ck) is not None:
                     runtime_hard = int(_clocks[_ck])
                     break
+        # 3 旗多机题（HostTrio 这类）首遍 20 分钟通常不够：实测 `pace-24` 在
+        # agent5 那轮要 46 分钟才 3/3，而 `pace-27` 15 分钟就 3/3。只对
+        # flag_count>=3 的评测题放宽；模板时钟里显式指定过就不覆盖。
+        if ctf_clocks and pass_n <= 1:
+            try:
+                _pcfg = (project or {}).get("config") or {}
+                _bm = _pcfg.get("benchmark") or {}
+                _nf = int(_bm.get("total_flag_count") or _pcfg.get("flag_count") or 0)
+            except (TypeError, ValueError):
+                _nf = 0
+            _pinned = isinstance(_clocks, dict) and _clocks.get("runtime_hard_stop_sec") is not None
+            if _nf >= 3 and not _pinned:
+                try:
+                    _multi = max(0, int(getattr(settings, "benchmark_multiflag_hard_stop_sec", 30 * 60) or 0))
+                except (TypeError, ValueError):
+                    _multi = 30 * 60
+                if _multi > runtime_hard:
+                    runtime_hard = _multi
         cap_txt = format_duration_zh(runtime_hard)
         if ctf_clocks:
             await emit(
@@ -2257,8 +3925,17 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
         if not ctf_clocks:
             max_turns = 0
 
+        def _mark_evidence_progress() -> None:
+            """唯一推进点：更新时间、证据版本，并重新开放一次检查点。"""
+            nonlocal last_progress_at, evidence_revision
+            nonlocal stall_checkpoint_pass_n, stall_checkpoint_evidence_revision
+            last_progress_at = _time.time()
+            evidence_revision += 1
+            stall_checkpoint_pass_n = 0
+            stall_checkpoint_evidence_revision = -1
+
         async def _save_hunt(done_turn: int) -> None:
-            await _persist_hunt_clock(project_id, rid, snapshot_hunt(
+            snapshot = snapshot_hunt(
                 turn=done_turn,
                 elapsed_sec=_time.monotonic() - t_start,
                 reviewed_elapsed_sec=(
@@ -2268,14 +3945,33 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 idle_sec=max(0.0, _time.monotonic() - last_node_growth_mono),
                 idle_plans=idle_plans,
                 empty_rounds=empty_rounds,
-            ))
+                pass_n=pass_n,
+                pass_elapsed_sec=(
+                    _time.monotonic() - pass_started_mono if ctf_clocks
+                    else _time.monotonic() - attempt_started_mono
+                ),
+                pass_budget_exhausted=pass_budget_exhausted,
+            )
+            snapshot.update({
+                "last_progress_at": last_progress_at,
+                "evidence_revision": evidence_revision,
+                "stall_checkpoint_pass_n": stall_checkpoint_pass_n,
+                "stall_checkpoint_evidence_revision": stall_checkpoint_evidence_revision,
+            })
+            await _persist_hunt_clock(project_id, rid, snapshot)
 
+        wrap_save_hunt = _save_hunt
         elapsed0 = _time.monotonic() - t_start
-        if runtime_hard > 0 and elapsed0 >= runtime_hard:
+        pass_elapsed0 = _time.monotonic() - pass_started_mono
+        budget_elapsed0 = pass_elapsed0 if ctf_clocks else (_time.monotonic() - attempt_started_mono)
+        if runtime_hard > 0 and budget_elapsed0 >= runtime_hard:
+            pass_budget_exhausted = ctf_clocks
             summary = (
-                f"本猎已运行约 {format_duration_zh(elapsed0)}（≥{cap_txt} 硬上限），强制停止，记失败。"
+                f"第 {pass_n} 遍累计已运行 {format_duration_zh(budget_elapsed0)}"
+                f"（≥{cap_txt} 硬上限），本遍预算耗尽；总活跃时长 {format_duration_zh(elapsed0)}。"
             )
             pause_reason = "runtime_cap"
+            await _save_hunt(completed_turn)
             await emit(project_id, "log", {"level": "info", "message": summary}, run_id=rid)
         elif max_turns > 0 and turn >= max_turns:
             pause_reason = "turn_cap"
@@ -2284,6 +3980,9 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             )
             await emit(project_id, "log", {"level": "info", "message": summary}, run_id=rid)
         while pause_reason is None and (max_turns <= 0 or turn < max_turns):
+            if _wrong_flag_cap_stop(agent):
+                pause_reason = WRONG_FLAG_CAP_STOP_REASON
+                break
             await _sync_redteam_goal(project_id, agent, objective)
             await _src_high_is_not_done(project_id, agent, objective)
             if agent.ctx.goal_reached:
@@ -2291,25 +3990,55 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 await emit(project_id, "status", {"status": "goal_reached", "turn": turn}, run_id=rid)
                 break
             elapsed = _time.monotonic() - t_start
-            await _save_hunt(completed_turn)
-            # 仅在显式开启预算时生效；默认无预算，直到夺旗
-            if budget and elapsed > budget and not agent.ctx.goal_reached:
-                await emit(project_id, "log",
-                           {"level": "info",
-                            "message": f"达到单题时间预算 {budget}s（{completed_turn} 轮未夺旗），让出并发槽，稍后可重试。"},
-                           run_id=rid)
+            attempt_elapsed = _time.monotonic() - attempt_started_mono
+            pass_elapsed = _time.monotonic() - pass_started_mono
+            # benchmark_run_budget_sec 与 runtime cap 都扣当前遍累计，不按 run 重置。
+            budget_elapsed = pass_elapsed if ctf_clocks else attempt_elapsed
+            if budget and budget_elapsed >= budget and not agent.ctx.goal_reached:
+                pass_budget_exhausted = ctf_clocks
+                pause_reason = "runtime_cap" if ctf_clocks else pause_reason
+                summary = f"第 {pass_n} 遍累计达到单题时间预算 {budget}s（{completed_turn} 轮未夺旗）。"
+                await _save_hunt(completed_turn)
+                await emit(project_id, "log", {"level": "info", "message": summary}, run_id=rid)
                 break
-            if runtime_hard > 0 and elapsed >= runtime_hard:
+            if runtime_hard > 0 and budget_elapsed >= runtime_hard:
+                pass_budget_exhausted = ctf_clocks
                 summary = (
-                    f"本猎已运行约 {format_duration_zh(elapsed)}（≥{cap_txt} 硬上限），强制停止，记失败。"
+                    f"第 {pass_n} 遍累计已运行 {format_duration_zh(budget_elapsed)}"
+                    f"（≥{cap_txt} 硬上限），本遍预算耗尽；总活跃时长 {format_duration_zh(elapsed)}。"
                 )
                 pause_reason = "runtime_cap"
-                await emit(
-                    project_id, "log",
-                    {"level": "info", "message": summary},
-                    run_id=rid,
-                )
+                await _save_hunt(completed_turn)
+                await emit(project_id, "log", {"level": "info", "message": summary}, run_id=rid)
                 break
+            # 剩余时间不够开一个完整回合就别开（2026-12-10 审计 R6）：
+            # 开了也必然被 turn_must_close_sec 砍在半路，模型拿不到结果还白污染一次上下文。
+            #
+            # 2026-12-11 修正：只有当「回合闸 < 本遍预算」时这条判断才有意义。
+            # 若回合闸 ≥ 本遍预算（例如 env 里把 turn_must_close_sec 设成 900，
+            # 而本遍只给 600），剩下的时间永远"不够一个回合"，会**一个回合都不开**
+            # 直接空转收尾 —— 实测三个题 98 秒全部 stopped、turns=0。
+            # 那种情况下本来就由本遍预算收口，跳过这条判断即可。
+            _turn_cap = float(getattr(settings, "turn_must_close_sec", 420) or 420)
+            if (
+                ctf_clocks
+                and pass_n <= 1
+                and _turn_cap < float(runtime_hard or 0)
+                and not pass_has_room_for_turn(
+                    budget_elapsed, runtime_hard,
+                    float(getattr(settings, "turn_min_useful_sec", 180) or 180),
+                )
+            ):
+                pass_budget_exhausted = True
+                pause_reason = "runtime_cap"
+                summary = (
+                    f"本遍剩余不足一个回合（已跑 {format_duration_zh(budget_elapsed)}"
+                    f"，上限 {cap_txt}），不再开新回合，直接进收尾。"
+                )
+                await _save_hunt(completed_turn)
+                await emit(project_id, "log", {"level": "info", "message": summary}, run_id=rid)
+                break
+            await _save_hunt(completed_turn)
             if ctf_clocks:
                 try:
                     _g_idle = await gstore.get_graph(project_id)
@@ -2327,7 +4056,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 ws_prog = False
                 try:
                     ws = getattr(getattr(agent, "ctx", None), "workspace_dir", None)
-                    ws_prog = workspace_has_fresh_artifact(ws, last_progress_wall)
+                    ws_prog = workspace_has_fresh_artifact(ws, last_progress_at)
                 except Exception:
                     ws_prog = False
                 local_prog = bool(cmd_prog > last_node_growth_mono or ws_prog)
@@ -2339,7 +4068,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     if new_flag:
                         last_flag_event_ts = flag_ts
                     last_node_growth_mono = _time.monotonic()
-                    last_progress_wall = _time.time()
+                    _mark_evidence_progress()
                     idle_plans, last_counted_pivots = note_graph_idle_plans(
                         idle_plans=idle_plans,
                         pivots=int(getattr(supervisor, "pivots", 0) or 0),
@@ -2366,7 +4095,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         f"攻击图已连续 {idle_plans} 个御主方案无新节点、无交旗、也无本地长计算"
                         f"（≥{graph_idle_plans_limit} 个），当前节点数 {last_node_count}，判定失败。"
                     )
-                    # P24-1：预检发现已经卡住 → 同样先升级，升级不了�����������������判失败
+                    # P24-1：预检发现已经卡住 → 同样先升级，升级不了才判失败
                     _esc = await _try_escalate_on_stall(
                         project_id=project_id,
                         agent=agent,
@@ -2389,7 +4118,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         # 不 break：本轮照常收尾，下一轮自然用新模型跑
                     else:
                         # P24-2：升级也没得升（或没配链）→ 先请 Critic 证伪一次。
-                        # 有 steer 就带着纠偏继续打，把暂停让给下一轮的���������������定。
+                        # 有 steer 就带着纠偏继续打，把暂停让给下一轮的图空转判定。
                         _critic = await _maybe_consult_critic(
                             project_id=project_id,
                             graph=_g_boot, open_intents=None,
@@ -2400,10 +4129,15 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                             cfg=(project or {}).get("config") or {},
                             workspace_dir=getattr(agent, "workspace_dir", "") or "",
                             stall_class=str(getattr(supervisor, "stall_class", "") or ""),
+                            turn=turn,
+                            flags=int(getattr(agent.ctx, "flags_correct", 0) or 0),
+                            background=critic_background,
                         )
                         if _critic:
-                            critic_ran += 1
-                            critic_block_pending = critic_steer_block_text(_critic)
+                            if not _critic.get("_background") or _critic.get("_scheduled"):
+                                critic_ran += 1
+                            if not _critic.get("_background"):
+                                critic_block_pending = critic_steer_block_text(_critic)
                             # 给纠偏后的打法一个公平窗口：重置空转计数
                             idle_plans = 0
                             last_counted_pivots = int(getattr(supervisor, "pivots", 0) or 0)
@@ -2535,8 +4269,29 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 nh = str(target or "").split(":")[0]
                 # P36-1：重绑后用【新】焦点入口验活
                 fhost, fport = _focus_entry_host_port(project)
-                if (fhost or nh) and await _tcp_alive(fhost or nh, fport):
+                entry_alive_after = bool((fhost or nh) and await _tcp_alive(fhost or nh, fport))
+                if entry_alive_after:
                     entry_down_since = None
+                    await _reset_fruitless_rebinds(project_id, project)
+                elif is_benchmark:
+                    # 重建后入口依然不可达 = 这次重建白做。连续白做说明问题不在
+                    # 「容器僵尸」而在平台侧起来不了（2026-12-09：平台给地址、
+                    # 实例 15 秒内被回收，三题各重建一次全是白做）。到上限就停手。
+                    _streak = await _bump_fruitless_rebinds(project_id, project)
+                    _limit = int(getattr(settings, "benchmark_fruitless_rebind_limit", 2) or 0)
+                    if _limit > 0 and _streak >= _limit:
+                        await emit(
+                            project_id, "log",
+                            {"level": "warn",
+                             "message": (
+                                 f"连续 {_streak} 次重建容器后入口仍不可达"
+                                 "（不是容器僵尸，是平台侧起不来或通道断），"
+                                 "停止重建并让槽，等下一遍再试。"
+                             )},
+                            run_id=rid,
+                        )
+                        pause_reason = "env_unreachable"
+                        break
                 if supervisor.halt_env and is_benchmark:
                     pause_reason = supervisor.halt_env
                     if should_mark_parent_env_closed(pause_reason):
@@ -2591,6 +4346,26 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     )
                 break
             turn += 1
+            if supervisor_background is not None:
+                # 上一回合末启动的御主若已有结果，在本回合开头的既有 drain_steer 注入；
+                # 未完成则继续后台跑，绝不 await 它。
+                supervisor_background.consume()
+            if critic_background is not None:
+                # Critic 同样只在下一回合消费；未完成/无意见都不等待、不重复调用。
+                _critic_done = critic_background.consume()
+                if _critic_done:
+                    critic_verdict = _critic_done
+                    _critic_block = critic_steer_block_text(_critic_done)
+                    if _critic_block:
+                        critic_block_pending = _critic_block
+                    await emit(
+                        project_id, "log",
+                        {"level": "info", "message": (
+                            f"Critic 后台复核结果（第 {critic_ran} 次）："
+                            f"{_clip_critic(_critic_done)}；本轮消费一次性纠偏"
+                        )},
+                        run_id=rid,
+                    )
             try:
                 await _save_hunt(turn)
             except Exception:
@@ -2702,7 +4477,9 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 lessons = []
                 evo_text = ""
 
-            open_intents = await gstore.list_open_intents(project_id)
+            open_intents = _retry_frontier(
+                await gstore.list_open_intents(project_id), graph, fresh_angle_active, limit=5,
+            )
             prefer = supervisor.drain_prefer_tactics()
             verified = has_verified_asset(graph) and not supervisor.entry_identity_mismatch
             cats = verified_finding_categories(graph) if verified else frozenset()
@@ -2865,7 +4642,9 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         project_id, needs_oracle=True, run_id=rid,
                     )
                 await gstore.defer_local_closeout_for_remaining_flags(project_id, run_id=rid)
-                open_intents = await gstore.list_open_intents(project_id)
+                open_intents = _retry_frontier(
+                    await gstore.list_open_intents(project_id), graph, fresh_angle_active, limit=5,
+                )
             except Exception:
                 pass
             bind = getattr(supervisor, "binding", None)
@@ -2917,11 +4696,23 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 exclude |= set(avoid_tacs or ())
             extra: list[dict] = []
             if not claim_unverified:
-                extra = await gstore.list_frontier_intents(
-                    project_id, limit=8 if peer_entries else 3,
-                    exclude_strategies=exclude,
-                    prefer_tactics=bind_prefer or prefer,
-                )
+                if fresh_angle_active:
+                    def _fresh_not_excluded(item: dict) -> bool:
+                        strategy = str(item.get("strategy_key") or "")
+                        tactic = strategy.split("::")[-1] if "::" in strategy else strategy
+                        return strategy not in exclude and tactic not in exclude
+
+                    fresh_pool = [i for i in oi if _fresh_not_excluded(i)]
+                    fresh_pool += list(graph.get("disproved") or [])
+                    extra = retry_policy.fresh_angle_frontier(
+                        fresh_pool, limit=8 if peer_entries else 3,
+                    )
+                else:
+                    extra = await gstore.list_frontier_intents(
+                        project_id, limit=8 if peer_entries else 3,
+                        exclude_strategies=exclude,
+                        prefer_tactics=bind_prefer or prefer,
+                    )
                 if peer_entries:
                     extra = [i for i in extra if not _intent_cites_peer(i, peer_entries)]
             assigned = pick_bound_assigned(
@@ -2940,6 +4731,16 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 assigned = assigned[:1]
             if assigned:
                 await gstore.claim_intents(project_id, [i["id"] for i in assigned if i.get("id")], run_id=rid)
+                try:
+                    from ..hint_policy import note_hint_action
+                    dispatched = assigned[0]
+                    await note_hint_action(
+                        project, "dispatch",
+                        str(dispatched.get("id") or dispatched.get("strategy_key") or ""),
+                    )
+                except Exception:
+                    # 提示效果测量失败不得阻断派工。
+                    pass
                 await emit(
                     project_id, "log",
                     {"level": "info",
@@ -2981,15 +4782,462 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 agent.ctx.lead_tools_used = 0
             except Exception:
                 pass
-            _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
+            _set_research_context(agent, graph, turn, pass_n)
             _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
-            _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
+            # 探针（含已完成的 scout）先写库，再重读图，最后才做知识供给。
+            # 否则首轮 _knowledge_note 永远看不到刚写入的 service/credential 新事实。
+            graph, _probe_text, _kb_auto_text = await _probe_and_knowledge_note(
+                project, project_id, agent, rid, turn, completed_turn, probe_batch, graph,
+            )
+            brief = str(getattr(agent, "brief", None) or brief)
+            _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
             _methods_text = _methods_note(agent)
             _bypass_text = _bypass_note(agent)
-            _kb_auto_text = await _knowledge_note(project, project_id, agent, rid, graph)
             _family_text = await _family_note(project, project_id, rid, turn, completed_turn)
+            # 战术族耗尽硬约束（2026-12-09）：**每回合常驻**，不走 critic_block
+            # 一次性通道 —— 否则下一回合约束就消失，模型照旧同族重试。
+            _exh_text = _exhausted_note(
+                project, violations=_exhausted_violations(project, open_intents),
+            )
+            # M3 失败台账（2026-12-11）：把「已排除路径」注入本回合。
+            # 这些指纹本来就存在 intents.failure_fingerprint 里、也进了跨局蒸馏，
+            # 但**从没进过回合指令** —— 同一条死路会被下一回合/下一个从者/下一遍重走。
+            _excluded_text = ""
+            _ex_list: list = []
+            try:
+                from ..graph.store import excluded_paths as _excluded_paths
+                _ex = await _excluded_paths(project_id, limit=5)
+                _ex_list = list(_ex or [])
+                if _ex:
+                    _excluded_text = (
+                        "【已排除路径（同一失败指纹累计 ≥2 次，不要再原样重试）】\n"
+                        + "\n".join(
+                            f"- [{int(x['count'])} 次] {x['fingerprint'][:120]}"
+                            + (f"（{x['strategy']}）" if x.get("strategy") else "")
+                            for x in _ex
+                        )
+                        + "\n换入口/换协议/换认证面；若确认是环境问题，先在台账里写清再换。"
+                    )
+            except Exception:
+                _excluded_text = ""
+            try:
+                from ..mechanisms import enabled as _mech_on2
+                if not _mech_on2("excluded"):
+                    _excluded_text = ""
+            except Exception:
+                pass
+            # M5 三层停损（2026-12-11）：判「无效」而不只是「重复」。
+            # antispin 只看整条命令重复；模型每次改一个参数就能绕过。这里按
+            # 「工具+归一化路径」签名与失败关键词聚类，命中只提示、不拦截。
+            _stopsig_text = ""
+            try:
+                from ..agents.stoploss import collect_signals as _collect_stop
+                from ..agents.stoploss import stop_note as _stop_note
+                _stop_rows = await _recent_events_rows(project_id, rid, limit=40)
+                _stop_sig = _collect_stop(_stop_rows)
+                _stopsig_text = _stop_note(_stop_sig)
+                # 工具层实时采样到的信号优先（它能看到两次回合边界之间的跨越）
+                _pend = getattr(agent.ctx, "pending_stoploss", None)
+                if not isinstance(_pend, dict):
+                    try:
+                        from ..agents.tools import peek_pending_stoploss as _peek
+                        _pend = _peek(project_id)
+                    except Exception:
+                        _pend = None
+                if isinstance(_pend, dict) and _pend.get("note"):
+                    if not _stopsig_text:
+                        _stopsig_text = str(_pend.get("note"))
+                    if _pend.get("kind"):
+                        _stop_sig = dict(_stop_sig)
+                        _stop_sig["top_kind"] = _pend.get("kind")
+                        _stop_sig["top_path"] = _pend.get("path") or _stop_sig.get("top_path")
+                    try:
+                        agent.ctx.pending_stoploss = None
+                    except Exception:
+                        pass
+                # M5 → M3 落账：命中一次就记一次，否则 `excluded_paths()` 只能等
+                # 「模型主动否证 Intent」这种稀缺事件，注入面永远空转。
+                if _stopsig_text and _stop_sig.get("top_kind"):
+                    # 2026-12-15 审计 §9.3-②：原来取 `open_intents[0]` ——
+                    # 那是"第一个还开着的意图"，**跟这次失败没关系**，
+                    # 于是台账把别的战术标成"别再试"（可能标错正确战术）。
+                    # 现在取**最近真正失败过**的那个意图：按 failure_fingerprint
+                    # 匹配本回合的失败类型，找不到就留空（宁可空着也别标错）。
+                    _tac = ""
+                    _fp_now = str(_stop_sig.get("top_kind") or "")
+                    for _it in reversed(list(open_intents or [])):
+                        _ff = str((_it or {}).get("failure_fingerprint") or "")
+                        if not _ff:
+                            continue
+                        if _fp_now and f"[{_fp_now}]" not in _ff:
+                            continue
+                        _sk = str((_it or {}).get("strategy_key") or "")
+                        _tac = _sk.split("::")[-1] if "::" in _sk else _sk
+                        break
+                    from ..graph.store import record_stoploss_ledger as _record_sl
+                    _sl_item = await _record_sl(
+                        project_id, tactic=_tac,
+                        kind=str(_stop_sig.get("top_kind") or ""),
+                        path=str(_stop_sig.get("top_path") or ""),
+                    )
+                    # 可观测性（审计报告的「静默降级」通病）：命中就落一条，
+                    # 否则"停损到底有没有生效"只能靠事后复算。
+                    try:
+                        await emit(
+                            project_id, "log",
+                            {"level": "info", "message": (
+                                f"停损命中：战术={_tac or '(未知)'} 类型={_stop_sig.get('top_kind')} "
+                                f"命中次数={int((_sl_item or {}).get('count') or 0)} "
+                                f"路径={str(_stop_sig.get('top_path') or '')[:60]}"
+                            )},
+                            run_id=rid,
+                        )
+                    except Exception:
+                        pass
+            except Exception:
+                _stopsig_text = ""
+            # 档案控制：停损**判定与记账**始终做（台账是 M3 的数据源），
+            # 只是不注入到指令里 —— 否则 off 组就没有"已排除路径"可读。
+            try:
+                from ..mechanisms import enabled as _mech_on3
+                if not _mech_on3("stoploss"):
+                    _stopsig_text = ""
+            except Exception:
+                pass
+            # M12：第 2/3 遍的「反向开局」框架（用上面同一份已排除数据）
+            # 2026-12-12 审计核验：M3 与 M5 说的是同一件事（"别原样重试，换维度"）。
+            # M3 有内容时就不再单独注入 M5 文本 —— 省 ~120 字/回合，且避免两个阈值互相矛盾。
+            # M5 仍然负责**判定与记账**（台账/日志照旧），只是渲染交给 M3。
+            if _excluded_text and _stopsig_text:
+                _stopsig_text = ""
+                try:
+                    await emit(project_id, "log", {
+                        "level": "info",
+                        "message": "停损文本已并入「已排除路径」块（M3 与 M5 同源去重）",
+                    }, run_id=rid)
+                except Exception:
+                    pass
+            _pass_frame_text = _pass_frame_note(pass_n, _ex_list)
+            try:
+                from ..mechanisms import enabled as _mech_on4
+                if not _mech_on4("frame"):
+                    _pass_frame_text = ""
+            except Exception:
+                pass
+            # M4 观察者：规则先筛，值得才请一次小模型；只给一句话建议、不打断。
+            # 与 stoploss 的分工：stoploss 判"同一条路撞了几次"，观察者判"这几步整体有没有走偏"。
+            _observer_text = ""
+            # 预初始化：两个协程变量必须在 try 之外定义，否则 try 里抛异常时
+            # 下面的 gather 块读到的是未绑定局部变量（同样的 P0 形态，不重犯）。
+            _obs_task = None
+            _rf_task = None
+            try:
+                from ..agents.observer import (
+                    format_note as _obs_note,
+                    observe as _obs,
+                    should_observe as _obs_should,
+                )
+                # 优先项目级缓冲（与 ctx 生命周期解耦），再退 ctx，最后退事件库
+                _obs_trace = []
+                try:
+                    from ..agents.tools import recent_trace as _rtrace
+                    _obs_trace = _rtrace(project_id)
+                except Exception:
+                    _obs_trace = []
+                if not _obs_trace:
+                    _obs_trace = getattr(agent.ctx, "recent_trace", None) or []
+                # 跨回合窗口（2026-12-12）：只看最近 12 条时，一遍 3~4 个回合还长不出"打转"
+                try:
+                    from ..agents.tools import _OBSERVER_TRACE_WINDOW as _OW
+                    _obs_trace = list(_obs_trace)[-_OW:]
+                except Exception:
+                    _obs_trace = list(_obs_trace)[-24:]
+                _obs_min = int(getattr(settings, "observer_min_tool_results", 6) or 6)
+                # ctx 里的环形缓冲不一定和 MCP 工具侧是同一个对象（复核对/会话重开
+                # 会重建 AgentContext）。那就退到事件库——与 stoploss 同源，保证有数据。
+                if len([x for x in _obs_trace if isinstance(x, dict)]) < _obs_min:
+                    _obs_trace = [
+                        {"tool": (r.get("payload") or {}).get("tool"),
+                         "text": " ".join(str((r.get("payload") or {}).get(k) or "")
+                                          for k in ("stdout_preview", "stderr_preview", "error", "reason"))[:400],
+                         "url": (r.get("payload") or {}).get("url"),
+                         "command": (r.get("payload") or {}).get("command")}
+                        for r in (_stop_rows or [])
+                        if str(r.get("type") or "") == "tool_result"
+                    ][-12:]
+                # 2026-12-15 P0 修复：判定逻辑抽成纯函数 `_observer_gate`。
+                # 原来 `_obs_gate` 只在"档案关闭"分支赋值，默认档案 all 走到读取时
+                # 是未绑定局部变量 → NameError → 被外层吞掉 → 观察者静默消失。
+                _obs_gate = _observer_gate(
+                    _obs_trace, min_results=_obs_min,
+                    min_kinds=int(getattr(settings, "observer_min_kinds", 2) or 2),
+                    min_repeat=int(getattr(settings, "observer_min_repeat", 3) or 3),
+                )
+                # 每遍记一次门槛判定：否则"观察者到底有没有被请"在运行时是黑盒
+                # （审计里"静默降级"的老毛病）。
+                if int(getattr(agent.ctx, "observer_gate_pass", 0) or 0) != int(pass_n):
+                    try:
+                        agent.ctx.observer_gate_pass = int(pass_n)
+                    except Exception:
+                        pass
+                    try:
+                        await emit(
+                            project_id, "log",
+                            {"level": "info", "message": (
+                                f"观察者门槛：轨迹 {len(_obs_trace)} 条"
+                                f"（需 ≥{_obs_min} 且有打转苗头）→ "
+                                f"{'请模型' if _obs_gate else '本回合跳过'}"
+                            )},
+                            run_id=rid,
+                        )
+                    except Exception:
+                        pass
+                # 2026-12-15 审计 §9.3-⑥：观察者与反驳者原来是**串行 await**
+                # （各 20s 上限）→ 最坏 40s，占回合 9.5%。改成起协程、最后一起 gather。
+                if _obs_gate:
+                    _obs_task = asyncio.ensure_future(_obs(
+                        _obs_trace,
+                        context_line=f"{target or ''} 第 {pass_n} 遍 第 {turn} 回合",
+                        project_id=project_id,
+                    ))
+            except Exception:
+                _observer_text = ""
+            # 实例重建提示（2026-12-12）：换过容器后平台旗值可能重新生成，
+            # 别沿用旧值（实测有 3 次「同一值先 duplicate 后 wrong」就是拿旧值交的）。
+            _epoch_text = ""
+            try:
+                _pcfg2 = (project or {}).get("config") or {}
+                _cleared = int(_pcfg2.get("flag_epoch_cleared") or 0)
+                _epoch = int(_pcfg2.get("instance_epoch") or 0)
+                if _cleared and _cleared == _epoch and int(getattr(agent.ctx, "flags_correct", 0) or 0) < int(
+                        getattr(agent.ctx, "flags_needed", 1) or 1):
+                    _epoch_text = (
+                        "【实例已重建】本题换过容器实例，平台上的旗值可能已重新生成："
+                        "不要复用之前记下的值，从当前实例重新读；旧值会被判错。"
+                    )
+            except Exception:
+                _epoch_text = ""
+            # M10 反驳者（2026-12-12）：每回合最多挑一条高价值 finding 质疑证据强度。
+            # 只挑战、不裁决：不删 finding、不改图；同一 finding 只反驳一次。
+            _refute_text = ""
+            try:
+                from ..agents.refuter import (
+                    REFUTED_KEY as _RF_KEY,
+                    pick_claim as _rf_pick,
+                    refute as _rf_call,
+                    render_note as _rf_note,
+                )
+                _rf_state = dict(((project or {}).get("config") or {}).get(_RF_KEY) or {})
+                _rf_claim = _rf_pick(
+                    await db.fetchall(
+                        "SELECT id, category, title, description, evidence, poc_curl "
+                        "FROM findings WHERE project_id=? ORDER BY created_at DESC LIMIT 12",
+                        (project_id,),
+                    ),
+                    refuted=_rf_state,
+                )
+                # 2026-12-15：与观察者同样的形态修正 —— 判定抽成纯函数，
+                # 避免"只在关闭分支赋值"这种未绑定局部变量形态。
+                if not _refuter_enabled():
+                    _rf_claim = None
+                if _rf_claim:
+                    _rf_task = asyncio.ensure_future(
+                        _rf_call(_rf_claim, project_id=project_id)
+                    )
+            except Exception:
+                _refute_text = ""
+
+            # 2026-12-15 审计 §9.3-⑥：观察者与反驳者的模型调用**并行**执行。
+            # 原来是一串 await（各 20s 上限）→ 最坏 40s，占回合 9.5%。
+            # 现在两个协程都已起好，这里一次性 gather：总耗时 = max 而非 sum。
+            if _obs_task is not None or _rf_task is not None:
+                _pending = [x for x in (_obs_task, _rf_task) if x is not None]
+                try:
+                    _done = await asyncio.gather(*_pending, return_exceptions=True)
+                except BaseException:
+                    # D-4（2026-12-16 审计）：gather 中途被取消（回合撞闸 /
+                    # 未捕获异常）时，两个模型调用任务必须一起取消 ——
+                    # 否则它们跑到 20s 上限白烧配额，还会在下一回合才写状态（竞态）。
+                    for _t in _pending:
+                        if _t is not None and not _t.done():
+                            _t.cancel()
+                    raise
+                finally:
+                    for _t in _pending:
+                        if _t is not None and not _t.done():
+                            _t.cancel()
+                if not isinstance(_done, (list, tuple)):
+                    _done = []
+                _obs_res = None
+                _rf_res = None
+                _i = 0
+                if _obs_task is not None:
+                    _v = _done[_i] if _i < len(_done) else None
+                    _i += 1
+                    _obs_res = None if isinstance(_v, BaseException) else _v
+                if _rf_task is not None:
+                    _v = _done[_i] if _i < len(_done) else None
+                    _rf_res = None if isinstance(_v, BaseException) else _v
+                # —— 观察者结果处理（原来在 await 之后，现在在 gather 之后）——
+                try:
+                    if _obs_res is None:
+                        _omsg = "观察者：调用失败/超时（不影响流程）"
+                    else:
+                        _omsg = (
+                            f"观察者判定：{_obs_res.get('verdict')}"
+                            + (f" — {str(_obs_res.get('advice') or '')[:80]}"
+                               if _obs_res.get("advice") else "")
+                        )
+                    await emit(project_id, "log", {"level": "info", "message": _omsg}, run_id=rid)
+                except Exception:
+                    pass
+                try:
+                    if _obs_res and str(_obs_res.get("verdict")) != "ok":
+                        _obs_hits = int(getattr(agent.ctx, "observer_hits", 0) or 0) + 1
+                        try:
+                            agent.ctx.observer_hits = _obs_hits
+                        except Exception:
+                            pass
+                        _observer_text = _obs_note(
+                            _obs_res, hits=_obs_hits,
+                            interrupt_after=int(getattr(settings, "observer_interrupt_after", 2) or 0),
+                        )
+                        try:
+                            await emit(
+                                project_id, "log",
+                                {"level": "info", "message": (
+                                    f"观察者：{_obs_res.get('verdict')} — "
+                                    f"{str(_obs_res.get('advice') or '')[:100]}"
+                                )},
+                                run_id=rid,
+                            )
+                        except Exception:
+                            pass
+                    elif _obs_res:
+                        try:
+                            agent.ctx.observer_hits = 0
+                        except Exception:
+                            pass
+                except Exception:
+                    _observer_text = ""
+                # —— 反驳者结果处理 ——
+                try:
+                    if _rf_claim and _rf_res is not None:
+                        _rf_note_text = _rf_note(_rf_res, _rf_claim)
+                        try:
+                            from ..projects import update_config as _upd_cfg
+                            _rf_state[str(_rf_claim.get("id"))] = {
+                                "verdict": _rf_res.get("verdict"), "at": int(time.time()),
+                            }
+                            _cfg_new = dict((project or {}).get("config") or {})
+                            _cfg_new[_RF_KEY] = _rf_state
+                            await _upd_cfg(project_id, _cfg_new)
+                            project["config"] = _cfg_new
+                        except Exception:
+                            pass
+                        try:
+                            await emit(project_id, "log", {
+                                "level": "info",
+                                "message": (
+                                    f"反驳者：{_rf_res.get('verdict')} — "
+                                    f"{str(_rf_claim.get('title') or '')[:60]}"
+                                    + (f"（{_rf_res.get('why')[:60]}）" if _rf_res.get("why") else "")
+                                ),
+                            }, run_id=rid)
+                        except Exception:
+                            pass
+                        _refute_text = _rf_note_text
+                except Exception:
+                    _refute_text = ""
+
+            # M11 候选意图（2026-12-12）：按图结构确定性给出结构性缺口提示。
+            # 只进指令、不写 intents 表 —— 写了就等于代码替模型定方向，会污染 M3/M5 台账。
+            _seed_text = ""
+            try:
+                from ..agents.intent_seed import render_seeds as _seed_render, seed_intents as _seed
+                _seed_text = _seed_render(_seed(
+                    (graph or {}).get("nodes") or [],
+                    open_intents=open_intents,
+                    flags_found=int(getattr(agent.ctx, "flags_correct", 0) or 0),
+                    flags_needed=int(getattr(agent.ctx, "flags_needed", 1) or 1),
+                    limit=3,
+                ))
+            except Exception:
+                _seed_text = ""
+            try:
+                from ..mechanisms import enabled as _mech_on7
+                if not _mech_on7("seed"):
+                    _seed_text = ""
+            except Exception:
+                pass
+            # M9 同族派卡：按目标指纹把别题已验证的打法搬过来（只读、不改状态）
+            _kin_text = ""
+            try:
+                from ..memory.family import (
+                    family_lessons as _fam,
+                    render_family_lessons as _fam_render,
+                    tech_tokens_from_graph as _fam_tech,
+                )
+                _kin_text = _fam_render(await _fam(
+                    project, limit=3, tech=_fam_tech(graph),
+                ))
+            except Exception:
+                _kin_text = ""
+            try:
+                from ..mechanisms import enabled as _mech_on8
+                if not _mech_on8("kin"):
+                    _kin_text = ""
+            except Exception:
+                pass
+            # fresh 指令只给本遍首个 lead；worker 仍拿共享事实与原 steering。
+            # 必须在 binding/anti-spin 都更新完后分叉，避免普通 run 丢最新局面指令。
+            lead_steering = steering
+            # 只在回合边界评估：等待 run_turn 中的模型响应不会被当成无证据。
+            # 标记先于注入保存，同遍崩溃恢复也不会重发；本逻辑没有 break/加时。
+            if ctf_clocks:
+                checkpoint_event = stall_checkpoint_decision(
+                    now_ts=_time.time(),
+                    last_progress_at=last_progress_at,
+                    pass_n=pass_n,
+                    evidence_revision=evidence_revision,
+                    checkpoint_pass_n=stall_checkpoint_pass_n,
+                    checkpoint_evidence_revision=stall_checkpoint_evidence_revision,
+                )
+                if checkpoint_event:
+                    stall_checkpoint_pass_n = pass_n
+                    stall_checkpoint_evidence_revision = evidence_revision
+                    checkpoint_note = _stall_checkpoint_lead_note(checkpoint_event)
+                    lead_steering = (
+                        lead_steering + "\n" + checkpoint_note
+                        if lead_steering else checkpoint_note
+                    )
+                    await emit(
+                        project_id, "stall_checkpoint", checkpoint_event, run_id=rid,
+                    )
+                    await _save_hunt(turn)
+            if fresh_angle_lead:
+                lead_steering = (
+                    lead_steering + "\n" + fresh_angle_lead
+                    if lead_steering else fresh_angle_lead
+                )
+            # 注入体积自检（2026-12-12）：9 段文本叠加后会不会把指令顶爆？
+            # 没有这条数据就只能靠感觉。每回合记一行，跑完直接看数字。
+            try:
+                _sizes = {
+                    "ckpt": len(_ckpt_text or ""), "epoch": len(_epoch_text or ""),
+                    "frame": len(_pass_frame_text or ""), "seed": len(_seed_text or ""),
+                    "excl": len(_excluded_text or ""), "kin": len(_kin_text or ""),
+                    "stop": len(_stopsig_text or ""), "refute": len(_refute_text or ""),
+                }
+                await emit(project_id, "log", {
+                    "level": "info",
+                    "message": "注入块：" + " ".join(f"{k}={v}" for k, v in _sizes.items())
+                               + f" 合计={sum(_sizes.values())}字",
+                }, run_id=rid)
+            except Exception:
+                pass
             instruction = _build_instruction(
-                turn, target, graph, open_intents, steering, objective,
+                turn, target, graph, open_intents, lead_steering, objective,
                 assigned=assigned, brief=brief, postex_phase=agent.ctx.postex_phase,
                 evolution=evo_text, peer_entries=peer_entries,
                 entry_kind=getattr(agent.ctx, "entry_kind", "") or "",
@@ -3008,15 +5256,26 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                          + (("\n" + _bypass_text) if _bypass_text else "")
                          + (("\n" + _methods_text) if _methods_text else "")
                          + (("\n" + _family_text) if _family_text else "")
+                         + (("\n" + _exh_text) if _exh_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
-                         + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")),
+                         + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")
+                         + (("\n" + _pass_frame_text) if _pass_frame_text else "")
+                         + (("\n" + _refute_text) if _refute_text else "")
+                         + (("\n" + _seed_text) if _seed_text else "")
+                         + (("\n" + _observer_text) if _observer_text else "")
+                         + (("\n" + _ckpt_text) if _ckpt_text else "")
+                         + (("\n" + _epoch_text) if _epoch_text else "")
+                         + (("\n" + _kin_text) if _kin_text else "")
+                         + (("\n" + _excluded_text) if _excluded_text else "")
+                         + (("\n" + _stopsig_text) if _stopsig_text else "")),
             )
             # P24-2：Critic 意见是**一次性**注入 —— 本轮没消化就丢弃，
             # 不允许它常驻（否则模型会把它当成永久禁令）。
             critic_block_pending = ""
             critic_verdict = None
+            fresh_angle_lead = ""
             if hang_note:
                 instruction = f"{hang_note}\n\n{instruction}"
                 hang_note = ""
@@ -3045,16 +5304,31 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 ):
                     yield_to_advisor = True
                     turn_timeout = yield_sec if turn_timeout <= 0 else min(turn_timeout, yield_sec)
-                if budget:
-                    remaining = budget - (_time.monotonic() - t_start)
-                    if remaining <= 0:
+                formal_caps = [float(x) for x in (budget, runtime_hard) if float(x or 0) > 0]
+                if formal_caps:
+                    elapsed_for_budget = (
+                        _time.monotonic() - pass_started_mono if ctf_clocks
+                        else _time.monotonic() - attempt_started_mono
+                    )
+                    remaining = min(formal_caps) - elapsed_for_budget
+                    # 20/40/60 是包含收尾的总预算：最后 30 秒不再开攻击回合。
+                    attack_remaining = _attack_budget_remaining(remaining, ctf_clocks=ctf_clocks)
+                    if attack_remaining <= 0:
+                        pass_budget_exhausted = ctf_clocks
+                        pause_reason = "runtime_cap"
+                        if not summary:
+                            summary = f"第 {pass_n} 遍进入 {WRAP_SECONDS:.0f}s wrap_up，只读保存与清理。"
+                        await _save_hunt(completed_turn)
                         break
-                    turn_timeout = remaining if turn_timeout <= 0 else min(remaining, turn_timeout)
+                    turn_timeout = (
+                        attack_remaining if turn_timeout <= 0
+                        else min(attack_remaining, turn_timeout)
+                    )
                 hang_sec = float(getattr(settings, "turn_hang_sec", 0) or 0)
                 try:
                     from ..agents.prompts import (
                         default_fanout_roles, ensure_live_page_reader, graph_needs_rce_hunter,
-                        graph_has_foothold,
+                        graph_has_foothold, foothold_fanout_roles,
                     )
                     if human_steers:
                         subs = default_fanout_roles(objective)
@@ -3075,15 +5349,21 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         _pcfg = (project or {}).get("config") or {}
                         if _pcfg.get("no_scene"):
                             from ..agents.prompts import attachment_fanout_roles
-                            subs = attachment_fanout_roles(subs)
+                            subs = attachment_fanout_roles(
+                                subs, category=str(_pcfg.get("ctf_category") or ""),
+                            )
                     except Exception:
                         pass
-                    # P46-4：已有立足点时，扫描工人只会拖慢收官。
-                    # P48-1：多 flag 题拿到第一个后仍要保留侦察工人，继续找剩余 flag。
+                    # P46-4：已有立足点时去掉冷侦察；但不能只留 flag-hunt，
+                    # 否则刚打出 shell 的 web-exploit/rce-hunt 热会话被冷切。
+                    # flag-hunt 始终优先保留；CTF 多 flag 还保留 lateral 跟进下一跳。
+                    # 这里只改角色表，不 restart/clear/close 任何 Pi 或 shell/channel。
                     _fc = int(((project or {}).get("config") or {}).get("flag_count") or 1)
                     _got = int(getattr(getattr(agent, "ctx", None), "flags_correct", 0) or 0)
-                    if graph_has_foothold(graph) and objective_allows_flag(objective) and not (_fc > 1 and _got > 0):
-                        subs = [r for r in subs if r == "flag-hunt"] or ["flag-hunt"]
+                    if graph_has_foothold(graph) and objective_allows_flag(objective):
+                        subs = foothold_fanout_roles(
+                            subs, objective, flag_count=_fc, flags_correct=_got,
+                        )
                     # P67-M3：卡题 → 追加一个**不同角度**的副手（D@wnEdg3 的多路对冲）。
                     # 触发：连续若干轮图无新增（或本轮步数过多）且还没交旗。
                     try:
@@ -3172,13 +5452,8 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 # （图/台账/意图必须共享，否则工人看不到局面）。
                 worker_instruction = ""
                 worker_view = "worker"
-                _kb_text = await _kb_nudge_logged(project_id, agent, graph, turn)
-                _handoff_text = await _handoff_note(project_id, rid, turn, completed_turn)
-                _probe_text = await _entry_probe_note(project, project_id, rid, turn, completed_turn)
-                _methods_text = _methods_note(agent)
-                _bypass_text = _bypass_note(agent)
-                _kb_auto_text = await _knowledge_note(project, project_id, agent, rid, graph)
-                _family_text = await _family_note(project, project_id, rid, turn, completed_turn)
+                # 直接复用 lead 上方已经计算的 _probe/_kb/_handoff 等文本。
+                # 这些 note 有幂等/一次性语义，重复调用会让真正执行任务的 worker 拿到空串。
                 try:
                     worker_instruction = _build_instruction(
                         turn, target, graph, open_intents, steering, objective,
@@ -3195,21 +5470,31 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         worker_view="worker",
                         flag_progress=_flag_progress(project, agent),
                         flag_closure=_flag_closure(project, agent, graph),
-                        coverage=(_coverage(project, agent, graph, turn)
+                coverage=(_coverage(project, agent, graph, turn)
                          + (("\n" + _probe_text) if _probe_text else "")
                          + (("\n" + _handoff_text) if _handoff_text else "")
                          + (("\n" + _kb_auto_text) if _kb_auto_text else "")
                          + (("\n" + _bypass_text) if _bypass_text else "")
                          + (("\n" + _methods_text) if _methods_text else "")
                          + (("\n" + _family_text) if _family_text else "")
+                         + (("\n" + _exh_text) if _exh_text else "")
                          + (("\n" + _kb_text) if _kb_text else "")
                          + (("\n" + _bb) if (_bb := _blackboard_note(agent)) else "")
                          + (("\n" + _fc) if (_fc := await _flag_candidate_note(project, agent)) else "")
-                         + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")),
+                         + (("\n" + _uf) if (_uf := await _unsubmitted_flag_note(project, agent)) else "")
+                         + (("\n" + _pass_frame_text) if _pass_frame_text else "")
+                         + (("\n" + _refute_text) if _refute_text else "")
+                         + (("\n" + _seed_text) if _seed_text else "")
+                         + (("\n" + _observer_text) if _observer_text else "")
+                         + (("\n" + _ckpt_text) if _ckpt_text else "")
+                         + (("\n" + _epoch_text) if _epoch_text else "")
+                         + (("\n" + _kin_text) if _kin_text else "")
+                         + (("\n" + _excluded_text) if _excluded_text else "")
+                         + (("\n" + _stopsig_text) if _stopsig_text else "")),
                     )
                 except Exception:
                     worker_instruction = ""
-                # P37-6：回合起点的高水位，回合结束只回收这一回合的新增
+                # P37-6：回合起点最高水位，回合结束只回收这一回合的新增
                 _turn_marks: dict = {}
                 try:
                     from ..agents.turn_lessons import capture_marks as _cap_marks
@@ -3297,7 +5582,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         run_id=rid,
                     )
                     try:
-                        await agent.begin_fresh_session()
+                        await agent.restart_hunt_sessions()
                         agent.set_run(rid)
                     except Exception:
                         pass
@@ -3315,7 +5600,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                                 "message": f"本回合无任何工具/有效输出（连续空回合 {empty_streak}），疑似会话已死，开全新 Pi。"},
                                run_id=rid)
                     try:
-                        await agent.begin_fresh_session()
+                        await agent.restart_hunt_sessions()
                         agent.set_run(rid)
                         supervisor.note_exec_fault("empty turn / dead session")
                         await emit(project_id, "log",
@@ -3362,17 +5647,47 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         continue
                     result = {"text": "", "tool_uses": 0, "task_subagents": []}
                 empty_streak = 0
-            except asyncio.TimeoutError:
-                # report_flag 可能在回合超时边界刚好完成。先读取共享上下文，
-                # 避免已被平台接受的最后一枚 flag 被误记成 stopped/idle。
+            except TurnCleanupError as exc:
+                # 旧任务未终结时绝不能落入普通超时重试；本 run 非成功停止。
+                if _wrong_flag_cap_stop(agent):
+                    pause_reason = WRONG_FLAG_CAP_STOP_REASON
+                    break
                 if agent.ctx.goal_reached:
                     goal = True
                     await emit(project_id, "status", {"status": "goal_reached", "turn": turn}, run_id=rid)
                     break
-                if budget and (_time.monotonic() - t_start) >= budget:
-                    await emit(project_id, "log",
-                               {"level": "info", "message": f"单题时间预算 {budget}s 到，让出并发槽，稍后可重试。"},
-                               run_id=rid)
+                pause_reason = TURN_CLEANUP_STOP_REASON
+                summary = str(exc)[:500]
+                await emit(project_id, "log", {
+                    "level": "error",
+                    "message": summary + "；本 run 已停止，避免下一轮共享旧上下文/会话。",
+                }, run_id=rid)
+                break
+            except asyncio.TimeoutError:
+                # report_flag 可能在回合超时边界刚好完成。先读取共享上下文，
+                # 区分真实满旗与独立的错旗熔断，避免把最后一枚旗误记或把熔断误记成功。
+                if _wrong_flag_cap_stop(agent):
+                    pause_reason = WRONG_FLAG_CAP_STOP_REASON
+                    break
+                if agent.ctx.goal_reached:
+                    goal = True
+                    await emit(project_id, "status", {"status": "goal_reached", "turn": turn}, run_id=rid)
+                    break
+                formal_caps = [float(x) for x in (budget, runtime_hard) if float(x or 0) > 0]
+                elapsed_for_budget = (
+                    _time.monotonic() - pass_started_mono if ctf_clocks
+                    else _time.monotonic() - attempt_started_mono
+                )
+                attack_cap = _attack_budget_remaining(min(formal_caps), ctf_clocks=ctf_clocks) if formal_caps else 0.0
+                if formal_caps and elapsed_for_budget >= attack_cap:
+                    pass_budget_exhausted = ctf_clocks
+                    pause_reason = "runtime_cap"
+                    summary = (
+                        f"第 {pass_n} 遍累计预算 {min(formal_caps):.0f}s 进入 wrap_up，"
+                        "停止攻击并持久化 exhausted。"
+                    )
+                    await _save_hunt(completed_turn)
+                    await emit(project_id, "log", {"level": "info", "message": summary}, run_id=rid)
                     break
                 if yield_to_advisor:
                     turn_yielded = True
@@ -3455,7 +5770,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                             run_id=rid,
                         )
                         try:
-                            await agent.begin_fresh_session()
+                            await agent.restart_hunt_sessions()
                             agent.set_run(rid)
                         except Exception:
                             pass
@@ -3482,6 +5797,9 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         await _save_hunt(completed_turn)
                         continue
             except asyncio.CancelledError:
+                if _wrong_flag_cap_stop(agent):
+                    pause_reason = WRONG_FLAG_CAP_STOP_REASON
+                    break
                 await _src_high_is_not_done(project_id, agent, objective)
                 if agent.ctx.goal_reached:
                     goal = True
@@ -3489,6 +5807,9 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     break
                 raise
             except Exception as e:  # DSH/会话错误：记录；致命错误立刻开全新会话，避免空转打爆
+                if _wrong_flag_cap_stop(agent):
+                    pause_reason = WRONG_FLAG_CAP_STOP_REASON
+                    break
                 await _src_high_is_not_done(project_id, agent, objective)
                 if agent.ctx.goal_reached:
                     goal = True
@@ -3508,7 +5829,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                             run_id=rid,
                         )
                         try:
-                            await agent.begin_fresh_session()
+                            await agent.restart_hunt_sessions()
                             agent.set_run(rid)
                         except Exception:
                             pass
@@ -3552,7 +5873,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                             # 退避：避免 1s 内连崩 5 次立刻熔断（与内存无关，给 CLI spawn 喘息）
                             await asyncio.sleep(min(12.0, 2.0 * empty_streak))
                         else:
-                            await agent.begin_fresh_session()
+                            await agent.restart_hunt_sessions()
                             agent.set_run(rid)
                             await emit(
                                 project_id, "log",
@@ -3600,6 +5921,9 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     continue
                 await asyncio.sleep(1.5)
 
+            if _wrong_flag_cap_stop(agent):
+                pause_reason = WRONG_FLAG_CAP_STOP_REASON
+                break
             await _sync_redteam_goal(project_id, agent, objective)
             await _src_high_is_not_done(project_id, agent, objective)
             if agent.ctx.goal_reached:
@@ -3617,7 +5941,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             if sig[0] > last_node_count:
                 last_node_count = sig[0]
                 last_node_growth_mono = _time.monotonic()
-                last_progress_wall = _time.time()
+                _mark_evidence_progress()
                 graph_grew = True
             else:
                 try:
@@ -3628,7 +5952,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 ws_prog = False
                 try:
                     ws = getattr(getattr(agent, "ctx", None), "workspace_dir", None)
-                    ws_prog = workspace_has_fresh_artifact(ws, last_progress_wall)
+                    ws_prog = workspace_has_fresh_artifact(ws, last_progress_at)
                 except Exception:
                     ws_prog = False
                 local_prog = bool(cmd_prog > last_node_growth_mono or ws_prog)
@@ -3639,8 +5963,23 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 ):
                     last_flag_event_ts = flag_ts
                     last_node_growth_mono = _time.monotonic()
-                    last_progress_wall = _time.time()
+                    _mark_evidence_progress()
                     graph_grew = True
+            # 只把本回合新增 verified 证据记为提示转化，绝不记成 score。
+            try:
+                new_verified = _verified_evidence_keys(g2) - _verified_evidence_keys(graph)
+                if new_verified:
+                    from ..hint_policy import note_hint_conversion
+                    for evidence_key in sorted(new_verified):
+                        try:
+                            await note_hint_conversion(
+                                project, "evidence", evidence_key, score=False,
+                            )
+                        except Exception:
+                            pass
+            except Exception:
+                # 提示效果测量失败不得阻断证据推进或监督收尾。
+                pass
             if not ctf_clocks:
                 if sig[0] > prev_nodes or sig[2] > prev_findings:
                     empty_rounds = 0
@@ -3666,6 +6005,8 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     pivots=int(getattr(supervisor, "pivots", 0) or 0),
                     last_counted_pivots=last_counted_pivots,
                     progressed=graph_grew,
+                    # T9：默认 False（不改行为）；置 true 仅用于观测 hold 占空转的比例
+                    count_hold=bool(getattr(settings, "graph_idle_count_hold", False)),
                 )
                 if graph_idle_plans_due(idle_plans, graph_idle_plans_limit):  # P24-1 升级优先
                     summary = (
@@ -3713,10 +6054,15 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                             cfg=(project or {}).get("config") or {},
                             workspace_dir=getattr(agent, "workspace_dir", "") or "",
                             stall_class=str(getattr(supervisor, "stall_class", "") or ""),
+                            turn=turn,
+                            flags=int(getattr(agent.ctx, "flags_correct", 0) or 0),
+                            background=critic_background,
                         )
                         if _critic:
-                            critic_ran += 1
-                            critic_block_pending = critic_steer_block_text(_critic)
+                            if not _critic.get("_background") or _critic.get("_scheduled"):
+                                critic_ran += 1
+                            if not _critic.get("_background"):
+                                critic_block_pending = critic_steer_block_text(_critic)
                             # 给纠偏后的打法一个公平窗口：重置空转计数
                             idle_plans = 0
                             last_counted_pivots = int(getattr(supervisor, "pivots", 0) or 0)
@@ -3738,7 +6084,9 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                                 run_id=rid,
                             )
                             break
-            open_now = await gstore.list_open_intents(project_id)
+            open_now = _retry_frontier(
+                await gstore.list_open_intents(project_id), g2, fresh_angle_active, limit=20,
+            )
             progressed = False
             if agent.ctx.flags_correct > last_flags:
                 last_flags = agent.ctx.flags_correct
@@ -3751,26 +6099,56 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 if sig != last_sig:
                     progressed = True
             last_sig = sig
-            await _evaluate_supervisor(
-                supervisor=supervisor, project_id=project_id, rid=rid, turn=turn,
-                graph=g2, flags=last_flags, project=project, brief=brief,
-                summary=summary if isinstance(summary, str) else "",
-                result=result or {}, target=target, scope=scope,
-                assigned=assigned, open_intents=open_now,
-                record_progress=False,
-            )
+            # 原同步点：await _evaluate_supervisor(...)；现在仅入后台队列。
+            # 完成结果由下一回合 consume + 既有 drain_steer 消费，不让长调用阻塞 worker。
+            if supervisor_background is not None:
+                supervisor_background.schedule(
+                    supervisor=supervisor, project_id=project_id, rid=rid, turn=turn,
+                    graph=g2, flags=last_flags, project=project, brief=brief,
+                    summary=summary if isinstance(summary, str) else "",
+                    result=dict(result or {}), target=target, scope=scope,
+                    assigned=list(assigned or []), open_intents=list(open_now or []),
+                    record_progress=False,
+                )
             try:
                 await supervisor.record_graph_progress(graph=g2, flags=last_flags)
             except Exception:
                 pass
             # 2026-11-23（P31-5）：**每轮常规路径**检查方向性停滞信号。
             # 此前信号只在 graph_idle / stall 判定点（= 已经卡住之后）才求值，
-            # 于是「flag 一直在进账但 deferred/重复失败在涨」这种最危险的状态
+            # 于是「flag 一直在进账但 deferred/重复失败在涨」的状态
             # 永远不会被发现 —— v1 场实测 3 个大题（b-01/b-02/b-03）信号
             # 全部达标（deferred 16/15/12、同族失败 6/4/3）却一次没被请 Critic。
             # 现在每轮算一次；命中就在**下一轮**把纠偏注入（不等卡死）。
             try:
                 _sig_now = await _compute_direction_signals(project_id)
+                # 战术族耗尽（2026-12-09）：同族失败达阈值 → 记入项目级集合，
+                # 后续每回合常驻注入硬约束（不走 critic_block 一次性通道）。
+                try:
+                    _new_exhausted = await _compute_family_exhaustion(project_id)
+                    if _new_exhausted:
+                        _merged = await _persist_exhausted_families(
+                            project_id, project, _new_exhausted, rid=rid,
+                        )
+                        if _merged:
+                            project = {**project, "config": {
+                                **(project.get("config") or {}),
+                                "exhausted_families": _merged,
+                            }}
+                    # 模型无视约束又被尝试同族 → 计数持久化（措辞升级为「禁止」）
+                    _cur_fails = await _compute_family_fail_counts(project_id)
+                    _vio_now = _exhausted_violations(project, _cur_fails)
+                    if _vio_now:
+                        _vmerged = await _persist_exhausted_violations(
+                            project_id, project, _vio_now, rid=rid,
+                        )
+                        if _vmerged:
+                            project = {**project, "config": {
+                                **(project.get("config") or {}),
+                                "exhausted_family_violations": _vmerged,
+                            }}
+                except Exception:
+                    pass
                 _critic = await _maybe_consult_critic(
                     project_id=project_id,
                     graph=g2, open_intents=open_now,
@@ -3782,17 +6160,26 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     workspace_dir=getattr(agent, "workspace_dir", "") or "",
                     stall_class=str(getattr(supervisor, "stall_class", "") or ""),
                     signals=_sig_now,
+                    turn=turn,
+                    flags=int(getattr(agent.ctx, "flags_correct", 0) or 0),
+                    background=critic_background,
                 )
                 if _critic:
-                    critic_ran += 1
-                    critic_block_pending = critic_steer_block_text(_critic)
-                    await emit(
-                        project_id, "log",
-                        {"level": "info",
-                         "message": f"方向性停滞信号命中（第 {critic_ran} 次）："
-                                    f"{_clip_critic(_critic)}；纠偏已注入下一轮"},
-                        run_id=rid,
-                    )
+                    if not _critic.get("_background") or _critic.get("_scheduled"):
+                        critic_ran += 1
+                    if not _critic.get("_background"):
+                        critic_block_pending = critic_steer_block_text(_critic)
+                    if not _critic.get("_background") or _critic.get("_scheduled"):
+                        await emit(
+                            project_id, "log",
+                            {"level": "info", "message": (
+                                f"Critic 后台复核已启动（第 {critic_ran} 次）；结果将在下一回合消费"
+                                if _critic.get("_background") else
+                                f"方向性停滞信号命中（第 {critic_ran} 次）："
+                                f"{_clip_critic(_critic)}；纠偏已注入下一轮"
+                            )},
+                            run_id=rid,
+                        )
             except Exception:
                 pass
             completed_turn = turn
@@ -3863,10 +6250,15 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         cfg=(project or {}).get("config") or {},
                         workspace_dir=getattr(agent, "workspace_dir", "") or "",
                         stall_class=str(getattr(supervisor, "stall_class", "") or ""),
+                        turn=turn,
+                        flags=int(getattr(agent.ctx, "flags_correct", 0) or 0),
+                        background=critic_background,
                     )
                     if _critic:
-                        critic_ran += 1
-                        critic_block_pending = critic_steer_block_text(_critic)
+                        if not _critic.get("_background") or _critic.get("_scheduled"):
+                            critic_ran += 1
+                        if not _critic.get("_background"):
+                            critic_block_pending = critic_steer_block_text(_critic)
                         try:
                             supervisor.no_progress = 0
                         except Exception:
@@ -3939,6 +6331,31 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                             else:
                                 supervisor.pending_steer = extra
                             supervisor.last_steer_turn = turn
+            # 环境事件只在当前回合完整结束后消费。另有主机开放前沿时只换路，
+            # 绝不提前把整题/父任务收工；没有其它路线才做非成功环境阻塞。
+            if not goal and not agent.ctx.goal_reached and pause_reason is None:
+                try:
+                    env_intents = await gstore.list_open_intents(project_id, limit=100)
+                except Exception:
+                    env_intents = []
+                env_decision = await _environment_decision_for_run(
+                    project, rid, g2, env_intents,
+                )
+                if env_decision.get("action") == "route_blocked":
+                    await _steer_away_from_environment_route(
+                        project_id=project_id, rid=rid, decision=env_decision,
+                        intents=env_intents, graph=g2, supervisor=supervisor,
+                    )
+                elif env_decision.get("action") == ENVIRONMENT_BLOCKED_REASON:
+                    pause_reason = ENVIRONMENT_BLOCKED_REASON
+                    summary = (
+                        f"环境完整性 {env_decision.get('kind')} 已有 "
+                        f"{env_decision.get('independent_evidence')} 项独立证据；"
+                        "没有其它主机开放前沿，本题非成功收口且不再自动重排。"
+                    )
+                    await _persist_environment_blocked(project_id, env_decision)
+                    await emit(project_id, "log", {"level": "warn", "message": summary}, run_id=rid)
+                    break
         if (
             (not goal) and (not exhausted) and (not pause_reason)
             and max_turns > 0 and turn >= max_turns
@@ -3949,13 +6366,48 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             )
             await emit(project_id, "log", {"level": "info", "message": summary}, run_id=rid)
 
-        # goal → completed；图空转/时长硬停 → error；入口不可达等 → idle
-        proj_status = final_project_status(
-            goal=goal, exhausted=exhausted, pause_reason=pause_reason,
+        # 异常/超时路径也要在本回合边界消费环境证据；正常路径已阻塞时无需重查。
+        if pause_reason != ENVIRONMENT_BLOCKED_REASON:
+            try:
+                env_graph = await gstore.get_graph(project_id)
+                env_intents = await gstore.list_open_intents(project_id, limit=100)
+                env_decision = await _environment_decision_for_run(
+                    project, rid, env_graph, env_intents,
+                )
+            except Exception:
+                env_decision = {"action": "continue"}
+            if env_decision.get("action") == ENVIRONMENT_BLOCKED_REASON:
+                goal = False
+                try:
+                    agent.ctx.goal_reached = False
+                except Exception:
+                    pass
+                pause_reason = ENVIRONMENT_BLOCKED_REASON
+                summary = (
+                    f"环境完整性 {env_decision.get('kind')} 已有 "
+                    f"{env_decision.get('independent_evidence')} 项独立证据；本题非成功收口。"
+                )
+                await _persist_environment_blocked(project_id, env_decision)
+        # 最后一跳也必须落盘：runtime/budget 的 exhausted 不能只存在本进程变量里。
+        await _save_hunt(completed_turn)
+        # goal → completed；图空转/时长硬停按现有非成功语义收官。
+        # 错旗熔断在这里再兜底一次，覆盖超时、取消和并发工具回调等边界。
+        completion = _completion_state(
+            agent, goal=goal, exhausted=exhausted, pause_reason=pause_reason,
         )
-        run_status = "completed" if goal else ("error" if proj_status == "error" else "stopped")
-        await _finish_run(rid, run_status, goal, turn, summary)
-        await update_status(project_id, proj_status)
+        goal = completion["goal"]
+        pause_reason = completion["pause_reason"]
+        proj_status = completion["project_status"]
+        run_status = completion["run_status"]
+        if pause_reason == WRONG_FLAG_CAP_STOP_REASON:
+            summary = "同一题错误 flag 达到上限，停止本题（未通关）。"
+        if pause_reason == ENVIRONMENT_BLOCKED_REASON:
+            await _close_environment_blocked_run(
+                project_id=project_id, rid=rid, turn=turn, summary=summary,
+            )
+        else:
+            await _finish_run(rid, run_status, goal, turn, summary)
+            await update_status(project_id, proj_status)
         try:
             proj_row = await get_project(project_id)
             if proj_row:
@@ -3977,13 +6429,62 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 "exhausted": exhausted,
                 "turns": turn,
                 "reason": pause_reason if pause_reason else None,
+                "environment_blocked": pause_reason == ENVIRONMENT_BLOCKED_REASON,
             },
             run_id=rid,
         )
         await _record_memory(project, project_id, goal, turn, summary, rid, applied_lesson_ids)
 
     except asyncio.CancelledError:
-        if agent is not None and agent.ctx.goal_reached:
+        run_error_reason = (
+            "user_stop" if bool(getattr(handle, "user_stop", False))
+            else "shutdown" if bool(getattr(manager, "shutting_down", False))
+            else "cancelled"
+        )
+        env_cancel_blocked = False
+        try:
+            latest = await get_project(project_id)
+            latest_cfg = (latest or {}).get("config") or {}
+            env_cancel_blocked = bool(
+                latest_cfg.get("environment_blocked")
+                or latest_cfg.get("completion_reason") == ENVIRONMENT_BLOCKED_REASON
+            )
+        except Exception:
+            env_cancel_blocked = False
+        if env_cancel_blocked:
+            goal = False
+            pause_reason = ENVIRONMENT_BLOCKED_REASON
+            if agent is not None:
+                agent.ctx.goal_reached = False
+            summary = summary or "环境完整性收口：取消边界也不得写成 goal_reached。"
+            await _close_environment_blocked_run(
+                project_id=project_id, rid=rid, turn=turn, summary=summary,
+            )
+            await emit(project_id, "status", {
+                "status": "stopped", "goal_reached": False, "turns": turn,
+                "reason": ENVIRONMENT_BLOCKED_REASON, "environment_blocked": True,
+            }, run_id=rid)
+            await _record_memory(project, project_id, False, turn, summary, rid, applied_lesson_ids)
+        elif agent is not None and _wrong_flag_cap_stop(agent):
+            goal = False
+            pause_reason = WRONG_FLAG_CAP_STOP_REASON
+            summary = "同一题错误 flag 达到上限，停止本题（未通关）。"
+            await _finish_run(rid, "stopped", False, turn, summary)
+            await update_status(project_id, "idle")
+            try:
+                proj_row = await get_project(project_id)
+                if proj_row:
+                    cfg = dict(proj_row.get("config") or {})
+                    cfg["completion_reason"] = WRONG_FLAG_CAP_STOP_REASON
+                    await update_config(project_id, cfg)
+            except Exception:
+                pass
+            await emit(project_id, "status", {
+                "status": "stopped", "goal_reached": False, "turns": turn,
+                "reason": WRONG_FLAG_CAP_STOP_REASON,
+            }, run_id=rid)
+            await _record_memory(project, project_id, False, turn, summary, rid, applied_lesson_ids)
+        elif agent is not None and agent.ctx.goal_reached:
             goal = True
             await _finish_run(rid, "completed", True, turn, summary or "本题满分")
             await update_status(project_id, "completed")
@@ -4035,7 +6536,31 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 await emit(project_id, "status", {"status": "stopped", "turns": turn}, run_id=rid)
             await _record_memory(project, project_id, goal, turn, summary, rid, applied_lesson_ids)
     except Exception as e:
-        if is_benchmark and bmk.is_environment_closed_error(e):
+        run_error_reason = f"run_error:{type(e).__name__}"
+        env_blocked_now = False
+        try:
+            latest = await get_project(project_id)
+            latest_cfg = (latest or {}).get("config") or {}
+            env_blocked_now = bool(
+                latest_cfg.get("environment_blocked")
+                or latest_cfg.get("completion_reason") == ENVIRONMENT_BLOCKED_REASON
+            )
+        except Exception:
+            env_blocked_now = False
+        if env_blocked_now:
+            # 持续 platform resource 失败在 benchmark 层已留下次数+证据；这里统一
+            # 关闭当前 run 为 stopped/非成功，而不是 error 成功或 goal_reached。
+            goal = False
+            pause_reason = ENVIRONMENT_BLOCKED_REASON
+            summary = summary or f"环境资源持续失败，当前题非成功收口：{e}"
+            await _close_environment_blocked_run(
+                project_id=project_id, rid=rid, turn=turn, summary=summary,
+            )
+            await emit(project_id, "status", {
+                "status": "stopped", "goal_reached": False,
+                "reason": ENVIRONMENT_BLOCKED_REASON, "environment_blocked": True,
+            }, run_id=rid)
+        elif is_benchmark and bmk.is_environment_closed_error(e):
             # P74：同 _abort_run_on_platform_error —— 连续 N 次才收场。
             _scope = str((project or {}).get("parent_id") or project_id or "")
             if not bmk.note_ended_signal(_scope):
@@ -4082,7 +6607,30 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             await update_status(project_id, "error")
             await emit(project_id, "status", {"status": "error"}, run_id=rid)
     finally:
-        # 评测：先关容器再还槽，下一名排队者不会撞上平台「同时最多 3 道」。
+        # 记忆快照只短等检查点（绝不取消最终蒸馏）：蒸馏交给进程级有界队列跑完，
+        # 不占 ctf_sem，也不把 90 秒蒸馏卡在 wrap、容器关闭和槽位释放前。
+        # 必要 hunt/run checkpoint 已在上面落盘；wrap 中还会用 wrap_save_hunt 再保存。
+        await _finish_record_memory(project_id)
+        # 正常结束、异常、人工停止和后端信号共用同一条有界收尾；必须先于容器轮换。
+        if supervisor_background is not None:
+            await supervisor_background.cancel()
+        if critic_background is not None:
+            await critic_background.cancel()
+        if probe_batch is not None:
+            await probe_batch.cancel()
+        if rid:
+            current = asyncio.current_task()
+            cancelled = bool(current and current.cancelling()) or run_error_reason in {
+                "cancelled", "user_stop", "shutdown",
+            }
+            wrap_reason = pause_reason or run_error_reason or ("goal_reached" if goal else "run_end")
+            save_cb = (lambda: wrap_save_hunt(completed_turn)) if wrap_save_hunt else None
+            await _wrap_up_and_cleanup(
+                agent, project, project_id, rid,
+                reason=wrap_reason, pass_n=pass_n, summary=summary,
+                save_hunt=save_cb, allow_model=not cancelled and not run_error_reason,
+            )
+        # 评测：wrap/清理完成后才关容器再还槽，下一名不会撞上残留进程。
         if is_benchmark:
             try:
                 await bmk.close_challenge(project)
@@ -4090,16 +6638,6 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 pass
         try:
             await manager.release_handle_slots(handle)
-        except Exception:
-            pass
-        if agent is not None:
-            try:
-                await agent.close()
-            except Exception:
-                pass
-        try:
-            from ..agents.pi_runtime import kill_live_for_project
-            kill_live_for_project(project_id)
         except Exception:
             pass
         handle.status = "done"
@@ -4113,7 +6651,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 pass
         parent_id = (project or {}).get("parent_id") if is_benchmark else None
         if parent_id:
-            asyncio.create_task(bmk.autopilot_tick(parent_id))
+            bmk.request_autopilot_wake(parent_id)
 
 
 def _flag_closure(project: dict | None, agent, graph: dict | None) -> str:
@@ -4124,6 +6662,77 @@ def _flag_closure(project: dict | None, agent, graph: dict | None) -> str:
         return flag_closure_block(project, graph, got)
     except Exception:
         return ""
+
+
+def _research_progress_keys(agent, graph: dict | None) -> set[str]:
+    """研究进展的节点键集合：只计算能改变下一步行动的事实。
+
+    单纯节点数会被 recon 的 info/behavior/surface 噪声刷高，永远不能触发
+    研究院。新服务、源码、凭据、立足点、漏洞和正确旗才算有效进展。
+    """
+    keys: set[str] = set()
+    negative = {"unverified", "pending", "hypothesis", "candidate", "rejected", "disproved"}
+    for node in (graph or {}).get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        tags = node.get("tags") or []
+        if isinstance(tags, str):
+            tags = re.split(r"[,\s]+", tags)
+        tagset = {str(x).lower() for x in tags}
+        if tagset & negative or node.get("verified") is False:
+            continue
+        verification = str(node.get("verification_status") or "").strip().lower()
+        if verification and verification not in {"verified", "confirmed", "passed", "true"}:
+            continue
+        typ = str(node.get("type") or "info").strip().lower()
+        key = str(node.get("key") or node.get("id") or "").strip().lower()
+        title = str(node.get("title") or "").strip().lower()
+        identity = key or f"{typ}:{title}"
+        if not identity:
+            continue
+        if typ in {"credential", "cred", "foothold", "vuln", "finding", "goal", "source", "flag", "service"}:
+            keys.add(identity)
+            continue
+        if key.startswith(("cred:", "credential:", "foothold:", "source:", "privesc:", "goal:shell")):
+            keys.add(identity)
+            continue
+        if tagset & {"credential", "cred", "getshell", "shell", "source", "privesc", "pivot", "verified"}:
+            keys.add(identity)
+    try:
+        flags = int(getattr(getattr(agent, "ctx", None), "flags_correct", 0) or 0)
+    except (TypeError, ValueError):
+        flags = 0
+    if flags:
+        keys.add(f"platform-flags:{flags}")
+    return keys
+
+
+def _set_research_context(agent, graph: dict | None, turn: int, pass_n: int) -> None:
+    """在 lead/worker 指令构造前固定本轮研究院输入。"""
+    del turn  # 研究 stall 只看有意义进展，不与图节点总数的 turn 缓存混用。
+    ctx = getattr(agent, "ctx", None)
+    if ctx is None:
+        return
+    try:
+        threshold = max(0, int(getattr(settings, "research_stall_turns", 2) or 0))
+    except (TypeError, ValueError):
+        threshold = 2
+    try:
+        ctx.research_pass_n = max(1, int(pass_n or 1))
+    except (TypeError, ValueError):
+        ctx.research_pass_n = 1
+    current_keys = _research_progress_keys(agent, graph)
+    previous_keys = getattr(ctx, "_research_progress_keys", None)
+    if previous_keys is None:
+        stall = 0
+    elif current_keys == previous_keys:
+        stall = int(getattr(ctx, "_research_progress_stall", 0) or 0) + 1
+    else:
+        stall = 0
+    ctx._research_progress_keys = set(current_keys)
+    ctx._research_progress_stall = stall
+    # 新进展必须重置；陈旧 open intent 与 recon 信息节点不再阻断研究。
+    ctx.research_stall = stall if stall >= threshold else 0
 
 
 def _analysis_stall(agent, graph: dict | None, turn: int) -> int:
@@ -4202,11 +6811,12 @@ async def _family_note(project, project_id: str, rid: str, turn: int,
 
 
 async def _knowledge_note(project, project_id: str, agent, rid: str,
-                         graph) -> str:
-    """知识库自动供给（P86）：信号（题面技术词 / 产品指纹）变了就查一次库并注入。
+                         graph, *, turn: int = 0) -> str:
+    """按局面供给知识；同一回合的 lead 与 worker 共享一份结果。
 
-    为什么不是提示词：实测 12 道真实题里模型自己调 `kb_search` 0 次。P77/P78 已经证明
-    "代码查完直接拼进指令"这条路有效，这里照同一个套路做。
+    旧实现第一次调用就消费签名，导致 lead 拿到战术卡后，真正执行利用的
+    worker 在同一回合得到空串。缓存必须带 turn：本片双方都能拿到，但下一
+    回合不重复注入同一份旧知识。
     """
     try:
         if not bool(getattr(settings, "knowledge_auto_supply", True)):
@@ -4215,6 +6825,8 @@ async def _knowledge_note(project, project_id: str, agent, rid: str,
 
         sig = _kb_sig(project, graph)
         if sig and sig == str(getattr(agent.ctx, "_kb_auto_sig", "") or ""):
+            if int(getattr(agent.ctx, "_kb_auto_turn", -1) or 0) == int(turn):
+                return str(getattr(agent.ctx, "_kb_auto_text", "") or "")
             return ""
         seen = set(getattr(agent.ctx, "_kb_auto_seen", None) or set())
         text, items = _kb_build(
@@ -4223,6 +6835,8 @@ async def _knowledge_note(project, project_id: str, agent, rid: str,
             limit_vuln=int(getattr(settings, "knowledge_auto_vulns", 2) or 2),
         )
         agent.ctx._kb_auto_sig = sig
+        agent.ctx._kb_auto_turn = int(turn)
+        agent.ctx._kb_auto_text = text if items else ""
         if not items:
             return ""
         seen |= {str(it.get("path") or "") for it in items if it.get("path")}
@@ -4233,7 +6847,7 @@ async def _knowledge_note(project, project_id: str, agent, rid: str,
         await emit(project_id, "log", {
             "level": "info",
             "message": "知识库自动命中：" + "、".join(f"{k}{v} 条" for k, v in zip(kinds, counts) if v)
-                       + "（已注入回合指令，含文件路径）",
+                       + "（已注入 lead/worker 回合指令，含文件路径）",
         }, run_id=rid or None)
         return text
     except Exception:
@@ -4264,50 +6878,220 @@ def _methods_note(agent) -> str:
         return ""
 
 
-async def _entry_probe_note(project, project_id: str, rid: str, turn: int,
-                           completed_turn: int = 0) -> str:
-    """开局探测（P77）：只在本片开头、入口没探过时跑一次。
+def _probe_setting_seconds(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(getattr(settings, name, default) or 0))
+    except (TypeError, ValueError):
+        return max(0.0, float(default))
 
-    与 handoff 同理：只用"本片走过几回合"判断时机（续跑的全局 turn 不为 0）。
+
+class _OpeningProbeBatch:
+    """同一次开局的 entry / SSH / Redis 三路并行、各自有硬上限的探测批次。
+
+    lead 最多等待 entry 的短窗口；scout 不在这个窗口里串行追加 40s/20s。所有任务
+    都先启动，再等待 entry，因此慢 scout 会后台完成，下一回合可收取命中摘要。
     """
+
+    def __init__(self, project_id: str, rid: str):
+        self.project_id = project_id
+        self.rid = rid
+        self.tasks: dict[str, asyncio.Task] = {}
+        self.started = False
+        self._first_collect = True
+        self._emitted: set[str] = set()
+        self._graph_dirty = False
+        self._entry_logged = False
+        self.entry_wait = _probe_setting_seconds("entry_probe_timeout_sec", 8.0)
+
+    def _spawn(self, name: str, awaitable, timeout: float) -> None:
+        async def bounded():
+            try:
+                # 外层再卡一次整个「探测 + 写库 + 日志」，避免内部超时之外的写库挂住。
+                return await asyncio.wait_for(awaitable, timeout=max(0.01, timeout))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return None
+
+        self.tasks[name] = asyncio.create_task(bounded(), name=f"opening-probe:{name}:{self.rid}")
+
+    def start(self, project: dict) -> None:
+        if self.started:
+            return
+        self.started = True
+        from ..entry_probe import probe_and_record
+
+        connect_wait = _probe_setting_seconds("entry_probe_connect_timeout_sec", 2.0)
+        # entry 自身已有总超时；额外的一点余量只用于把已探到的结果写图。
+        self._spawn(
+            "entry", probe_and_record(project, self.project_id, self.rid),
+            self.entry_wait + max(1.0, connect_wait),
+        )
+        if bool(getattr(settings, "scout_ssh_quick", True)):
+            from ..scout import probe_and_record as ssh_probe
+
+            ports = [
+                int(x) for x in str(getattr(settings, "scout_ssh_ports", "22,2222")).split(",")
+                if str(x).strip().isdigit()
+            ] or [22]
+            budget = _probe_setting_seconds("scout_budget_sec", 40.0)
+            self._spawn(
+                "ssh", ssh_probe(project, ssh_ports=ports, budget_sec=budget),
+                budget + 1.0,
+            )
+        if bool(getattr(settings, "scout_redis_quick", True)):
+            from ..scout import redis_probe_and_record as redis_probe
+
+            ports = [
+                int(x) for x in str(getattr(settings, "scout_redis_ports", "6379")).split(",")
+                if str(x).strip().isdigit()
+            ] or [6379]
+            budget = _probe_setting_seconds("scout_redis_budget_sec", 20.0)
+            self._spawn(
+                "redis", redis_probe(project, redis_ports=ports, budget_sec=budget),
+                budget + 1.0,
+            )
+
+    async def collect(self) -> str:
+        """只等待首轮 entry；其它任务仅在已完成时收割，不为慢任务停住 lead。"""
+        if self._first_collect:
+            self._first_collect = False
+            entry = self.tasks.get("entry")
+            if entry is not None and not entry.done() and self.entry_wait > 0:
+                # asyncio.wait 不取消慢任务；entry 的 bounded 包装负责最终硬超时。
+                await asyncio.wait({entry}, timeout=self.entry_wait)
+            # 给同刻完成的 scout 一个很短的收割窗口；asyncio 定时器同刻到期时，
+            # entry 可能先唤醒，而 SSH/Redis 回调还在就绪队列。窗口不取消慢任务。
+            await asyncio.sleep(0)
+            pending = [task for name, task in self.tasks.items() if name != "entry" and not task.done()]
+            if pending:
+                await asyncio.wait(pending, timeout=min(0.05, self.entry_wait))
+        parts: list[str] = []
+        for name, task in self.tasks.items():
+            if name in self._emitted or not task.done():
+                continue
+            self._emitted.add(name)
+            # 完成即重读图；即使超时发生在写库后，也不能让知识供给继续吃旧快照。
+            self._graph_dirty = True
+            try:
+                result = task.result()
+            except asyncio.CancelledError:
+                result = None
+            except Exception:
+                result = None
+            text = ""
+            if name == "entry":
+                text = str(result or "").strip()
+            else:
+                try:
+                    from ..scout import render_hits
+
+                    text = render_hits(
+                        ssh_results=result if name == "ssh" else None,
+                        redis_results=result if name == "redis" else None,
+                    )
+                except Exception:
+                    text = ""
+            if text:
+                parts.append(text)
+        if any("【开局探测" in p for p in parts) and not self._entry_logged:
+            self._entry_logged = True
+            try:
+                await emit(self.project_id, "log", {
+                    "level": "info",
+                    "message": "开局探测结果已注入（服务/标题/banner 作为已确认事实）",
+                }, run_id=self.rid or None)
+            except Exception:
+                pass
+        return "\n".join(parts)
+
+    def take_graph_dirty(self) -> bool:
+        dirty = self._graph_dirty
+        self._graph_dirty = False
+        return dirty
+
+    async def cancel(self) -> None:
+        """run 收尾取消残留探针；取消等待有界，绝不把收尾变成另一个长探测。"""
+        tasks = list(self.tasks.values())
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=1.0)
+        for task in tasks:
+            if not task.done():
+                continue
+            try:
+                task.exception()
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
+# 兼容直接调用 _entry_probe_note 的旧钩子；主循环传入显式 batch，便于统一收尾。
+_ENTRY_PROBE_BATCHES: dict[str, _OpeningProbeBatch] = {}
+
+
+async def _entry_probe_note(project, project_id: str, rid: str, turn: int,
+                           completed_turn: int = 0, *,
+                           batch: _OpeningProbeBatch | None = None) -> str:
+    """首轮三路探测并行启动；后续调用只收割已完成的后台结果。"""
     try:
         if not bool(getattr(settings, "entry_probe_enabled", True)):
             return ""
-        # 实测：循环里第一次拼指令时 turn 已经是 1（不是 0），所以"首回合"要按 <=1 判。
-        # 与 handoff 用同一个量（本片走过几回合），别再踩一次。
-        if max(0, int(turn) - int(completed_turn or 0)) > 1:
-            return ""
-        from ..entry_probe import probe_and_record, signature
+        current = batch
+        if current is None:
+            key = f"{project_id}|{rid}"
+            current = _ENTRY_PROBE_BATCHES.get(key)
+            if current is None:
+                current = _OpeningProbeBatch(project_id, rid)
+                _ENTRY_PROBE_BATCHES[key] = current
+                if len(_ENTRY_PROBE_BATCHES) > 256:
+                    for old_key, old in list(_ENTRY_PROBE_BATCHES.items()):
+                        if old_key != key and old.tasks and all(t.done() for t in old.tasks.values()):
+                            _ENTRY_PROBE_BATCHES.pop(old_key, None)
+        if not current.started:
+            # 续跑的全局 turn 可能不为 0；与 handoff 一样按本片相对回合判断。
+            if max(0, int(turn) - int(completed_turn or 0)) > 1:
+                return ""
+            from ..entry_probe import signature
 
-        sig = signature(project)
-        if not sig or sig == "[]":
-            return ""
-        cfg = (project or {}).get("config") or {}
-        if str(cfg.get("entry_probe_sig") or "") == sig:
-            return ""
-        text = await probe_and_record(project, project_id, rid)
-        # P90 scout：入口探完，顺手把 SSH 常见口令试掉（代码做，不占主手注意力）。
-        try:
-            if bool(getattr(settings, "scout_ssh_quick", True)):
-                from ..scout import probe_and_record as _scout_probe
-
-                _ports = [int(x) for x in str(getattr(settings, "scout_ssh_ports", "22,2222")).split(",")
-                          if str(x).strip().isdigit()] or [22]
-                await _scout_probe(project, ssh_ports=_ports,
-                                   budget_sec=float(getattr(settings, "scout_budget_sec", 40) or 40))
-        except Exception:
-            pass
-        if text:
-            try:
-                await emit(project_id, "log", {
-                    "level": "info",
-                    "message": "开局探测结果已注入（服务/标题/banner 作为已确认事实）",
-                }, run_id=rid or None)
-            except Exception:
-                pass
-        return text
+            sig = signature(project)
+            if not sig or sig == "[]":
+                return ""
+            cfg = (project or {}).get("config") or {}
+            if str(cfg.get("entry_probe_sig") or "") == sig:
+                return ""
+            current.start(project)
+        return await current.collect()
+    except asyncio.CancelledError:
+        raise
     except Exception:
         return ""
+
+
+async def _probe_and_knowledge_note(project, project_id: str, agent, rid: str,
+                                    turn: int, completed_turn: int,
+                                    batch: _OpeningProbeBatch | None,
+                                    graph: dict) -> tuple[dict, str, str]:
+    """探测收割 → 新图快照 → 知识供给；三者顺序是首轮事实可见性的契约。"""
+    probe_text = await _entry_probe_note(
+        project, project_id, rid, turn, completed_turn, batch=batch,
+    )
+    if batch is not None and batch.take_graph_dirty():
+        try:
+            graph = await gstore.get_graph(project_id)
+        except Exception:
+            pass
+        else:
+            try:
+                from ..agents.prompts import build_brief
+                agent.brief = build_brief(project, graph=graph)
+            except Exception:
+                pass
+    kb_text = await _knowledge_note(
+        project, project_id, agent, rid, graph, turn=turn,
+    )
+    return graph, probe_text, kb_text
 
 
 _HANDOFF_LOGGED: set[str] = set()
@@ -4454,7 +7238,7 @@ async def _unsubmitted_flag_note(project: dict | None, agent) -> str:
 
 
 async def _flag_candidate_note(project: dict | None, agent) -> str:
-    """工具输出里已经有 flag 候选但还没交：直接提醒，别等总��。
+    """工具输出里已经有 flag 候选但还没交：直接提醒，别等总结。
 
     实测（2026-12-01）：reverse 工人已把 flag 还原出来，但从者没来得及应用/提交，
     题就被让槽了。这里在回合指令里点名候选，降低"算出来没交"的浪费。
@@ -4580,7 +7364,7 @@ def _flag_progress(project: dict | None, agent) -> str:
 async def _restore_flag_progress(agent, project_id: str) -> int:
     """续跑时从 flags 表恢复已拿数量（P46-1）。
 
-    没有这个恢复，多 flag 题一重开就会把「已拿 1/2」误报成「0/2」。
+    没有这份恢复，多 flag 题一重开就会把「已拿 1/2」误报成「0/2」。
     返回恢复的正确 flag 数；失败返回 0，不抛异常。
     """
     try:

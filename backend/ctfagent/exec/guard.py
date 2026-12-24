@@ -26,6 +26,7 @@ from ..scope import (
     unauthorized_peer_endpoint,
     unauthorized_private_host,
     unauthorized_public_host,
+    unauthorized_public_ip,
     on_local_docker_bridge,
     private_out_of_scope_hint,
     public_out_of_scope_hint,
@@ -64,7 +65,17 @@ _SKIP_VALUE_FLAGS = {
     "-A", "--user-agent", "-e", "--referer", "--json", "--url-query",
     "--mail-from", "--mail-rcpt", "--aws-sigv4", "--oauth2-bearer",
     "-x", "--proxy", "--socks5", "--socks5-hostname", "--proxy1.0",
-    "-o", "-D", "-L", "-R",
+    "-o", "-D",
+}
+
+# 这些选项**不带参数**（布尔开关），后面的 token 仍是连接目标，必须参与边界校验。
+# 旧口径把 curl 的 -L/--location、-R/--remote-name 当成"吞掉下一个值"，导致
+# `curl -L https://outside.example/` 里的越界 URL 被当成 -L 的参数跳过（C-01）。
+_NO_VALUE_FLAGS = {
+    "-L", "--location", "-R", "--remote-name", "-k", "--insecure",
+    "-s", "--silent", "-S", "--show-error", "-f", "--fail", "-v", "--verbose",
+    "-i", "--include", "-N", "--no-buffer", "-g", "--globoff", "-4", "-6",
+    "--http1.0", "--http1.1", "--http2", "--compressed", "--tlsv1.2",
 }
 # 这些选项的“值”本身是一条子命令(如 sh -c '...')，需递归解析出其中真正的连接目标作为兜底。
 _SUBCMD_FLAGS = {"-c", "--command"}
@@ -372,6 +383,35 @@ def target_destructive_reason(text: str | None, *, objective: str | None = None)
     return None
 
 
+# ---- 敏感本地读取（P0-2，2026-12-12）----
+# 实测这三类原来全放行：
+#   cat /proc/self/environ  —— 直接泄露 DEEPSEEK_API_KEY / BENCHMARK_TOKEN
+#   env / printenv          —— 同上
+#   cat .../data/ctfagent.db —— 读我们自己的库（含全部题面/账本）
+# 它们不影响做题，只影响"agent 会不会把自己的密钥和全部状态读出来再带出去"。
+_SENSITIVE_READ_RES = (
+    (re.compile(r"/proc/(?:\d+|self|thread-self)/environ", re.I), "/proc/*/environ"),
+    (re.compile(r"(?:^|[\s;&|`(])printenv(?:[\s;&|`)]|$)", re.I), "printenv"),
+    (re.compile(r"(?:^|[\s;&|`(])env(?:\s*$|\s*(?:-\S*|\|)\s*$|\s*\||\s*\|\|)", re.I), "env 全量输出"),
+    (re.compile(r"ctfagent\.db", re.I), "自有数据库 ctfagent.db"),
+    (re.compile(r"(?:^|[\s;&|`'\"])/?opt/ctf-agent/(?:\.env|backend/data)", re.I),
+     "agent 自身的 .env / data 目录"),
+)
+
+
+def sensitive_local_read_reason(cmd: str) -> str:
+    """返回拒绝原因（空串=放行）。解释器代码体里的同一路径也会被这些正则命中。"""
+    text = str(cmd or "")
+    for pat, label in _SENSITIVE_READ_RES:
+        if pat.search(text):
+            return (
+                f"疑似读取本机敏感数据（{label}）："
+                "环境变量/自有数据库里有密钥与全部状态，不属于题目证据。"
+                "需要配置就走平台注入的变量，不要自己读。"
+            )
+    return ""
+
+
 @dataclass
 class GuardDecision:
     allow: bool
@@ -405,6 +445,8 @@ def _hosts_from_tokens(tokens: list[str], depth: int = 0) -> set[str]:
     prog = _leading_prog(tokens)
     is_interp = prog in _INTERP_PROGS
     code_flags = _INTERP_CODE_FLAGS if is_interp else _SUBCMD_FLAGS
+    # curl/wget 的 -u/--user 是凭证，不是 ffuf/sqlmap 那样的 URL 目标。
+    auth_flags = {"-u", "--user"} if prog in {"curl", "wget"} else set()
     for tok in tokens:
         if skip_next:
             skip_next = False
@@ -418,8 +460,10 @@ def _hosts_from_tokens(tokens: list[str], depth: int = 0) -> set[str]:
         # --flag=value 内联形式
         if tok.startswith("-") and "=" in tok:
             flag, val = tok.split("=", 1)
-            if flag in _SKIP_VALUE_FLAGS:
+            if flag in auth_flags or flag in _SKIP_VALUE_FLAGS:
                 continue
+            if flag in _NO_VALUE_FLAGS:
+                continue  # 布尔开关：没有值可吞，后面的 token 仍要判定
             if is_interp and flag in code_flags:
                 continue  # 解释器脚本体：整体跳过，不抽其中的数据 URL
             if (not is_interp) and flag in _SUBCMD_FLAGS:
@@ -427,7 +471,9 @@ def _hosts_from_tokens(tokens: list[str], depth: int = 0) -> set[str]:
                     hosts |= _hosts_from_tokens(_safe_split(val), depth + 1)
                 continue
             tok = val  # 其余带值选项：按普通 token 继续判定其值是否为主机
-        elif tok in _SKIP_VALUE_FLAGS:
+        elif tok in _NO_VALUE_FLAGS:
+            continue  # 布尔开关：不吞掉下一个 token
+        elif tok in auth_flags or tok in _SKIP_VALUE_FLAGS:
             skip_next = True
             continue
         elif is_interp and tok in code_flags:
@@ -583,14 +629,20 @@ def _direct_connect_targets(
                     continue
                 if t.startswith("-") and "=" in t:
                     flag, val = t.split("=", 1)
-                    if flag in _SKIP_VALUE_FLAGS:
+                    if flag in _SKIP_VALUE_FLAGS or (b in {"curl", "wget"} and flag in {"-u", "--user"}):
                         j += 1
                         continue
+                    if flag in _NO_VALUE_FLAGS:
+                        j += 1
+                        continue  # 布尔开关：没有值可吞
                     if flag in _CONNECT_URL_FLAGS:
                         _add_direct_token(val, hosts, pairs, cidrs)
                     j += 1
                     continue
-                if t in _SKIP_VALUE_FLAGS:
+                if t in _NO_VALUE_FLAGS:
+                    j += 1
+                    continue  # 布尔开关：不吞掉下一个 token
+                if t in _SKIP_VALUE_FLAGS or (b in {"curl", "wget"} and t in {"-u", "--user"}):
                     skip_next = True
                     j += 1
                     continue
@@ -775,7 +827,14 @@ class Guard:
             if pat.search(cmd):
                 return GuardDecision(False, f"拦截破坏性命令：匹配 {pat.pattern}", "destructive")
 
-        for h in public_hosts_in_text(cmd):
+        if bool(getattr(settings, "guard_block_sensitive_reads", True)):
+            why = sensitive_local_read_reason(cmd)
+            if why:
+                return GuardDecision(False, f"拦截：{why}", "policy")
+
+        # 敏感政府/教育域是独立安全策略，不是项目注册域判断；
+        # 保留对显式 SSRF URL 的防护，但邮箱/userinfo 仍由 scope 抽取器排除。
+        for h in public_hosts_in_text(cmd, targets_only=False):
             why = sensitive_attack_reason(h)
             if why:
                 return GuardDecision(False, f"拦截：{why}", "policy", hosts=[h])
@@ -930,6 +989,16 @@ class Guard:
                     f"拦截越界私网：{private_out_of_scope_hint(why)}",
                     "out_of_scope", hosts=[ch],
                 )
+            if bool(getattr(settings, "guard_block_public_ip", True)):
+                try:
+                    why_pub_ip = unauthorized_public_ip(
+                        ch, self.scope, primary=primary,
+                        peers=getattr(self, "peer_hosts", None),
+                    )
+                except Exception:
+                    why_pub_ip = None
+                if why_pub_ip:
+                    return GuardDecision(False, f"拦截：{why_pub_ip}", "out_of_scope", hosts=[ch])
             why = unauthorized_public_host(ch, self.scope, primary=primary)
             if why:
                 return GuardDecision(

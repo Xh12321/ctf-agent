@@ -12,6 +12,7 @@
 5. loop 钩子：信号不变不重复注入、注入时落日志。
 """
 from __future__ import annotations
+from backend.ctfagent._testdata import require_deskb, require_kb_writeups, require_vuln_kb, require_wordlists
 
 import sys
 from pathlib import Path
@@ -49,6 +50,7 @@ def test_cards_have_real_paths():
 
 
 def test_vulns_have_real_paths():
+    require_vuln_kb()
     vs = K.pick_vulns(["weblogic"], limit=1)
     assert vs, "weblogic 应该有本地漏洞情报"
     for v in vs:
@@ -73,30 +75,32 @@ def test_signature_changes_with_signals():
     assert a != b
 
 
-def test_loop_note_injects_once_and_logs(monkeypatch):
+def test_loop_note_injects_once_and_logs(monkeypatch, tmp_path):
     import asyncio
     from backend.ctfagent import db as db_mod
     from backend.ctfagent.engine import loop as L
 
     async def _scenario():
-        d = db_mod.Database("/tmp/p86.db")
+        d = db_mod.Database(str(tmp_path / "p86.db"))
         await d.connect()
         for name, mod in list(sys.modules.items()):
             if name.startswith("backend.ctfagent") and isinstance(getattr(mod, "db", None), db_mod.Database):
                 mod.db = d
         agent = SimpleNamespace(ctx=SimpleNamespace(), project_id="p86")
         proj = {"id": "p86", "config": {"description": "在线 Python 沙箱执行服务，存在沙箱逃逸"}}
-        first = await L._knowledge_note(proj, "p86", agent, "run1", None)
-        second = await L._knowledge_note(proj, "p86", agent, "run1", None)
+        lead = await L._knowledge_note(proj, "p86", agent, "run1", None, turn=1)
+        worker = await L._knowledge_note(proj, "p86", agent, "run1", None, turn=1)
+        next_turn = await L._knowledge_note(proj, "p86", agent, "run1", None, turn=2)
         logs = await d.fetchall(
             "SELECT payload FROM events WHERE project_id='p86' AND type='log'")
         await d.close()
-        return first, second, logs
+        return lead, worker, next_turn, logs
 
-    first, second, logs = asyncio.new_event_loop().run_until_complete(_scenario())
-    assert "知识库" in first, first[:200]
-    assert second == "", "同一信号不该重复注入"
-    assert any("知识库自动命中" in (r["payload"] or "") for r in logs)
+    lead, worker, next_turn, logs = asyncio.new_event_loop().run_until_complete(_scenario())
+    assert "知识库" in lead, lead[:200]
+    assert worker == lead, "同一回合的执行 worker 必须拿到同一份知识"
+    assert next_turn == "", "下一回合不该重复注入同一信号"
+    assert sum("知识库自动命中" in (r["payload"] or "") for r in logs) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +147,7 @@ def test_services_of_detects_ports_and_banners():
 
 
 def test_creds_hint_points_to_real_wordlists():
+    require_wordlists()
     text = K.creds_hint(["ssh", "redis"])
     assert "hydra" in text and "ctf_creds.txt" in text
     for path in re.findall(r"tools/wordlists/[\w./-]+", text):

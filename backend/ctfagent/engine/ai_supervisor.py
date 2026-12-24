@@ -4,12 +4,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass, field
 
 from collections.abc import Awaitable, Callable
 
 from ..config import settings
-from ..agents.pi_runtime import query_text
 from ..agents.session import is_retryable_connect_error
 
 SUPERVISOR_SYSTEM = """你是 ctf-agent 的御主，不是执行层。
@@ -21,6 +21,7 @@ SUPERVISOR_SYSTEM = """你是 ctf-agent 的御主，不是执行层。
 - 判断：进展是否真实、是否把「一种观测失败」写成「攻击面关闭」、入口是否挂了、是否该武器化/过门/提权/横向/夺旗。
 - 给出下一轮可执行方案：当前方案未跑满且有新观测时加深同一面；假钥匙意图、图停滞、已有凭证/活体表面还在入口枚举时必须换方向。
 - must_intents / next_plan 是参考假说：循环不会强制从者逐条执行。局面（未消费凭证、未关输入面、已验证洞、跳板/邻题、点名的那一条 hop_auth）由循环按攻击图编译，从者必须守。局面点名的过门 Intent 不是参考假说，本轮必须经已有壳/SSRF/转发去走。不要把「先打另一个允许 POST 的路由」写成换通道。假说最多 3 条正交，供从者选用。违背局面（入口枚举、离开未关输入面、不走过门局面）才会收紧禁令；其余 must 改打正交假说不算违约。空字段由循环按图补全。
+- 可以协调收回排队方向：新事实已淘汰、与其它方向重复或明显低价值的未开始 Intent 写入 drop。drop 只引用本轮简报里出现的 open/deferred Intent id；active/verified/disproved/claimed 或已开始的 Intent 禁止收回。只需要收回时允许仅输出 drop，不必编造 next_plan。
 - 调度层不会每轮都问你：从者整轮打完、且当前方案卡住或到了周期才开口。被问到时，简报里本轮认领的 Intent 仍开放 → hold=true 表示继续当前局面（可并行子智能体），禁止另起同义散文或改打目录枚举。
 - CTF：唯一目标是正确 flag。题面给出的账号、路径、文件优先于自造字典；交旗优先于把题审完。本题必有解：禁止 rockyou / 超过 10 万行的词表 / hashcat 全库去撞哈希或登录；个位数默认口令须打在认证处理接口上，未送达不算失败；送达后失败不要升级字典。经开放代理/SSRF 打内层登录时，外壳 POST 或只回登录页不是口令否证。RCE / getshell / 橙线高亮都是手段。图上的边权乘积（常见自动补边 0.55）不是夺旗概率，禁止当进度或收工信号。评测 request_hint 会扣分：先打活体；实在卡住（活体、题面路径、一手利用都空转）才允许 next_plan 点名 request_hint；开局禁止。已看过不要再点。平台总分差不是漏旗。
 - 红队：最高指令是 GETSHELL（report_shell 即收工）。工作循环是测试→验证→高危/严重 finding→推向命令执行；尚未 GETSHELL 则对下一活体面再来一圈。finding 不单独收工。不要因为已有一条已验证洞就停测其它活体面。CTF 与红队一律禁止超过 10 万行的词表（目录/子域/host/口令/哈希/端口全表）。
@@ -34,7 +35,7 @@ SUPERVISOR_SYSTEM = """你是 ctf-agent 的御主，不是执行层。
 6. 质量：quality 只是计数差；flag 数为 0 时禁止当夺旗；弱图扩张不是突破。不要被分类绑死。
 7. 已否证路径无新证据不要复开。会话 / 工具故障（143、拒绝）不算漏洞失败。
 8. 传输层失败不是「换攻击方法」。未验证的高危假设不算已打穿。已有立足点就不要回头刷入口目录。例外：还没有文件类参数入口，也没有词表差异结果时，仍保留一次中档路径枚举，不把页面或 JS 名单当成全集。已有 ★GETSHELL 就去提权/横向/夺旗，不要再打入口。
-9. 范围：本机网卡和物机网关是守卫，不是目标。邻题入口（同评测其它 unique_code 的入口 IP/端口）禁止当本题主线。本题立足点/已验证 SSRF 看见的 RFC1918 是本题内网，不是邻题——只把打出业务面的邻机扩进 Scope，再经跳板打（shell / SSRF 载荷，或立足点隧道 + 本机 ssh/sshpass）；禁止无跳板 Kali 直连、禁止当邻题换址、禁止打攻击机 docker 网桥。单个入口地址不授权同网段邻居。本题入口端口不通时 rebind_entry=true，不要改打邻题端口。公网文档域名可以访问。CTF/红队/SRC 从者均可 WebSearch：已识别产品/版本时 next_plan 应要求查 CVE/N-day，不要当断网。禁止用 unique_code/题名搜 writeup。
+9. 范围：本机网卡和物机网关是守卫，不是目标。邻题入口（同评测其它 unique_code 的入口 IP/端口）禁止当本题主线。本题立足点/已验证 SSRF 看见的 RFC1918 是本题内网，不是邻题——只把打出业务面的邻机扩进 Scope，再经跳板打（shell / SSRF 载荷，或立足点隧道 + 本机 ssh/sshpass）；禁止无跳板 Kali 直连、禁止当邻题换址、禁止打攻击机 docker 网桥。单个入口地址不授权同网段邻居。本题入口端口不通时 rebind_entry=true，不要改打邻题端口。公网文档域名可以访问。CTF/红队/SRC 从者均可使用 kb_search / vuln_search：已识别产品/版本时 next_plan 应要求用 vuln_search 查 CVE/N-day，打法/payload 用 kb_search；不要当断网。禁止用 unique_code/题名搜 writeup。
 10. 邻题隔离：简报里标了邻题污染的节点，其算法、密钥、flag 候选都不是本题手法。必须从本题入口产物（本题二进制/本题服务）的代码与协议语义求解。当前方案若还在引用邻题地址，hold=false，换回本题产物。
 11. 假收口：简报标了假收口 → 否证的是「已经解密出 flag」和已提交的错值，hold=false，不要停猎。next_plan 执行简报里给出的收口手法（若有）；图上标了已否证·假收口的节点不是观测。不要发明题面专用 payload。
 12. 收口：图上已有已验证可利用发现（读文件/RCE/注入/跳板/令牌），下一步必须消耗它。进行中、无命令执行的立足点不是 ★GETSHELL。握手、版本探测、可 attach 不等于已经拿到命令执行；一种客户端形态失败不关闭整面。时间差/布尔差已经验证注入 → 先换成回显/联合/报错/状态差分打成控制流或会话，不要把同一耗时通道按位问到底，不要再校准耗时，也不要把库侧文件读原语当默认收口，更不要改去超级大字典撞哈希。前端/JS 字段反复 4xx 或错误正文点名了你没发的键 → 客户端契约过时，换错误正文里的键，禁止对已否证键做编码变体；恒定 4xx 点名缺字段说明通道活着，不要把网关写成存根，也不要从攻击机直连错误正文里的内网地址。过滤器拒绝的是这一次提交的形态：不要给同一形态加包装；同一绕过族已否证就换正交表示类。写/反序列化/上传已验证 → 投递执行，不是继续分析 gadget。已持有签名令牌：少数算法或弱密钥变体失败不关闭整类，不要只改前端角色字段。一种证明通道被挡就换抽取面。
@@ -61,6 +62,7 @@ SUPERVISOR_SYSTEM = """你是 ctf-agent 的御主，不是执行层。
   "rebind_entry": false,
   "next_plan": "参考假说（可执行步骤，指向图上的点；循环不强制逐条执行）",
   "must_intents": ["建议 Intent 的 id，最多 3 个，tactic 必须互异；循环只排序不独占"],
+  "drop": ["收回已淘汰、重复或低价值且尚未开始的 open/deferred Intent id"],
   "prefer_tactics": ["strategy_key 末段战术名，如 weaponize、finding_sqli_chain"],
   "defer_families": ["本轮应避开的策略族，如 content_enum"],
   "ban_repeats": ["不要再打的路径或命令头"],
@@ -70,6 +72,7 @@ stall 取值：none 仍有清晰下一步；infra 入口传输层不可达；met
 hold=true：继续当前局面（可把步骤写细、并行加深），循环侧不会换成同义新散文。假钥匙、图停滞、已登录还在入口枚举时禁止 hold=true。
 rebind_entry 仅在入口地址失效、需要循环侧重绑时为 true。
 must_intents 只能引用简报里出现过的 Intent id。
+drop 只能引用本轮简报里出现的 open/deferred 且未开始 Intent id；不要收回 active/verified/disproved/claimed 或未知 id。仅收回方向时允许 drop-only 应答。
 prefer_tactics 优先选简报里已有、尚未做完的战术，不要发明题面专用 payload。
 """
 
@@ -338,6 +341,7 @@ class SupervisorPlan:
     rebind_entry: bool = False
     next_plan: str = ""
     must_intents: list[str] = field(default_factory=list)
+    drop: list[str] = field(default_factory=list)
     prefer_tactics: list[str] = field(default_factory=list)
     defer_families: list[str] = field(default_factory=list)
     ban_repeats: list[str] = field(default_factory=list)
@@ -355,6 +359,24 @@ def _as_str_list(v, *, limit: int = 8) -> list[str]:
     out: list[str] = []
     for x in v:
         s = str(x or "").strip()
+        if s and s not in out:
+            out.append(s)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _as_id_list(v, *, limit: int = 50) -> list[str]:
+    """Intent id 宽容接受字符串/整数标量或列表，统一成去重字符串。"""
+    if isinstance(v, (str, int)) and not isinstance(v, bool):
+        v = [v]
+    if not isinstance(v, list):
+        return []
+    out: list[str] = []
+    for x in v:
+        if isinstance(x, bool) or not isinstance(x, (str, int)):
+            continue
+        s = str(x).strip()
         if s and s not in out:
             out.append(s)
         if len(out) >= limit:
@@ -469,7 +491,10 @@ def parse_supervisor_plan(text: str) -> SupervisorPlan:
     plan.stall = stall if stall in _STALL_OK else "none"
     plan.hold = _as_bool(data.get("hold"))
     plan.rebind_entry = bool(data.get("rebind_entry"))
-    plan.next_plan = str(data.get("next_plan") or data.get("plan") or "").strip() or raw
+    plan.drop = _as_id_list(data.get("drop"))
+    next_plan = str(data.get("next_plan") or data.get("plan") or "").strip()
+    # drop-only 是完整的协调答复，不把整段 JSON 误当成下一条执行散文。
+    plan.next_plan = next_plan or ("" if plan.drop else raw)
     plan.must_intents = _as_str_list(data.get("must_intents"), limit=3)
     plan.prefer_tactics = _as_str_list(data.get("prefer_tactics"), limit=8)
     plan.defer_families = _as_str_list(data.get("defer_families"), limit=6)
@@ -563,10 +588,15 @@ def parse_runtime_review(raw: str) -> dict:
 
 
 def plan_is_usable(plan: SupervisorPlan | None) -> bool:
-    """有判断、方案或 hold 即视为顾问开口成功。"""
+    """有判断、方案、hold 或至少一个收回项即视为顾问开口成功。"""
     if plan is None:
         return False
-    return bool((plan.next_plan or "").strip() or (plan.diagnosis or "").strip() or plan.hold)
+    return bool(
+        (plan.next_plan or "").strip()
+        or (plan.diagnosis or "").strip()
+        or plan.hold
+        or plan.drop
+    )
 
 
 _ADVISOR_CWD: str | None = None
@@ -597,15 +627,23 @@ async def consult_supervisor(
     brief: str, *, timeout: float | None = None, system_prompt: str | None = None,
     project_id: str = "",
 ) -> SupervisorPlan:
-    """一次性、无工具的 Pi 查询。空回复交给外层墙钟再问，不在这里连烧 360s。"""
-    wait = float(timeout if timeout is not None else getattr(settings, "supervisor_timeout_sec", 360) or 360)
+    """一次性、无工具的 Pi 查询；连接重试与退避共享同一个总 deadline。"""
+    wait = max(0.0, float(
+        timeout if timeout is not None
+        else getattr(settings, "supervisor_timeout_sec", 360) or 360
+    ))
+    deadline = time.monotonic() + wait
     attempt_cap = float(getattr(settings, "supervisor_attempt_timeout_sec", 90) or 90)
-    inner = max(5.0, min(wait, attempt_cap if attempt_cap > 0 else wait))
     from ..agents.pi_runtime import query_text, role_model
     model = role_model(getattr(settings, "supervisor_model", None))
     retries = max(1, int(getattr(settings, "claude_connect_retries", 4) or 4))
     last_exc: BaseException | None = None
     for attempt in range(1, retries + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"supervisor_total_timeout:{wait:.1f}s") from last_exc
+        # 不用 max(5, ...) 重新造出超出总预算的下限。
+        inner = min(remaining, attempt_cap if attempt_cap > 0 else remaining)
         try:
             blob = await query_text(
                 system_prompt=system_prompt or SUPERVISOR_SYSTEM,
@@ -622,18 +660,22 @@ async def consult_supervisor(
             raise TimeoutError("supervisor_empty_reply")
         except asyncio.CancelledError:
             raise
-        except TimeoutError:
-            raise
-        except asyncio.TimeoutError as e:
-            raise TimeoutError(f"超过 {inner:.0f}s 未返回") from e
+        except TimeoutError as e:
+            raise TimeoutError(
+                f"超过本次 {inner:.1f}s / 总预算 {wait:.1f}s 未返回"
+            ) from e
         except Exception as e:
             if is_oneshot_prompt_config_error(e):
                 raise RuntimeError(_ONESHOT_CONFIG_ERR) from e
             last_exc = e
             if not is_retryable_connect_error(e) or attempt >= retries:
                 raise
-            await asyncio.sleep(min(12.0, 1.5 * attempt))
-            continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"supervisor_total_timeout:{wait:.1f}s") from e
+            delay = min(12.0, 1.5 * attempt, remaining)
+            if delay > 0:
+                await asyncio.sleep(delay)
     raise last_exc or TimeoutError("supervisor_empty_reply")
 
 
@@ -651,8 +693,6 @@ async def await_supervisor_plan(
     到点必须失败，从者按自己的思路继续。supervisor_consult_max_attempts=0
     时只受总墙钟约束。CancelledError 立即中断。
     """
-    import time as _time
-
     ask = consult
     if ask is None:
         async def _default_consult(current: str, timeout: float | None = None, **_kw):
@@ -664,10 +704,10 @@ async def await_supervisor_plan(
     current = brief
     attempt = 0
     last_err = "监督未返回"
-    deadline = _time.monotonic() + max(0.0, total)
+    deadline = time.monotonic() + max(0.0, total)
 
     while True:
-        remaining = deadline - _time.monotonic()
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(
                 f"{last_err}（简报 {len(current)} 字）。已达 {total:.0f}s 总等待。"
@@ -689,14 +729,20 @@ async def await_supervisor_plan(
                 f"{last_err}（简报 {len(current)} 字）。已达重试上限。"
             )
         delay = 0.0 if base <= 0 else min(30.0, base * attempt)
-        if _time.monotonic() + delay >= deadline:
+        if time.monotonic() + delay >= deadline:
             raise TimeoutError(
                 f"{last_err}（简报 {len(current)} 字）。已达 {total:.0f}s 总等待。"
             )
         if on_wait is not None:
             await on_wait(attempt, last_err, delay)
         if delay > 0:
-            await asyncio.sleep(delay)
+            # on_wait 也会耗时；真正 sleep 前必须按当前剩余预算再截断一次。
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"{last_err}（简报 {len(current)} 字）。已达 {total:.0f}s 总等待。"
+                )
+            await asyncio.sleep(min(delay, remaining))
 
 
 async def consult_runtime_review(

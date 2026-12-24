@@ -171,8 +171,36 @@ def _facts_blob(finding: dict, project: dict | None) -> dict:
     }
 
 
+def _page_auto_allowed(project: dict | None) -> bool:
+    """按项目 objective 判断是否允许自动撰写漏洞页。
+
+    未知项目（None/没有 config）按非 CTF 处理，保持旧行为；已知 CTF 默认拒绝，
+    显式打开 finding_page_auto_ctf 后才恢复。
+    """
+    cfg = (project or {}).get("config") if isinstance(project, dict) else None
+    cfg = cfg if isinstance(cfg, dict) else {}
+    objective = cfg.get("objective") or cfg.get("track")
+    from ..review.flags import finding_page_auto_enabled
+    return finding_page_auto_enabled(objective)
+
+
+async def _project_for(project_id: str, project: dict | None) -> dict | None:
+    """只有调用方没带 project 时才回库取一次；失败返回 None（按非 CTF 放行）。"""
+    if isinstance(project, dict):
+        return project
+    try:
+        from ..projects import get_project
+        return await get_project(project_id)
+    except Exception:
+        return None
+
+
 async def compose_pi_page(finding: dict, *, project: dict | None = None) -> dict[str, str]:
     """二次验证完成后，用无工具一次性 Pi 撰写五个板块。"""
+    # 赛道总闸：CTF 生产默认不自动拉 finding-page。放在真正调模型之前，
+    # 这样 tools.report_finding 的同步入口（不经过 session 调度）也关得住。
+    if not _page_auto_allowed(project):
+        return {}
     if not bool(getattr(settings, "report_ai", True)):
         return {}
     from ..agents.pi_runtime import query_text, role_model
@@ -286,6 +314,10 @@ def schedule_pi_page(project_id: str, fid: str) -> None:
                 return
             from ..projects import get_project
             proj = await get_project(project_id)
+            # 赛道总闸：CTF 默认不自动写页；标 skip 而不是 failed，避免页面显示「撰写失败」。
+            if not _page_auto_allowed(proj):
+                outcome = "skip"
+                return
             got = await ensure_pi_page(project_id, data, project=proj)
             if has_pi_page(got):
                 outcome = "ok"
@@ -313,6 +345,10 @@ def schedule_pi_page(project_id: str, fid: str) -> None:
 
 async def fill_missing_pi_pages(project_id: str, *, project: dict | None = None) -> int:
     """收口复核会话：给已达到写页门槛但还没写页的洞补撰写。"""
+    proj = await _project_for(project_id, project)
+    # 赛道总闸在查库之前：CTF 默认不自动补页，也不会挂撰写任务。
+    if not _page_auto_allowed(proj):
+        return 0
     from ..review.flags import get_review_flags
     if get_review_flags()["secondary_verify"]:
         sql = """SELECT * FROM findings WHERE project_id=?
@@ -327,7 +363,7 @@ async def fill_missing_pi_pages(project_id: str, *, project: dict | None = None)
         data = dict(row)
         if has_pi_page(data):
             continue
-        got = await ensure_pi_page(project_id, data, project=project)
+        got = await ensure_pi_page(project_id, data, project=proj)
         if has_pi_page(got):
             n += 1
     return n

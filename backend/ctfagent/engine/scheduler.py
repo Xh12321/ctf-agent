@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 
-from ..config import benchmark_slot_limit, settings
+from ..config import settings
 
 
 def _task_is_cancelling() -> bool:
@@ -138,7 +138,10 @@ class RunManager:
 
     def __init__(self) -> None:
         rt_limit = min(settings.max_redteam_concurrency, settings.max_redteam_concurrency_cap)
-        ctf_limit = benchmark_slot_limit()
+        # 平台只限制在线场景容器数；附件题不占平台容器，执行槽分开计算。
+        scene_limit = max(1, int(getattr(settings, "benchmark_scene_slots", 3) or 3))
+        attach_limit = max(1, int(getattr(settings, "benchmark_attach_slots", 3) or 3))
+        ctf_limit = scene_limit + attach_limit
         from ..agents.pi_runtime import pi_max_live_limit, pi_per_project_limit
         self.redteam_sem = DynamicSemaphore(max(1, rt_limit))
         self.ctf_sem = DynamicSemaphore(max(1, ctf_limit))

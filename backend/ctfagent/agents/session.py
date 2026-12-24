@@ -7,18 +7,31 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import time
 
-from ..config import settings
+from ..config import DEFAULT_MODEL_CHAIN, DEFAULT_MODEL_PROVIDER, settings
 from ..events import emit
 from ..exec.guard import Guard
 from ..objective import objective_allows_flag
 from ..scope import Scope
 from .context import AgentContext
-from .mcp_http import register_project_mcp, unregister_project_mcp
-from .pi_runtime import PiSession, cap_hunt_workers, kill_live_for_project, project_model
+from .mcp_http import (
+    explore_role_names,
+    register_project_mcp,
+    reset_explore_budget,
+    unregister_project_mcp,
+)
+from .pi_runtime import (
+    PiSession,
+    cap_hunt_workers,
+    is_spawn_slot_timeout,
+    kill_live_for_project,
+    project_model,
+    resolve_pi_route,
+)
 from .project_skills import skill_abs_paths
 from .prompts import (
     build_brief,
@@ -47,10 +60,81 @@ def is_dead_cli_error(exc: BaseException | str) -> bool:
     return bool(_DEAD_CLI_RE.search(str(exc or "")))
 
 
+def is_pi_session_busy_error(exc: BaseException | str) -> bool:
+    """RPC 正忙说明另一个 prompt 仍在正常工作，不是模型/进程故障。"""
+    return "pi session busy" in str(exc or "").strip().lower()
+
+
+def _is_hunt_worker_role(role: str) -> bool:
+    """真正参与猎面的工人角色（不含从者/研究院/复核/一次性）。"""
+    name = (role or "").strip().lower()
+    if not name or name in ("lead", "research"):
+        return False
+    return not is_review_role(name)
+
+
+# 静默思考的独立保护宽限：只有最近一次真实活动（delta/usage/工具）之后的
+# 这段时间内，`_thinking_active` 才能阻止 idle 收口。缺省 240s。
+_DEFAULT_THINKING_GRACE_SEC = 900.0
+
+
+def _thinking_grace_sec() -> float:
+    """读取 thinking_grace_sec；环境变量优先，配置缺省 900s，0=不保护。
+
+    2026-12-15 审计 §9.3-③：原值 900s **大于回合闸 420s**，
+    于是这个"保护期"永远用不上 —— 回合闸会先把回合关掉，
+    worker 的思考保护根本没机会生效（一个够不着的保护 = 没有保护）。
+    现在**夹到回合闸以内**：保护期不应长于它要保护的那个回合。
+    """
+    raw = os.environ.get("CTF_AGENT_THINKING_GRACE_SEC")
+    if raw is None or not str(raw).strip():
+        raw = getattr(settings, "thinking_grace_sec", _DEFAULT_THINKING_GRACE_SEC)
+    try:
+        val = max(0.0, float(raw))
+    except (TypeError, ValueError):
+        val = _DEFAULT_THINKING_GRACE_SEC
+    if val <= 0:
+        return 0.0
+    try:
+        cap = float(getattr(settings, "turn_must_close_sec", 420) or 420)
+    except (TypeError, ValueError):
+        cap = 420.0
+    if cap > 0:
+        val = min(val, cap)
+    return val
+
+
+def is_prompt_ack_cancel(sess, exc: BaseException | str) -> bool:
+    """abort 发生在 ACK 前时 RPC 以 success=false 收尾，应归一化为取消。"""
+    message = str(exc or "").lower()
+    return bool(
+        "ack success=false" in message
+        and (
+            getattr(sess, "_ctf_cancel_requested", False)
+            or getattr(sess, "_closed", False)
+        )
+    )
+
+
 def _brief_looks_binary(brief: str | None) -> bool:
     """题面是否下发可执行文件/固件/字节码（复用攻击图的二进制识别）。"""
     from ..graph.hypothesize import looks_like_served_binary
     return bool(looks_like_served_binary("", "", brief or ""))
+
+
+def _project_binary_mode(project: dict, objective: str, brief: str | None) -> bool:
+    """显式 CTF 题型优先于题面关键词；未给题型才沿用 brief heuristic。"""
+    if not objective_allows_flag(objective):
+        return False
+    cfg = (project or {}).get("config") or {}
+    try:
+        from .ctf_prompts import normalize_ctf_category
+        category = normalize_ctf_category(cfg.get("ctf_category"))
+    except Exception:
+        category = ""
+    if category:
+        return category in {"reverse", "pwn"}
+    return _brief_looks_binary(brief)
 
 
 def is_retryable_connect_error(exc: BaseException | str) -> bool:
@@ -74,23 +158,56 @@ class ProjectAgent:
         self.guard.workspace_dir = self.workspace_dir
         self.objective = _objective
         _allows_flag = objective_allows_flag(self.objective)
-        flags_needed = int(cfg.get("flag_count") or 1) if _allows_flag else 1
+        # T13：只有显式且有效的 cfg.flag_count 才算"总旗数已知"。
+        # 缺省 flags_needed=1 仅作历史占位，不能让单旗收工逻辑误以为总数已知。
+        flags_needed = 1
+        flags_needed_known = False
+        if _allows_flag:
+            _raw_flag_count = cfg.get("flag_count")
+            if _raw_flag_count is not None and not isinstance(_raw_flag_count, bool):
+                try:
+                    _flag_count_int = int(_raw_flag_count)
+                except (TypeError, ValueError):
+                    _flag_count_int = 0
+                if _flag_count_int > 0:
+                    flags_needed = _flag_count_int
+                    flags_needed_known = True
         bm = cfg.get("benchmark") if (_allows_flag and isinstance(cfg.get("benchmark"), dict)) else None
         self.ctx = AgentContext(
             project_id=self.project_id, workspace_dir=self.workspace_dir,
             loot_dir=os.path.join(self.workspace_dir, "loot"),
             scope=scope, guard=self.guard,
             objective=self.objective, project=project, flags_needed=flags_needed,
+            flags_needed_known=flags_needed_known,
             benchmark=bm,
         )
         self._sessions: list[PiSession] = []
         self._pi_pool: dict[str, PiSession] = {}
         self._pi_locks: dict[str, asyncio.Lock] = {}
+        # acquire 锁只保护池；prompt 锁覆盖整个调用，保证同角色同 PiSession 串行复用。
+        self._prompt_locks: dict[str, asyncio.Lock] = {}
+        # 当前 hunt 回合创建的全部任务；超时保护必须确认它们全部终结。
+        self._hunt_tasks: set[asyncio.Task] = set()
+        # 进程闸抢槽超时：本回合尽早收口（收掉剩余 hunt），下一回合重新派工。
+        self._force_turn_close = False
+        self._force_turn_close_reason = ""
+        self._install_outbound_tracking()
         self._review_wake = asyncio.Event()
         self._review_lock = asyncio.Lock()
         self._owns_mcp = True
         self._review_task: asyncio.Task | None = None
         self._page_task: asyncio.Task | None = None
+        # 研究院游标持久化到项目 config；后端重启/新 ProjectAgent 不重复同一签名。
+        from .research import research_state_from_project
+        _research_state = research_state_from_project(self.project)
+        self._research_last_signature = _research_state["last_signature"]
+        self._research_last_run_at = _research_state["last_run_at"]
+        self._research_run_count = _research_state["run_count"]
+        self._research_failures = _research_state["failures"]
+        self._research_last_status = _research_state["last_status"]
+        self._research_calls = 0
+        self._research_turn_calls = 0
+        self._research_turn_started = False
         self._stopped = False
         self._full_score_aborting = False
         self.ctx.abort_run = self._abort_on_full_score
@@ -98,7 +215,7 @@ class ProjectAgent:
         self._write_brief()
         self._project_skill_names = self._write_skills()
         self.model = project_model(cfg.get("model"))
-        # 第二遍起重路由：在首次建会话时按「已完成的 run 数」判定（attempts 在 run 启动时就被 +1，不可靠）
+        # 仅记录实际 provider 故障后的原子回退 pair；正常路由在每次新建会话时解析。
         self._pass_provider = None
         self._pass_model = None
         self._role_provider_cur = ""
@@ -109,10 +226,7 @@ class ProjectAgent:
         except Exception:
             self._worker_templates = {}
         # TSecBench 二进制逆向模式：题面下发可执行文件/固件/字节码 → 受限工人集合
-        self.binary_mode = (
-            _allows_flag
-            and _brief_looks_binary(self.brief)
-        )
+        self.binary_mode = _project_binary_mode(self.project, self.objective, self.brief)
         self.benchmark_mode = bm is not None
         self.last_session_id: str | None = None
         self._connected = False
@@ -164,10 +278,7 @@ class ProjectAgent:
                 ctx.project = project
         self.brief = build_brief(self.project)
         self._write_brief()
-        self.binary_mode = (
-            objective_allows_flag(self.objective)
-            and _brief_looks_binary(self.brief)
-        )
+        self.binary_mode = _project_binary_mode(self.project, self.objective, self.brief)
         return self.brief
 
     def _write_skills(self) -> list[str]:
@@ -181,16 +292,16 @@ class ProjectAgent:
         proj = getattr(self.ctx, "project", None) or self.project or {}
         return config_output_lang(proj.get("config") if isinstance(proj, dict) else {})
 
-    async def _refresh_focus_graph(self) -> None:
-        """每轮开始时取一次攻击图节点快照，供 _lead_focus() 裁剪能力索引。
-
-        2026-11-18 新增。失败一律吞掉（拿不到就退回"题面+台账"的 focus，
-        最差退回全量索引 —— 绝不能因为图查询失败就丢能力）。
-        """
+    async def _refresh_focus_graph(self) -> dict:
+        """每轮只取一次攻击图：同一快照供 focus、链状态与 research_trigger 使用。"""
+        graph: dict = {}
+        # 必须每轮清空，避免从多阶段/多主机切回简单题或读图失败后泄漏旧简报。
+        self._chain_brief = ""
+        self._host_triage_brief = ""
         try:
             from ..graph import store as gstore
-            graph = await gstore.get_graph(self.project_id)
-            nodes = (graph or {}).get("nodes") or []
+            graph = await gstore.get_graph(self.project_id) or {}
+            nodes = graph.get("nodes") or []
             lines: list[str] = []
             for n in nodes:
                 ntype = str(n.get("type") or "")
@@ -204,6 +315,52 @@ class ProjectAgent:
             self._focus_graph_lines = lines
         except Exception:
             self._focus_graph_lines = []
+        if not isinstance(graph, dict):
+            graph = {}
+        # 平台声明的多 flag 是开局即知的链模式信号，不能等第二面 goal 出现才启用。
+        try:
+            expected_flags = int((self._project_cfg() or {}).get("flag_count") or 1)
+        except Exception:
+            expected_flags = 1
+        if expected_flags > 1:
+            graph = dict(graph)
+            stats = dict(graph.get("stats") or {})
+            try:
+                current_expected = int(stats.get("flag_count") or 0)
+            except (TypeError, ValueError):
+                current_expected = 0
+            stats["flag_count"] = max(expected_flags, current_expected)
+            graph["stats"] = stats
+        try:
+            from ..host_triage import host_triage_brief
+            # host_triage_brief 自己保证只在多主机时返回文本；失败不阻断 hunt。
+            self._host_triage_brief = str(host_triage_brief(graph, max_chars=1600) or "").strip()
+        except Exception:
+            self._host_triage_brief = ""
+        self._turn_graph = graph
+        if graph:
+            try:
+                from ..chain import chain_brief, chain_status, write_checkpoint
+                status = chain_status(graph)
+                multi_stage = bool(status.get("multi_stage")) if isinstance(status, dict) else False
+            except Exception:
+                multi_stage = False
+            if multi_stage:
+                # 只保存本轮快照的动态 user 文本；静态 system 完全不变。
+                try:
+                    self._chain_brief = str(chain_brief(graph, max_chars=2400) or "").strip()
+                except Exception:
+                    self._chain_brief = ""
+                try:
+                    write_checkpoint(
+                        self.workspace_dir, graph,
+                        run_id=str(getattr(self.ctx, "run_id", "") or ""),
+                        extra={"brief_chars": len(self._chain_brief)},
+                    )
+                except Exception:
+                    # checkpoint 故障不得阻断原有 hunt；下一轮会按新快照重试。
+                    pass
+        return graph
 
     def _lead_focus(self) -> str:
         """给能力索引用的「当前局面」文本（同步、轻量、失败返回空）。
@@ -248,24 +405,43 @@ class ProjectAgent:
         blob = "\n".join(x for x in parts if x).strip()
         return blob[:6000]
 
+    def _project_cfg(self) -> dict | None:
+        return (self.project or {}).get("config") if isinstance(self.project, dict) else None
+
     def _lead_system(self) -> str:
-        return build_system_prompt(
+        """lead 职责/边界常驻；动态局面路由只在 user instruction 中出现。"""
+        cfg = self._project_cfg()
+        text = build_system_prompt(
             self.scope, self.workspace_dir, self.objective, self.brief,
             output_lang=self._output_lang(),
             binary=getattr(self, "binary_mode", False),
-            project_cfg=(self.project or {}).get("config")
-            if isinstance(self.project, dict) else None,
-            focus=self._lead_focus(),
+            project_cfg=cfg,
+            focus="",
         )
+        # prompts.py 的 CTF 模板自带静态全量索引。移除它，避免“静态大索引 +
+        # 动态小索引”双份常驻；非 CTF 模板没有该块，自然跳过。
+        try:
+            from .prompts import _capability_block, _des_domain_for
+            cap = _capability_block(
+                des_domain="" if getattr(self, "binary_mode", False) else _des_domain_for(cfg),
+                focus="",
+            )
+            if cap:
+                text = text.replace(
+                    cap,
+                    "本轮按局面召回的能力路由见 user instruction 的【本轮能力路由】块。",
+                )
+        except Exception:
+            pass
+        return text
 
     def _role_system(self, role: str) -> str:
         spec = self._roles.get(role) or {}
-        prompt = str(spec.get("prompt") or "")
-        # 2026-11-18：工���的能力索引按「角色 + 当前局面」在运行时重渲染。
-        # 此前是 build 期写死的全量 237 条（limit 是死参数），工人会话占
-        # 74-80%（P15 实测 108 会话里 74 个是工人），是上下文最大的一块。
-        prompt = self._render_worker_capability(role, prompt)
-        tools = ", ".join(tool_names(self.objective))
+        prompt = self._render_worker_capability(role, str(spec.get("prompt") or ""))
+        # T2：worker 只看到本角色真实可用的工具（此前把全量 35 个工具名都写进 system）。
+        from .tools import role_tool_names
+
+        tools = ", ".join(role_tool_names(role, tool_names(self.objective)))
         from ..i18n.prompts import with_output_lang
         return with_output_lang(
             f"{prompt}\n\n"
@@ -276,29 +452,316 @@ class ProjectAgent:
         )
 
     def _render_worker_capability(self, role: str, prompt: str) -> str:
-        """把工人提示里的能力索引块换成按局面裁剪的版本。
-
-        - 优先用 build 期保存的**含标记原文**（_worker_templates）；
-        - 渲染失败时保持原样（宁可全量也不能没有索引）。
-        """
+        """返回静态 worker system；focused 能力块由 _focused_instruction 每轮注入。"""
         from .prompts import _WORKER_CAP_BLOCK_MARKER, worker_capability_block
-        tpl = str((self._worker_templates or {}).get(role) or "")
-        if not tpl or _WORKER_CAP_BLOCK_MARKER not in tpl:
-            return prompt
+        note = "本轮相关能力路由见 user instruction 的【本轮能力路由】块。"
+        tpl = str((getattr(self, "_worker_templates", None) or {}).get(role) or "")
+        if tpl and _WORKER_CAP_BLOCK_MARKER in tpl:
+            return tpl.replace(_WORKER_CAP_BLOCK_MARKER, note)
+        # 手工构造/旧缓存没有模板时，移除 build 期渲染的同一份静态索引。
         try:
+            block = worker_capability_block(role, limit=24, project_cfg=self._project_cfg())
+            if block:
+                prompt = prompt.replace(block, note)
+        except Exception:
+            pass
+        if role == "research":
+            # 旧 spec 已展开目录时，按标题截断兜底；攻击路由绝不能进入研究院。
+            prompt = prompt.split("能力索引（", 1)[0].rstrip()
+        return prompt.replace(_WORKER_CAP_BLOCK_MARKER, note)
+
+    def _focused_instruction(self, role: str, instruction: str) -> str:
+        """动态链简报/focus/能力索引只进 user，绝不改变 Pi system 哈希。"""
+        chain_brief = str(getattr(self, "_chain_brief", "") or "").strip()
+        known_roles = set(getattr(self, "_roles", None) or {})
+        if (
+            chain_brief and not is_review_role(role)
+            and (role == "lead" or role == "research" or role in known_roles)
+        ):
+            marker = "【多阶段攻击链 · 仅此 user 消息有效】"
+            text = str(instruction or "")
+            if marker not in text:
+                instruction = text + "\n\n" + marker + "\n" + chain_brief
+        triage_brief = str(getattr(self, "_host_triage_brief", "") or "").strip()
+        if (
+            triage_brief and not is_review_role(role) and role != "research"
+            and (role == "lead" or role in known_roles)
+        ):
+            marker = "【多主机价值排序 · 仅此 user 消息有效】"
+            text = str(instruction or "")
+            if marker not in text:
+                instruction = text + "\n\n" + marker + "\n" + triage_brief
+        # research 只获得链事实简报，不获得攻击工人能力索引；其工具白名单不变。
+        if role == "research" or is_review_role(role):
+            return instruction
+        if role != "lead" and role not in known_roles:
+            return instruction
+        try:
+            from .prompts import worker_capability_block
             block = worker_capability_block(
                 role,
                 focus=self._lead_focus(),
-                project_cfg=(self.project or {}).get("config")
-                if isinstance(self.project, dict) else None,
+                limit=8,
+                project_cfg=self._project_cfg(),
             )
         except Exception:
-            return prompt
+            block = ""
         if not block:
-            return prompt
-        return tpl.replace(_WORKER_CAP_BLOCK_MARKER, block)
+            return instruction
+        return (
+            str(instruction or "")
+            + "\n\n【本轮能力路由 · 按当前局面动态召回，仅此 user 消息有效】\n"
+            + str(block).strip()
+        )
+
+    def _research_system(self) -> str:
+        spec = (getattr(self, "_roles", None) or {}).get("research") or {}
+        from .tools import research_tool_names
+        tools = ", ".join(sorted(research_tool_names()))
+        prompt = self._render_worker_capability(
+            "research",
+            str(spec.get("prompt") or "你是只读研究院：检索、核对并提交合格方法卡。"),
+        )
+        return (
+            prompt
+            + f"\n\n工作目录：{self.workspace_dir}\n"
+            + f"可用工具严格限为：{tools}。\n"
+            "禁止交旗、派工、写攻击图或修改业务状态；run_cmd 仅本地只读/检索/版本核对，"
+            "http_request 仅 GET/HEAD。submit_methods 后写「研究完成」并结束。"
+        )
+
+    async def _persist_research_state(self, status: str) -> None:
+        """Persist the small cursor, merging with the latest project config."""
+        if status == "failed":
+            self._research_failures = int(getattr(self, "_research_failures", 0) or 0) + 1
+        self._research_last_status = str(status or "")
+        from ..projects import get_project, update_config
+        latest = await get_project(self.project_id)
+        cfg = dict((latest or self.project).get("config") or {})
+        cfg["research_state"] = {
+            "last_signature": str(getattr(self, "_research_last_signature", "") or ""),
+            "last_run_at": float(getattr(self, "_research_last_run_at", 0.0) or 0.0),
+            "run_count": int(getattr(self, "_research_run_count", 0) or 0),
+            "failures": int(getattr(self, "_research_failures", 0) or 0),
+            "last_status": self._research_last_status,
+        }
+        await update_config(self.project_id, cfg)
+        self.project["config"] = cfg
+        try:
+            self.ctx.project = self.project
+        except Exception:
+            pass
+
+    async def _research_emit(self, status: str, reason: str = "", **extra) -> None:
+        payload = {"status": status, "reason": str(reason or "")[:240], **extra}
+        try:
+            await emit(self.project_id, "research", payload, run_id=self.ctx.run_id)
+        except Exception:
+            pass
+        try:
+            await self._persist_research_state(status)
+        except Exception:
+            # 持久化故障不能阻断研究或主流程；当前进程内游标仍有效。
+            pass
+
+    async def _prepare_research(self, graph: dict) -> tuple | None:
+        """每轮最多评估/启动一次；触发状态在 ProjectAgent 生命周期内连续维护。"""
+        if bool(getattr(settings, "plain_agent_mode", False)):
+            return None
+        if bool(getattr(self, "_research_turn_started", False)):
+            return None
+        try:
+            from .research import entry_research_trigger, research_trigger
+        except ModuleNotFoundError as e:
+            if str(e.name or "").endswith(".research"):
+                return None
+            await self._research_emit("failed", error=f"import: {e}")
+            return None
+        except Exception as e:
+            await self._research_emit("failed", error=f"import: {e}")
+            return None
+        now_ts = time.time()
+        run_count = int(getattr(self, "_research_run_count", 0) or 0)
+        max_runs = int(getattr(settings, "research_per_run", 2) or 0)
+        try:
+            # entry 只在整个 ProjectAgent 尚未运行过 research 时评估；确认图 + 本地
+            # KB/PoC 双命中才返回请求。无命中则完整走原有触发链，不消耗 stall 额度。
+            reason, signature = entry_research_trigger(
+                graph,
+                enabled=bool(getattr(settings, "research_entry_enabled", True)),
+                run_count=run_count,
+                max_runs=max_runs,
+            )
+            if not reason:
+                reason, signature = research_trigger(
+                    self.project, graph,
+                    pass_n=int(getattr(self.ctx, "research_pass_n", 1) or 1),
+                    stall=int(getattr(self.ctx, "research_stall", 0) or 0),
+                    now=now_ts,
+                    last_signature=str(getattr(self, "_research_last_signature", "") or ""),
+                    last_run_at=float(getattr(self, "_research_last_run_at", 0.0) or 0.0),
+                    run_count=run_count,
+                    cooldown_sec=int(getattr(settings, "research_cooldown_sec", 240) or 0),
+                    max_runs=max_runs,
+                )
+        except Exception as e:
+            await self._research_emit("failed", error=f"trigger: {type(e).__name__}: {e}")
+            return None
+        if not reason:
+            return None
+        self._research_turn_started = True
+        self._research_last_signature = str(signature or "")
+        self._research_last_run_at = now_ts
+        self._research_run_count = int(getattr(self, "_research_run_count", 0) or 0) + 1
+        self._research_calls = int(getattr(self, "_research_calls", 0) or 0) + 1
+        self._research_turn_calls = int(getattr(self, "_research_turn_calls", 0) or 0) + 1
+        try:
+            self.ctx.research_calls = self._research_calls
+        except Exception:
+            pass
+        from .. import methods as method_store
+        previous = method_store.load(self.workspace_dir)
+        before_stats = method_store.stats(self.workspace_dir)
+        names = list(getattr(self.ctx, "task_subagents", None) or [])
+        if "research" not in names:
+            names.append("research")
+            self.ctx.task_subagents = names
+        await self._research_emit(
+            "triggered", str(reason), signature=str(signature or ""),
+            entry=str(reason or "").startswith("entry:"),
+            run_count=self._research_run_count, calls=self._research_calls,
+        )
+        return str(reason), previous, before_stats
+
+    async def _close_research_session(self) -> None:
+        """只关闭 research Pi；lead/worker/review 均不受研究超时影响。"""
+        drop = [
+            s for s in list(getattr(self, "_sessions", None) or [])
+            if str(getattr(s, "role", "") or "") == "research"
+        ]
+        pooled = (getattr(self, "_pi_pool", None) or {}).pop("research", None)
+        if pooled is not None and pooled not in drop:
+            drop.append(pooled)
+        for sess in drop:
+            try:
+                sess._ctf_cancel_requested = True
+            except Exception:
+                pass
+            try:
+                self._sessions.remove(sess)
+            except (AttributeError, ValueError):
+                pass
+            try:
+                await sess.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _method_key(card: dict) -> tuple:
+        return (
+            " ".join(str(card.get("title") or "").lower().split()),
+            tuple(str(x or "") for x in (card.get("steps") or [])),
+            str(card.get("poc") or ""), str(card.get("source") or ""),
+        )
+
+    def _new_qualified_methods(
+        self, before: list[dict], after: list[dict], *, quote_blob: str = "",
+    ) -> list[dict]:
+        from .. import methods as method_store
+        old = {self._method_key(c) for c in before if isinstance(c, dict)}
+        added: list[dict] = []
+        seen: set[tuple] = set()
+        for card in after:
+            if not isinstance(card, dict):
+                continue
+            key = self._method_key(card)
+            if key in old or key in seen:
+                continue
+            seen.add(key)
+            # submit_methods 已验收一次；这里再验收可防止并发/手工写坏 JSON 后派工。
+            accepted, _ = method_store.validate(
+                [card], quote_blob=quote_blob, workspace=self.workspace_dir,
+            )
+            if accepted:
+                added.append(card)
+        return added
+
+    async def _research_worker(
+        self, graph: dict, previous_methods: list[dict], before_stats: dict, reason: str,
+    ) -> dict:
+        from .. import methods as method_store
+        try:
+            from .research import execution_role, execution_task, research_brief
+            brief = research_brief(self.project, graph, previous_methods, reason)
+            instruction = (
+                str(brief or "")
+                + "\n\n只提交通过验收的新方法卡；没有合格卡就如实说明。"
+                "submit_methods 后只写「研究完成」收尾并结束，不要继续调用工具。"
+                "工具预算用完后立即提交卡片或写「研究完成：无合格卡」，不要继续阅读犹豫。"
+            )
+            from .mcp_http import reset_research_budget
+            reset_research_budget(self.project_id)
+            timeout = max(0.05, float(getattr(settings, "research_timeout_sec", 360) or 360))
+            result = await asyncio.wait_for(
+                self._run_one("research", self._research_system(), instruction),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            await self._close_research_session()
+            await self._research_emit("failed", reason, error="timeout")
+            return {"text": "", "tool_uses": 0, "role": "research", "error": "timeout"}
+        except asyncio.CancelledError:
+            await self._close_research_session()
+            raise
+        except Exception as e:
+            await self._close_research_session()
+            await self._research_emit(
+                "failed", reason, error=f"{type(e).__name__}: {e}",
+            )
+            return {"text": "", "tool_uses": 0, "role": "research", "error": str(e)[:240]}
+
+        try:
+            after_stats = method_store.stats(self.workspace_dir)
+            after_methods = method_store.load(self.workspace_dir)
+            try:
+                from .tools import _tool_output_blob
+                quote_blob = await _tool_output_blob(self.ctx, limit_events=40)
+            except Exception:
+                quote_blob = ""
+            added = self._new_qualified_methods(
+                previous_methods, after_methods, quote_blob=quote_blob,
+            )
+            delegated = False
+            if added:
+                from .research import execution_role, execution_task
+                role = str(execution_role(self.project, graph) or "").strip().lower()
+                task = str(execution_task(added, reason) or "").strip()
+                if role and task and role != "research" and role != "lead" and not is_review_role(role):
+                    queue = list(getattr(self.ctx, "delegated_tasks", None) or [])
+                    item = {"role": role, "task": task}
+                    if item not in queue:
+                        queue.append(item)
+                        self.ctx.delegated_tasks = queue
+                        delegated = True
+                        wake = getattr(self.ctx, "_delegate_wake", None)
+                        if wake is not None:
+                            wake.set()
+            await self._research_emit(
+                "completed", reason, new_cards=len(added), delegated=delegated,
+                before=before_stats, after=after_stats,
+            )
+            if isinstance(result, dict):
+                result["new_methods"] = len(added)
+                result["delegated"] = delegated
+                return result
+            return {"text": "", "tool_uses": 0, "role": "research", "new_methods": len(added)}
+        except Exception as e:
+            await self._research_emit("failed", reason, error=f"completion: {type(e).__name__}: {e}")
+            return {"text": "", "tool_uses": 0, "role": "research", "error": str(e)[:240]}
 
     def _fanout_roles(self) -> list[str]:
+        if bool(getattr(settings, "plain_agent_mode", False)):
+            return []
         raw = list(getattr(self.ctx, "fanout_roles", None) or [])
         known = set(self._roles)
         binary = bool(getattr(self, "binary_mode", False))
@@ -307,7 +770,7 @@ class ProjectAgent:
         seen: set[str] = set()
         for r in raw:
             n = str(r or "").strip().lower()
-            if is_review_role(n):
+            if is_review_role(n) or n == "research":
                 continue
             if n in known and n not in seen:
                 out.append(n)
@@ -392,7 +855,7 @@ class ProjectAgent:
     async def _append_to_parent_ledger(self, project: dict) -> None:
         """把本题可迁移结论追加到父项目共享台账（P28）。
 
-        只在「真做出来了」时抽：有正确 flag 或有已验证 vuln/goal ——
+        只在「真做出来了」才算：有正确 flag 或有已验证 vuln/goal ——
         否则会把卡住的猜测扩散给同场其它题。
         """
         pid = str(project.get("id") or self.project_id or "")
@@ -475,6 +938,7 @@ class ProjectAgent:
             ]
         for s in sessions:
             try:
+                s._ctf_cancel_requested = True
                 await s.abort()
             except Exception:
                 pass
@@ -514,6 +978,7 @@ class ProjectAgent:
             if role not in want:
                 continue
             try:
+                s._ctf_cancel_requested = True
                 await s.abort()
             except Exception:
                 pass
@@ -527,6 +992,7 @@ class ProjectAgent:
             if is_review_role(role):
                 continue
             try:
+                s._ctf_cancel_requested = True
                 await s.abort()
             except Exception:
                 pass
@@ -553,13 +1019,28 @@ class ProjectAgent:
             self._pi_pool.clear()
         if not drop:
             return
+        for sess in drop:
+            try:
+                sess._ctf_cancel_requested = True
+            except Exception:
+                pass
         await asyncio.gather(*(s.close() for s in drop), return_exceptions=True)
 
     async def reset_session(self) -> None:
         await self.begin_fresh_session(connect=False)
 
     async def begin_fresh_session(self, *, connect: bool = True) -> None:
+        """回合边界：只中止 hunt prompt，保留池化进程与后台 review。"""
         await self._abort_hunt_prompts()
+        self.last_session_id = None
+        self._connected = bool(connect)
+
+    async def restart_hunt_sessions(self, *, connect: bool = True) -> None:
+        """故障或模型变化：关闭旧 hunt Pi 并重新路由；保留 review 会话。"""
+        await self._close_sessions(keep_review=True)
+        # _pass_* 仅表示运行时 DeepSeek 故障回退，不是模型路由优先级。
+        self._pass_provider = None
+        self._pass_model = None
         self.last_session_id = None
         self._connected = bool(connect)
 
@@ -568,22 +1049,7 @@ class ProjectAgent:
         return False
 
     async def recover_dead_cli(self) -> None:
-        await self._abort_hunt_prompts()
-        dead: list[PiSession] = []
-        for role, sess in list(self._pi_pool.items()):
-            if is_review_role(role):
-                continue
-            dead.append(sess)
-            self._pi_pool.pop(role, None)
-        for sess in dead:
-            try:
-                await sess.close()
-            except Exception:
-                pass
-            try:
-                self._sessions.remove(sess)
-            except ValueError:
-                pass
+        await self.restart_hunt_sessions(connect=False)
         try:
             kill_live_for_project(self.project_id, keep_roles={FINDING_REVIEW_ROLE})
         except Exception:
@@ -618,7 +1084,41 @@ class ProjectAgent:
         except Exception:
             pass
 
+    def _review_auto_enabled(self) -> bool:
+        """赛道级后台复核总闸：CTF 默认关，SRC/红队/混合默认开。"""
+        try:
+            from ..review.flags import review_auto_enabled
+            cfg = (self.project or {}).get("config") or {}
+            objective = (
+                getattr(self, "objective", None)
+                or cfg.get("objective") or cfg.get("track")
+            )
+            return bool(review_auto_enabled(objective))
+        except Exception:
+            # 配置读失败时保持旧行为，不能让守卫把 SRC/红队的复核也误关。
+            return True
+
+    def _finding_page_auto_enabled(self) -> bool:
+        """赛道级漏洞页总闸：CTF 默认关，SRC/红队/混合默认开。"""
+        try:
+            from ..review.flags import finding_page_auto_enabled
+            cfg = (self.project or {}).get("config") or {}
+            objective = (
+                getattr(self, "objective", None)
+                or cfg.get("objective") or cfg.get("track")
+            )
+            return bool(finding_page_auto_enabled(objective))
+        except Exception:
+            return True
+
     def _kick_review(self) -> None:
+        if not self._review_auto_enabled():
+            # 已存在的 loop 要能被唤醒后看到守卫并退出；没有 loop 时不建任务。
+            try:
+                self._review_wake.set()
+            except Exception:
+                pass
+            return
         try:
             self._review_wake.set()
         except Exception:
@@ -626,7 +1126,7 @@ class ProjectAgent:
         self._ensure_review_loop()
 
     def _ensure_review_loop(self) -> None:
-        if self._stopped:
+        if self._stopped or not self._review_auto_enabled():
             return
         task = self._review_task
         if task is not None and not task.done():
@@ -639,11 +1139,16 @@ class ProjectAgent:
     async def _review_loop(self) -> None:
         attempts: dict[tuple[str, str], int] = {}
         while not self._stopped:
+            # 总闸随时可能在运行中切掉（配置热更/测试），每轮都重新检查。
+            if not self._review_auto_enabled():
+                return
             await self._review_wake.wait()
             if self._stopped:
                 return
             self._review_wake.clear()
             while not self._stopped:
+                if not self._review_auto_enabled():
+                    return
                 try:
                     n = await self._spawn_review_batch(attempts)
                 except Exception:
@@ -659,7 +1164,7 @@ class ProjectAgent:
                     self._review_wake.clear()
 
     def _schedule_pages(self) -> None:
-        if self._stopped:
+        if self._stopped or not self._finding_page_auto_enabled():
             return
         page = self._page_task
         if page is not None and not page.done():
@@ -671,6 +1176,8 @@ class ProjectAgent:
 
     async def _fill_pages_bg(self) -> None:
         try:
+            if not self._finding_page_auto_enabled():
+                return
             from ..projects import get_project as _gp_rev
             from ..report.pi_finding_page import fill_missing_pi_pages
             await fill_missing_pi_pages(
@@ -685,6 +1192,9 @@ class ProjectAgent:
         from ..review.flags import get_review_flags
         from ..review.jobs import review_attempt_open, try_claim
 
+        # 赛道总闸在取 pending / claim 之前：关掉后连任务都不会排出来。
+        if not self._review_auto_enabled():
+            return 0
         flags = get_review_flags()
         if not flags["secondary_verify"] and not flags["redteam_rating"]:
             return 0
@@ -814,7 +1324,7 @@ class ProjectAgent:
             pass
 
     async def _announce_review_live(self) -> None:
-        """只广播真正在���������的复核，排队不算进行中。"""
+        """只广播真正在运行的复核，排队不算进行中。"""
         from ..review.jobs import list_active
 
         rows = [
@@ -932,38 +1442,345 @@ class ProjectAgent:
             self._pi_locks[role] = lock
         return lock
 
+    def _prompt_lock(self, role: str) -> asyncio.Lock:
+        locks = getattr(self, "_prompt_locks", None)
+        if locks is None:
+            locks = {}
+            self._prompt_locks = locks
+        lock = locks.get(role)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[role] = lock
+        return lock
+
+    def _install_outbound_tracking(self) -> None:
+        """给 HTTP/命令通道加 inflight 与活动心跳，不改 tools/context 的公共实现。"""
+        ctx = self.ctx
+        if bool(getattr(ctx, "_ctf_outbound_tracking", False)):
+            return
+        ctx._ctf_outbound_tracking = True
+        ctx.outbound_inflight = int(getattr(ctx, "outbound_inflight", 0) or 0)
+        ctx.http_inflight = int(getattr(ctx, "http_inflight", 0) or 0)
+
+        def _beat(delta: int, *, http: bool) -> None:
+            ctx.outbound_inflight = max(0, int(getattr(ctx, "outbound_inflight", 0) or 0) + delta)
+            if http:
+                ctx.http_inflight = max(0, int(getattr(ctx, "http_inflight", 0) or 0) + delta)
+            role = ""
+            try:
+                from ..engine.intent_gate import tool_caller_role
+                role = str(tool_caller_role.get("") or "")
+            except Exception:
+                pass
+            sess = self._pi_pool.get(role) if role else None
+            if sess is not None:
+                sess._outbound_inflight = max(
+                    0, int(getattr(sess, "_outbound_inflight", 0) or 0) + delta,
+                )
+                sess._last_activity_mono = time.monotonic()
+            try:
+                ctx.mark_activity()
+            except Exception:
+                pass
+
+        original_http = getattr(ctx, "http", None)
+        if callable(original_http):
+            async def tracked_http(*args, **kwargs):
+                _beat(1, http=True)
+                try:
+                    return await original_http(*args, **kwargs)
+                finally:
+                    _beat(-1, http=True)
+            ctx.http = tracked_http
+
+        original_command = getattr(ctx, "run_command", None)
+        if callable(original_command):
+            async def tracked_command(*args, **kwargs):
+                _beat(1, http=False)
+                try:
+                    return await original_command(*args, **kwargs)
+                finally:
+                    _beat(-1, http=False)
+            ctx.run_command = tracked_command
+
+    def _bind_session_activity(self, sess: PiSession) -> None:
+        """把全局活动回调改成带角色时间戳的心跳，供 lead 后有限收口使用。"""
+        def _beat() -> None:
+            sess._last_activity_mono = time.monotonic()
+            try:
+                self.ctx.mark_activity()
+            except Exception:
+                pass
+
+        sess._last_activity_mono = time.monotonic()
+        sess.on_activity = _beat
+
+    async def _activity_mono(self, role: str, fallback: float) -> float:
+        """用事件库校验活动，避免旧 Pi 时间戳误杀仍在工作的 worker。
+
+        每秒最多查一次最近 100 条事件。角色时间优先；无法对应角色时保守使用
+        项目最近活动，DB 无记录再回退到调用方给的会话/任务时间。
+        """
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        cache = getattr(self, "_activity_probe_cache", None) or {}
+        cached_role = (cache.get("roles") or {}).get(role)
+        cached_project = float(cache.get("project") or 0.0)
+        if now_mono - float(cache.get("at") or 0.0) < 1.0:
+            # 缓存窗口内保守续活，防止 idle_grace<1s 时被旧缓存误杀；
+            # 下一次 DB 查询若仍无新事件，再按原时间戳正常收口。
+            if cached_role or cached_project:
+                return max(float(fallback or 0.0), now_mono)
+            return float(fallback or 0.0)
+        role_mono = 0.0
+        project_mono = 0.0
+        try:
+            from ..db import db
+            import json
+            rows = await db.fetchall(
+                "SELECT ts,payload FROM events WHERE project_id=? "
+                "AND type IN ('thought','tool','tool_result','text','usage') "
+                "ORDER BY ts DESC LIMIT 100",
+                (self.project_id,),
+            )
+            for row in rows or []:
+                ts = float(row.get("ts") or 0.0)
+                if ts <= 0:
+                    continue
+                mono = now_mono - max(0.0, now_wall - ts)
+                if not project_mono:
+                    project_mono = mono
+                try:
+                    payload = json.loads(row.get("payload") or "{}")
+                except Exception:
+                    payload = {}
+                owner = str(payload.get("role") or payload.get("agent") or "").strip().lower()
+                if owner == str(role or "").strip().lower() and not role_mono:
+                    role_mono = mono
+        except Exception:
+            pass
+        self._activity_probe_cache = {
+            "at": now_mono, "project": project_mono, "roles": {role: role_mono},
+        }
+        return max(float(fallback or 0.0), role_mono or project_mono)
+
+    def _note_force_turn_close(self, role: str, exc: BaseException) -> None:
+        """进程闸抢槽超时：记录快速收口信号，由外层当前 slice 收掉剩余 hunt。
+
+        不判整个 run 失败、不强杀从者；已收集的结果照常返回，下一回合重新派工。
+        """
+        self._force_turn_close = True
+        self._force_turn_close_reason = f"{role}: {exc}"
+        try:
+            setattr(self.ctx, "_force_turn_close", True)
+        except Exception:
+            pass
+
+    def _take_force_turn_close(self) -> bool:
+        """读取并清除快速收口信号（每回合只消费一次）。"""
+        if not bool(getattr(self, "_force_turn_close", False)):
+            return False
+        self._force_turn_close = False
+        try:
+            setattr(self.ctx, "_force_turn_close", False)
+        except Exception:
+            pass
+        return True
+
+    async def _reclaim_stale_worker_slots(self, scheduled_roles: set[str] | list[str]) -> int:
+        """项目 hunt 槽接近上限时，释放不在本回合分工里的旧 worker 会话。
+
+        keep = {lead} ∪ scheduled_roles ∪ queued_roles（delegated_tasks 的角色）。
+        当前 active/queued/review 一律保留；只关跨回合遗留、已不在本回合分工里的
+        旧 worker Pi 会话，把项目内名额让给本回合要拉起的角色。
+        """
+        try:
+            from .pi_runtime import spawn_slot_diagnostics
+            diag = spawn_slot_diagnostics(self.project_id)
+        except Exception:
+            return 0
+        try:
+            limit = int(diag.get("per_project_limit") or 0)
+            used = int(diag.get("project_hunt_used") or 0)
+        except (TypeError, ValueError):
+            return 0
+        # 「接近上限」：只剩 ≤1 个空槽时先清理，避免本回合 spawn 直接排队等到超时。
+        if limit <= 0 or used < max(1, limit - 1):
+            return 0
+        keep = {str(r).strip().lower() for r in (scheduled_roles or ()) if str(r).strip()}
+        keep.add("lead")
+        try:
+            queued = list(getattr(self.ctx, "delegated_tasks", None) or [])
+        except Exception:
+            queued = []
+        for item in queued:
+            if isinstance(item, dict):
+                role = str(item.get("role") or "").strip().lower()
+                if role:
+                    keep.add(role)
+        reaped: list[str] = []
+        for role, sess in list(self._pi_pool.items()):
+            name = str(role or "").strip().lower()
+            # 只回收真正的旧猎面 Worker：绝不碰 lead/research/review；
+            # 正在执行 prompt 的会话即使不在本回合 scheduled 也必须保留。
+            if not _is_hunt_worker_role(name) or name in keep:
+                continue
+            lock = self._prompt_locks.get(role) or self._prompt_locks.get(name)
+            if lock is not None and lock.locked():
+                continue
+            self._pi_pool.pop(role, None)
+            try:
+                self._sessions.remove(sess)
+            except (ValueError, AttributeError):
+                pass
+            try:
+                await sess.close()
+            except Exception:
+                pass
+            reaped.append(name)
+        if reaped:
+            try:
+                await emit(
+                    self.project_id, "log",
+                    {"level": "info", "message": (
+                        "项目内 Pi 槽接近上限，先回收旧 worker 会话："
+                        + "、".join(reaped)
+                    )},
+                    run_id=self.ctx.run_id,
+                )
+            except Exception:
+                pass
+        return len(reaped)
+
+    async def _drop_pi(self, role: str, sess: PiSession) -> None:
+        """只摘除并关闭指定角色会话，绝不碰 lead/其它 worker。"""
+        if self._pi_pool.get(role) is sess:
+            self._pi_pool.pop(role, None)
+        try:
+            self._sessions.remove(sess)
+        except (ValueError, AttributeError):
+            pass
+        try:
+            await sess.close()
+        except Exception:
+            pass
+
+    async def _successor_handoff(self, role: str, reason: str) -> str:
+        from .memory_layers import build_successor_brief
+        graph = getattr(self, "_turn_graph", None)
+        if not isinstance(graph, dict):
+            try:
+                from ..graph import store as gstore
+                graph = await gstore.get_graph(self.project_id) or {}
+            except Exception:
+                graph = {}
+        ctx = self.ctx
+        progress = (
+            f"flags={int(getattr(ctx, 'flags_correct', 0) or 0)}/"
+            f"{int(getattr(ctx, 'flags_needed', 1) or 1)}; "
+            f"goal_reached={bool(getattr(ctx, 'goal_reached', False))}"
+        )
+        return f"role={role}; rotation={reason}\n" + build_successor_brief(
+            self.workspace_dir, graph, current_progress=progress,
+        )
+
     async def _acquire_pi(self, role: str, system_prompt: str) -> PiSession:
         async with self._pi_lock(role):
+            prompt_hash = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
+            project = getattr(self, "project", None) or {}
+            project_cfg = project.get("config") if isinstance(project, dict) else {}
+            chain_provider = str(
+                (project_cfg or {}).get("model_provider")
+                or (project_cfg or {}).get("model_chain_provider") or ""
+            ).strip()
+            if not chain_provider and str(self.model or "") in DEFAULT_MODEL_CHAIN:
+                chain_provider = DEFAULT_MODEL_PROVIDER
+            if chain_provider:
+                provider, model = resolve_pi_route(
+                    role, self.model, current_provider=chain_provider,
+                )
+            else:
+                provider, model = resolve_pi_route(role, self.model)
+            # 仅在实际 provider 故障后启用回退；绝不再用 settings.pi_model 覆盖路由。
+            if self._pass_provider and self._pass_model:
+                provider, model = self._pass_provider, self._pass_model
             sess = self._pi_pool.get(role)
-            if sess is not None and sess.alive():
-                # P67-F4：主动压缩——同一角色的会话连续跑了太多轮就换新会话，
-                # 把最近结论（黑板 + 图）带进新会话的第一条指令，而不是让上下文无限膨胀。
-                # D@wnEdg3 的做法：只保留最近 10 轮 + 模型主动摘要。
+            successor_brief = ""
+            route_changed = bool(
+                sess is not None and sess.alive()
+                and (
+                    str(getattr(sess, "provider", "") or "") != str(provider or "")
+                    or str(getattr(sess, "model", "") or "") != str(model or "")
+                )
+            )
+            if (
+                sess is not None
+                and sess.alive()
+                and (getattr(sess, "_system_prompt_hash", "") != prompt_hash or route_changed)
+            ):
+                # system 已不含动态 focus；这里只响应真实职责/边界或 provider/model 变化。
                 try:
-                    _max_rounds = int(getattr(settings, "session_max_rounds", 0) or 0)
-                    if _max_rounds and int(getattr(sess, "prompt_rounds", 0) or 0) >= _max_rounds:
-                        await sess.close()
-                        self._pi_pool.pop(role, None)
-                        try:
-                            self._sessions.remove(sess)
-                        except ValueError:
-                            pass
-                        sess = None
-                        try:
-                            from ..events import emit as _emit_ev
-
-                            await _emit_ev(self.project_id, "log", {
-                                "level": "info",
-                                "message": (f"[压缩] {role} 会话已跑 {_max_rounds} 轮 → 重开会话，"
-                                            "上下文只带黑板/攻击图里的结论"),
-                            }, run_id=self.ctx.run_id)
-                        except Exception:
-                            pass
+                    await sess.close()
                 except Exception:
                     pass
+                self._pi_pool.pop(role, None)
+                try:
+                    self._sessions.remove(sess)
+                except ValueError:
+                    pass
+                sess = None
+            if sess is not None and sess.alive():
+                # 轮换只看最近一次 usage 的上下文水位。total_tokens/cumulative_tokens
+                # 是历史累计账单，含重复历史前缀，拿它当 KV 窗口会过早重开会话。
+                try:
+                    token_budget = max(0, int(getattr(settings, "session_token_budget", 250000) or 0))
+                except (TypeError, ValueError):
+                    token_budget = 250000
+                try:
+                    max_rounds = max(0, int(getattr(settings, "session_max_rounds", 0) or 0))
+                except (TypeError, ValueError):
+                    max_rounds = 0
+                cumulative_tokens = max(0, int(
+                    getattr(sess, "cumulative_tokens", None)
+                    if getattr(sess, "cumulative_tokens", None) is not None
+                    else (getattr(sess, "total_tokens", 0) or 0)
+                ))
+                last_context_tokens = max(0, int(getattr(sess, "last_context_tokens", 0) or 0))
+                prompt_rounds = max(0, int(getattr(sess, "prompt_rounds", 0) or 0))
+                has_usage = bool(getattr(sess, "usage_seen", False) or last_context_tokens > 0)
+                reason = ""
+                if token_budget > 0 and last_context_tokens >= token_budget:
+                    reason = "token_budget"
+                elif (token_budget == 0 or not has_usage) and max_rounds and prompt_rounds >= max_rounds:
+                    reason = "round_budget"
+                if reason:
+                    try:
+                        successor_brief = await self._successor_handoff(role, reason)
+                    except Exception:
+                        successor_brief = "【SUCCESSOR HANDOFF】读取分层状态失败；以攻击图和 FINDINGS.md 为准。"
+                    await self._drop_pi(role, sess)
+                    sess = None
+                    try:
+                        await emit(self.project_id, "session_rotation", {
+                            "role": role, "reason": reason,
+                            # 兼容旧账单字段，同时给出轮换实际使用的窗口水位。
+                            "total_tokens": cumulative_tokens,
+                            "cumulative_tokens": cumulative_tokens,
+                            "last_context_tokens": last_context_tokens,
+                            "token_budget": token_budget,
+                            "prompt_rounds": prompt_rounds, "max_rounds": max_rounds,
+                            "handoff_chars": len(successor_brief),
+                            "handoff_sha256": hashlib.sha256(successor_brief.encode("utf-8")).hexdigest(),
+                        }, run_id=self.ctx.run_id)
+                        await emit(self.project_id, "log", {
+                            "level": "info",
+                            "message": f"[轮换][压缩] {role} 因 {reason} 重开会话；分层 handoff 只注入新会话首条 user instruction。",
+                        }, run_id=self.ctx.run_id)
+                    except Exception:
+                        pass
             if sess is not None and sess.alive():
                 sess.run_id = self.ctx.run_id
-                sess.on_activity = self.ctx.mark_activity
+                self._bind_session_activity(sess)
                 sess._emit = emit
                 return sess
             if sess is not None:
@@ -976,27 +1793,7 @@ class ProjectAgent:
                     self._sessions.remove(sess)
                 except ValueError:
                     pass
-            try:
-                from .pi_runtime import role_route
-
-                _role_provider, _role_model = role_route(role)
-            except Exception:
-                _role_provider, _role_model = "", ""
-            self._role_provider_cur = _role_provider or ""
-            # 模型选择：默认全部 DeepSeek Flash（P66：弃用"按遍切模型"，
-            # 那种做法以"第几遍"为界而非题目难度，简单题白烧旗舰、难题起步就弱。
-            # 保留 role_route 作为可选的角色级路由（如把 recon 切到别的 provider）。
-            if self._pass_provider is None:
-                self._pass_provider, self._pass_model = "", ""
-                try:
-                    from ..config import settings as _st
-
-                    self._pass_model = str(getattr(_st, "pi_model", "") or "deepseek-flash").strip()
-                    print(f"[route] {self.project_id} model={self._pass_model}", flush=True)
-                except Exception:
-                    pass
-            if self._pass_model:
-                _role_model = self._pass_model
+            self._role_provider_cur = provider
             sess = PiSession(
                 cwd=self.workspace_dir,
                 system_prompt=system_prompt,
@@ -1006,14 +1803,16 @@ class ProjectAgent:
                 emit=emit,
                 run_id=self.ctx.run_id,
                 on_activity=self.ctx.mark_activity,
-                model=_role_model or self.model,
-                provider=_role_provider,
+                model=model,
+                provider=provider,
                 skill_paths=skill_abs_paths(self.workspace_dir, self._project_skill_names),
             )
+            sess._system_prompt_hash = prompt_hash
             try:
                 await sess.start()
             except Exception as e:
-                if self._fallback_to_deepseek(f"start: {e}"):
+                if self._fallback_to_deepseek(f"start: {e}", provider=provider):
+                    provider, model = "deepseek", "deepseek-flash"
                     sess = PiSession(
                         cwd=self.workspace_dir,
                         system_prompt=system_prompt,
@@ -1023,94 +1822,156 @@ class ProjectAgent:
                         emit=emit,
                         run_id=self.ctx.run_id,
                         on_activity=self.ctx.mark_activity,
-                        model=(self._pass_model or self.model),
-                        provider=self._pass_provider,
+                        model=model,
+                        provider=provider,
                         skill_paths=skill_abs_paths(self.workspace_dir, self._project_skill_names),
                     )
+                    sess._system_prompt_hash = prompt_hash
                     await sess.start()
                 else:
                     raise
+            if successor_brief:
+                sess._successor_brief = successor_brief
             self._pi_pool[role] = sess
             if sess not in self._sessions:
                 self._sessions.append(sess)
+            self._bind_session_activity(sess)
             return sess
 
-    def _fallback_to_deepseek(self, why: str) -> bool:
-        """任何非 deepseek 的 provider 启动或调用失败时，切回 DeepSeek Flash。"""
-        try:
-            cur = (self._role_provider_cur or "").strip().lower()
-        except Exception:
-            cur = ""
+    def _fallback_to_deepseek(self, why: str, *, provider: str = "") -> bool:
+        """实际非 deepseek provider 故障时，以原子 pair 回退 DeepSeek Flash。"""
+        cur = (provider or self._role_provider_cur or "").strip().lower()
         if cur in ("", "deepseek"):
             return False
-        try:
-            from ..config import settings as _st
-            self._pass_provider = "deepseek"
-            self._pass_model = str(getattr(_st, "pi_model", "") or "deepseek-flash").strip()
-            print(f"[route] {self.project_id} 回退 deepseek（{why[:120]}）", flush=True)
-            return True
-        except Exception:
-            return False
+        self._pass_provider = "deepseek"
+        self._pass_model = "deepseek-flash"
+        print(f"[route] {self.project_id} 回退 deepseek（{why[:120]}）", flush=True)
+        return True
 
     async def _run_one(self, role: str, system_prompt: str, instruction: str, *, job_id: str = "") -> dict:
-        sess = await self._acquire_pi(role, system_prompt)
-        dedicated = is_review_role(role) and role != FINDING_REVIEW_ROLE
-        if job_id:
+        # _pi_lock 只保护 acquire；这里必须把 prompt 也锁住，否则同回合多个
+        # delegate 会在同一个池化 PiSession 上并发 prompt、清空彼此 texts/_settled。
+        async with self._prompt_lock(role):
+            instruction = self._focused_instruction(role, instruction)
+            explore = role.strip().lower() in explore_role_names()
+            explore_timeout = 0.0
+            if explore:
+                reset_explore_budget(self.project_id, role)
+                try:
+                    explore_timeout = max(0.01, float(getattr(settings, "explore_max_seconds", 240) or 240))
+                except (TypeError, ValueError):
+                    explore_timeout = 240.0
+                instruction = (
+                    "【短 Explore · 一个明确任务】只处理本条指令中的一个 Intent，不扩展新路线。\n"
+                    "终止时只选一种结果：verified fact（已验证事实）、artifact（可复核产物）、"
+                    "disproved（已否证）或 blocked（受阻），并附证据路径/hash 或关键输出。\n"
+                    f"动作工具最多 {int(getattr(settings, 'explore_max_tool_calls', 12) or 12)} 次；"
+                    "图/笔记不占动作预算。预算耗尽或达到时限就立即收尾，不要继续探索。\n\n"
+                    + str(instruction or "")
+                )
             try:
-                sess.review_job_id = job_id
-            except Exception:
-                pass
-            from ..review.jobs import mark_running, note_review_pid
-            proc = getattr(sess, "proc", None)
-            note_review_pid(job_id, int(getattr(proc, "pid", 0) or 0))
-            mark_running(job_id, "等待模型回复")
-        try:
-            text = await sess.prompt(instruction, timeout=0)
-            return {"text": text, "tool_uses": int(sess.tool_uses or 0), "role": role}
-        except Exception as e:
-            self._fallback_to_deepseek(f"prompt: {e}")
-            if is_dead_cli_error(e):
-                self._connected = False
-            try:
-                await sess.close()
-            except Exception:
-                pass
-            self._pi_pool.pop(role, None)
-            try:
-                self._sessions.remove(sess)
-            except ValueError:
-                pass
-            raise
-        finally:
+                sess = await self._acquire_pi(role, system_prompt)
+            except Exception as e:
+                # 项目槽被占满时不要再排队等到超时后只落一条 warn：
+                # 非从者角色记录快速收口信号，外层当前 slice 即收掉剩余 hunt，
+                # 下一回合腾出槽位后重新派工；本回合已得结果保留、run 不判失败。
+                if _is_hunt_worker_role(role) and is_spawn_slot_timeout(e):
+                    self._note_force_turn_close(role, e)
+                    return {
+                        "text": "", "tool_uses": 0, "role": role,
+                        "error": "spawn_slot_timeout", "forced_close": True,
+                    }
+                raise
+            handoff = str(getattr(sess, "_successor_brief", "") or "")
+            if handoff:
+                # 只注入 successor 的第一条 user 消息；池化后续 prompt 不再重复。
+                sess._successor_brief = ""
+                instruction = handoff + "\n\n【CURRENT USER TASK】\n" + instruction
+            dedicated = explore or role == "research" or (is_review_role(role) and role != FINDING_REVIEW_ROLE)
             if job_id:
                 try:
-                    sess.review_job_id = ""
+                    sess.review_job_id = job_id
                 except Exception:
                     pass
-            if dedicated:
-                self._pi_pool.pop(role, None)
-                try:
-                    self._sessions.remove(sess)
-                except ValueError:
-                    pass
-                try:
-                    await sess.close()
-                except Exception:
-                    pass
+                from ..review.jobs import mark_running, note_review_pid
+                proc = getattr(sess, "proc", None)
+                note_review_pid(job_id, int(getattr(proc, "pid", 0) or 0))
+                mark_running(job_id, "等待模型回复")
+            before_tools = int(getattr(sess, "tool_uses", 0) or 0)
+            try:
+                sess._ctf_cancel_requested = False
+                self._bind_session_activity(sess)
+                pending_prompt = sess.prompt(instruction, timeout=0)
+                text = await (
+                    asyncio.wait_for(pending_prompt, timeout=explore_timeout)
+                    if explore else pending_prompt
+                )
+                if getattr(sess, "_ctf_cancel_requested", False):
+                    raise asyncio.CancelledError()
+                after_tools = int(getattr(sess, "tool_uses", 0) or 0)
+                return {
+                    "text": text,
+                    # PiSession.tool_uses 是进程累计值；串行复用时只能收集本次增量。
+                    "tool_uses": max(0, after_tools - before_tools),
+                    "role": role,
+                }
+            except Exception as e:
+                if isinstance(e, asyncio.TimeoutError) and explore:
+                    # wait_for 已取消当前 prompt；finally 只关闭这个 Explore Pi。
+                    # 已生成的文本/工具增量作为 partial 交回，绝不让 lead 一起失败。
+                    partial = "".join(getattr(sess, "texts", []) or []).strip()
+                    after_tools = int(getattr(sess, "tool_uses", 0) or 0)
+                    return {
+                        "text": partial, "tool_uses": max(0, after_tools - before_tools),
+                        "role": role, "partial": True, "error": "timeout",
+                    }
+                if is_pi_session_busy_error(e):
+                    # 防御外层锁之外的意外并发：绝不能关掉正在正常工作的池化会话。
+                    raise
+                if is_prompt_ack_cancel(sess, e):
+                    # abort 先于 ACK 到达不是 provider/模型故障，按普通取消结果处理。
+                    raise asyncio.CancelledError() from e
+                self._fallback_to_deepseek(
+                    f"prompt: {e}", provider=str(getattr(sess, "provider", "") or ""),
+                )
+                if is_dead_cli_error(e):
+                    self._connected = False
+                await self._drop_pi(role, sess)
+                raise
+            finally:
+                if job_id:
+                    try:
+                        sess.review_job_id = ""
+                    except Exception:
+                        pass
+                if dedicated:
+                    await self._drop_pi(role, sess)
 
     async def run_turn(
         self, instruction: str, *,
         worker_splits: dict[str, str] | None = None,
         worker_instruction: str = "",
     ) -> dict:
+        # 上一次回合若有未终结任务，禁止直接复用 AgentContext/PiSession 开下一轮。
+        previous_live = {
+            t for t in getattr(self, "_hunt_tasks", set()) if not t.done()
+        }
+        if previous_live:
+            raise asyncio.TimeoutError("previous turn tasks are still running")
         try:
             self.ctx.task_subagents = []
         except Exception:
             pass
-        # 2026-11-18：先刷一次攻击图快照，供 _lead_focus()（同步）按局面
-        # 裁剪能力索引。图节点是"当前局面的形状"最直接的信号。
-        await self._refresh_focus_graph()
+        self._research_turn_calls = 0
+        self._research_turn_started = False
+        # 每轮只读一次图；focus 与 research_trigger 必须消费同一快照。
+        graph = await self._refresh_focus_graph()
         await self.begin_fresh_session(connect=True)
+        try:
+            research_request = await self._prepare_research(graph)
+        except Exception as e:
+            await self._research_emit("failed", error=f"prepare: {type(e).__name__}: {e}")
+            research_request = None
         try:
             self.ctx.mark_activity()
         except Exception:
@@ -1140,20 +2001,26 @@ class ProjectAgent:
         )
         lead_instr = instruction
         extra_lead = []
-        if roles:
+        if bool(getattr(settings, "plain_agent_mode", False)):
             extra_lead.append(
-                "本回合调度已并发拉起角色会话："
-                + "、".join(f"`{r}`" for r in roles)
-                + "。你是主智能体：这条链由你负责到底，**自己用 `http_request`/`run_cmd` 打洞**；"
-                "工人只做信息收集，他们的结论是线索不是事实，复核后再写图；不要再开子进程。"
+                "普通单 Agent 模式：本回合只有你（lead），不要 delegate 或等待 worker/research；"
+                "直接完成侦察、验证、证据保存与交旗。原有目标、缓存和整场时间预算仍然有效。"
             )
-        extra_lead.append(
-            f"从者或工人一 `report_finding`，专职 `{FINDING_REVIEW_ROLE}` 在后台二次验证；"
-            "你不要等复核、不要把二次验证当本回合主线。未复核洞是 pending_review，不能当已结案。"
-        )
-        extra_lead.append(
-            "报出漏洞后工人继续读页面和脚本。从者写完小结只结束你自己，不要因此结束工人。"
-        )
+        else:
+            if roles:
+                extra_lead.append(
+                    "本回合调度已并发拉起角色会话："
+                    + "、".join(f"`{r}`" for r in roles)
+                    + "。你是主智能体：这条链由你负责到底，**自己用 `http_request`/`run_cmd` 打洞**；"
+                    "工人只做信息收集，他们的结论是线索不是事实，复核后再写图；不要再开子进程。"
+                )
+            extra_lead.append(
+                f"从者或工人一 `report_finding`，专职 `{FINDING_REVIEW_ROLE}` 在后台二次验证；"
+                "你不要等复核、不要把二次验证当本回合主线。未复核洞是 pending_review，不能当已结案。"
+            )
+            extra_lead.append(
+                "报出漏洞后工人继续读页面和脚本。从者写完小结只结束你自己，不要因此结束工人。"
+            )
         lead_instr = instruction + "\n\n" + "\n".join(extra_lead)
         named = [("lead", self._run_one("lead", self._lead_system(), lead_instr))]
         worker_note = (
@@ -1183,12 +2050,24 @@ class ProjectAgent:
         if leftover:
             self._kick_review()
         results: list = []
+        pending: set[asyncio.Task] = set()
+        task_roles: dict[asyncio.Task, str] = {}
+        task_labels: dict[asyncio.Task, str] = {}
+        initial_tasks: set[asyncio.Task] = set()
+        delegated_results: list[object] = []
+        by_role: dict[str, object] = {}
+        scheduled_roles = list(roles)
+        orphaned = False
+        delegate_wake = asyncio.Event()
+        previous_wake = getattr(self.ctx, "_delegate_wake", None)
+        self.ctx._delegate_wake = delegate_wake
+        wake_task: asyncio.Task | None = None
+        self._hunt_tasks = set()
         try:
             from ..engine.turn_close import WORKER_ABORT_GRACE_SEC, turn_must_close
-            task_roles = {asyncio.create_task(coro): name for name, coro in named}
-            by_role: dict[str, object] = {}
-            pending: set[asyncio.Task] = set(task_roles)
             t0 = time.monotonic()
+            task_created: dict[asyncio.Task, float] = {}
+            lead_done_at: float | None = None
             try:
                 from ..project_status import uses_ctf_hunt_clocks
                 if uses_ctf_hunt_clocks(getattr(self, "objective", None)):
@@ -1197,62 +2076,369 @@ class ProjectAgent:
                     cap = 0.0
             except (TypeError, ValueError):
                 cap = 0.0
+            try:
+                idle_grace = max(
+                    0.05, float(getattr(settings, "worker_after_lead_idle_sec", 30) or 30)
+                )
+            except (TypeError, ValueError):
+                idle_grace = 30.0
+            thinking_grace = _thinking_grace_sec()
+            # 不再使用 worker_after_lead_max_sec 对活跃 worker 做 180s 硬砍。
+            # 活跃任务由自身进展、turn_must_close 和现有遍次/整场预算收口。
 
-            def _take(done_set: set[asyncio.Task]) -> None:
-                for t in done_set:
-                    name = task_roles.get(t)
-                    if not name or name in by_role:
-                        try:
-                            t.result()
-                        except (Exception, asyncio.CancelledError):
-                            pass
-                        continue
+            def _spawn(role: str, coro, *, delegated: bool = False, label: str = "") -> asyncio.Task:
+                task = asyncio.create_task(coro)
+                task_roles[task] = role
+                task_labels[task] = label
+                task_created[task] = time.monotonic()
+                pending.add(task)
+                self._hunt_tasks.add(task)
+                if not delegated:
+                    initial_tasks.add(task)
+                return task
+
+            def _admit_delegate(role: str) -> bool:
+                """同角色串行不增加 fanout；新角色沿用既有角色/资源 admission。"""
+                if bool(getattr(settings, "plain_agent_mode", False)):
+                    return False
+                if role in scheduled_roles:
+                    return True
+                if role == "lead" or role == "research" or is_review_role(role) or role not in self._roles:
+                    return False
+                old_fanout = getattr(self.ctx, "fanout_roles", None)
+                try:
+                    self.ctx.fanout_roles = [*scheduled_roles, role]
+                    return role in set(self._fanout_roles())
+                except Exception:
+                    return False
+                finally:
                     try:
-                        by_role[name] = t.result()
-                    except asyncio.CancelledError as e:
-                        by_role[name] = e
-                    except Exception as e:
-                        by_role[name] = e
+                        self.ctx.fanout_roles = old_fanout
+                    except Exception:
+                        pass
 
-            while pending:
-                if turn_must_close(time.monotonic() - t0, cap):
+            def _drain_delegated() -> list[dict]:
+                """原子取队列并立即登记任务；未获 admission 的留下回合兜底。"""
+                queued = list(getattr(self.ctx, "delegated_tasks", None) or [])
+                if not queued:
+                    return []
+                if bool(getattr(settings, "plain_agent_mode", False)):
+                    # 包括伪造/切换模式前留下的队列：plain 只允许 lead。
+                    self.ctx.delegated_tasks = []
+                    return []
+                # 此段没有 await，delegate 工具不会在读取与清空之间插入新项。
+                self.ctx.delegated_tasks = []
+                deferred: list[dict] = []
+                started: list[dict] = []
+                for raw in queued:
+                    if not isinstance(raw, dict):
+                        continue
+                    role = str(raw.get("role") or "").strip().lower()
+                    task_text = " ".join(str(raw.get("task") or "").split())
+                    if not role or not task_text:
+                        continue
+                    if not _admit_delegate(role):
+                        # 合法但本回合资源已满的保留；非法角色由 delegate 工具提前拒绝。
+                        if role in self._roles and role not in ("lead", "research") and not is_review_role(role):
+                            deferred.append({"role": role, "task": task_text})
+                        continue
+                    if role not in scheduled_roles:
+                        scheduled_roles.append(role)
+                    instr = (
+                        worker_base + "\n\n" + worker_note
+                        + f"\n\n【主手指派·本回合新增】{task_text}\n"
+                        + "完成这条指派后返回结果；同角色其它指派会按顺序接续，不要并发调用本会话。"
+                    )
+                    _spawn(
+                        role, self._run_one(role, self._role_system(role), instr),
+                        delegated=True, label=task_text,
+                    )
+                    started.append({"role": role, "task": task_text})
+                    names = list(getattr(self.ctx, "task_subagents", None) or [])
+                    if role not in names:
+                        names.append(role)
+                        self.ctx.task_subagents = names
+                # 只把未消费项放回；已登记任务绝不会在下回合重复执行。
+                self.ctx.delegated_tasks = deferred
+                return started
+
+            async def _announce_delegated(started: list[dict]) -> None:
+                for item in started:
                     try:
                         await emit(
                             self.project_id, "log",
-                            {"level": "info",
-                             "message": (
-                                 f"本轮已满 {int(cap)}s，强制收口以让御主开口。"
-                                 "CTF / SRC / 红队同一条。"
-                             )},
+                            {"level": "info", "message": (
+                                f"本回合指派已启动：{item['role']}（{item['task'][:80]}）；"
+                                "同角色串行复用 PiSession。"
+                            )},
                             run_id=self.ctx.run_id,
                         )
                     except Exception:
                         pass
+
+            async def _take(done_set: set[asyncio.Task]) -> None:
+                nonlocal lead_done_at
+                for t in done_set:
+                    name = task_roles.get(t)
+                    if not name:
+                        continue
                     try:
+                        value = t.result()
+                    except asyncio.CancelledError as e:
+                        value = e
+                    except Exception as e:
+                        value = e
+                    if t in initial_tasks:
+                        by_role[name] = value
+                    else:
+                        delegated_results.append(value)
+                    if name == "lead" and lead_done_at is None:
+                        lead_done_at = time.monotonic()
+                    if t not in initial_tasks and not isinstance(value, asyncio.CancelledError):
+                        label = task_labels.get(t, "")[:80]
+                        try:
+                            if isinstance(value, Exception):
+                                message = f"本回合指派失败：{name}（{label}）：{value}"
+                                level = "warn"
+                            else:
+                                message = f"本回合指派结果已收集：{name}（{label}）"
+                                level = "info"
+                            await emit(
+                                self.project_id, "log",
+                                {"level": level, "message": message},
+                                run_id=self.ctx.run_id,
+                            )
+                        except Exception:
+                            pass
+
+            async def _stop_tasks(tasks: set[asyncio.Task], *, halt_all: bool = False) -> set[asyncio.Task]:
+                """abort 后 cancel，并只返回仍未终结的任务；绝不把僵尸藏到下一轮。"""
+                requested = set(tasks)
+                already_done = {t for t in requested if t.done()}
+                if already_done:
+                    await _take(already_done)
+                    pending.difference_update(already_done)
+                tasks = {t for t in requested if not t.done()}
+                if not tasks:
+                    return set()
+                role_set = {task_roles.get(t, "") for t in tasks}
+                try:
+                    if halt_all:
                         await self.interrupt(halt=False)
+                    else:
+                        await self._abort_roles({r for r in role_set if r and r != "lead"})
+                except Exception:
+                    pass
+                for t in tasks:
+                    t.cancel()
+                done, left = await asyncio.wait(tasks, timeout=WORKER_ABORT_GRACE_SEC)
+                await _take(done)
+                pending.difference_update(done)
+                return set(left)
+
+            async def _force_close_remaining() -> None:
+                """进程闸抢槽超时：当前 slice 收掉剩余 hunt 后 break，保留 lead 与结果。"""
+                nonlocal orphaned
+                reason = str(getattr(self, "_force_turn_close_reason", "") or "")
+                try:
+                    await emit(
+                        self.project_id, "log",
+                        {"level": "warn", "message": (
+                            "Pi 进程闸抢槽超时，快速收口本回合（"
+                            + reason[:200]
+                            + "）；已收集结果保留，下一回合重新派工。"
+                        )},
+                        run_id=self.ctx.run_id,
+                    )
+                except Exception:
+                    pass
+                # 只中止其余 hunt worker；从者（lead）不在这里 interrupt/强杀，
+                # 交给回合正常收口，已产出的文本与已收集结果继续返回。
+                non_lead = {t for t in pending if task_roles.get(t) != "lead"}
+                if non_lead:
+                    left = await _stop_tasks(non_lead)
+                    if left:
+                        orphaned = True
+                # lead 此刻可能仍在跑（它才是本回合结论的来源）。快速收口若直接
+                # break，随后 finally 会把 lead 一起 cancel 掉，本回合已生成的
+                # 总结/证据就丢了（R1）。这里给 lead 一个有界宽限：先等它自然
+                # 返回并收集结果；确实不返回才兜底取消。
+                lead_tasks = {t for t in pending if task_roles.get(t) == "lead"}
+                if lead_tasks:
+                    try:
+                        grace = max(
+                            0.0,
+                            float(getattr(settings, "force_close_lead_grace_sec", 20.0) or 0),
+                        )
+                    except (TypeError, ValueError):
+                        grace = 20.0
+                    if grace > 0:
+                        done, left = await asyncio.wait(lead_tasks, timeout=grace)
+                        if done:
+                            await _take(done)
+                            pending.difference_update(done)
+                        if not left:
+                            return
+                    # 仍未返回：兜底取消（保持“回合必须终结”的既有语义）。
+                    left = await _stop_tasks(
+                        {t for t in pending if task_roles.get(t) == "lead"},
+                    )
+                    if left:
+                        orphaned = True
+
+            # 回合开始 / 初始 spawn 前：项目槽接近上限时先回收旧 worker 会话。
+            await self._reclaim_stale_worker_slots(scheduled_roles)
+            for name, coro in named:
+                _spawn(name, coro)
+            if research_request:
+                r_reason, r_previous, r_stats = research_request
+                _spawn(
+                    "research",
+                    self._research_worker(graph, r_previous, r_stats, r_reason),
+                )
+            if getattr(self.ctx, "delegated_tasks", None):
+                await self._reclaim_stale_worker_slots(scheduled_roles)
+            await _announce_delegated(_drain_delegated())
+
+            while pending:
+                # 若 spawn 在进入循环前就抢槽超时，本 slice 直接收口。
+                if self._take_force_turn_close():
+                    await _force_close_remaining()
+                    break
+                now = time.monotonic()
+                if self.ctx.goal_reached:
+                    # flag/goal 永远优先于 lead/worker grace，立即取消剩余 hunt。
+                    left = await _stop_tasks(set(pending), halt_all=True)
+                    if left:
+                        orphaned = True
+                    break
+                if turn_must_close(now - t0, cap):
+                    try:
+                        await emit(
+                            self.project_id, "log",
+                            {"level": "info", "message": (
+                                f"本轮已满 {int(cap)}s，强制收口以让御主开口。"
+                                "CTF / SRC / 红队同一条。"
+                            )},
+                            run_id=self.ctx.run_id,
+                        )
                     except Exception:
                         pass
-                    for t in list(pending):
-                        t.cancel()
-                    await self._abort_roles(
-                        {r for r in (task_roles.get(p) for p in pending) if r}
-                    )
-                    leftover, pending = await asyncio.wait(pending, timeout=WORKER_ABORT_GRACE_SEC)
-                    _take(leftover)
+                    left = await _stop_tasks(set(pending), halt_all=True)
+                    if left:
+                        orphaned = True
                     break
+
+                if lead_done_at is not None:
+                    due: dict[str, str] = {}
+                    for task in pending:
+                        role = task_roles.get(task, "")
+                        if not role or role in ("lead", "research"):
+                            continue
+                        sess = self._pi_pool.get(role)
+                        fallback = float(
+                            getattr(sess, "_last_activity_mono", 0)
+                            or getattr(sess, "last_prompt_at", 0)
+                            or task_created.get(task, lead_done_at)
+                        )
+                        # 排队任务不得继承上一个任务很早以前的时间戳。
+                        fallback = max(fallback, float(task_created.get(task, fallback) or fallback))
+                        # DB 事件是权威兜底：内存心跳失效时，持续 usage/thought/tool
+                        # 仍应视为活跃，而不是按首次 prompt 时间误杀。
+                        last = await self._activity_mono(role, fallback)
+                        try:
+                            inflight = (
+                                int(getattr(self.ctx, "cmd_inflight", 0) or 0)
+                                + int(getattr(self.ctx, "http_inflight", 0) or 0)
+                                + int(getattr(self.ctx, "outbound_inflight", 0) or 0)
+                                + int(getattr(sess, "_outbound_inflight", 0) or 0)
+                            )
+                            if inflight > 0:
+                                # 长 HTTP/命令可能完全没有 RPC delta，必须保护。
+                                last = now
+                            elif bool(getattr(sess, "_thinking_active", False)):
+                                # 思考只在最近一次真实活动后的宽限内保护：
+                                # 静默卡住的 _thinking_active 不能无限阻止 idle
+                                # 收口；正常 delta/usage 会把 last 继续推前。
+                                if now - last < thinking_grace:
+                                    last = now
+                        except Exception:
+                            pass
+                        # idle 只处理确实无进展的 worker；活跃任务没有 lead 后总宽限硬顶。
+                        if now - last >= idle_grace:
+                            due.setdefault(role, f"worker 已无活动 {now - last:.1f}s")
+                    if due:
+                        for role, why in due.items():
+                            try:
+                                await emit(
+                                    self.project_id, "log",
+                                    {"level": "info", "message": f"收口 worker {role}：{why}。"},
+                                    run_id=self.ctx.run_id,
+                                )
+                            except Exception:
+                                pass
+                        due_tasks = {t for t in pending if task_roles.get(t) in due}
+                        left = await _stop_tasks(due_tasks)
+                        if left:
+                            orphaned = True
+                            break
+                        continue
+
                 slice_wait = 2.0
                 if cap > 0:
                     slice_wait = max(0.05, min(2.0, cap - (time.monotonic() - t0)))
-                done, pending = await asyncio.wait(
-                    pending, timeout=slice_wait, return_when=asyncio.FIRST_COMPLETED,
+                if lead_done_at is not None:
+                    slice_wait = min(slice_wait, 0.1)
+                if wake_task is None or wake_task.done():
+                    wake_task = asyncio.create_task(delegate_wake.wait())
+                waiting = set(pending)
+                waiting.add(wake_task)
+                done, still = await asyncio.wait(
+                    waiting, timeout=slice_wait, return_when=asyncio.FIRST_COMPLETED,
                 )
-                if not done:
-                    continue
-                _take(done)
-            results = [by_role.get("lead")] + [by_role.get(r) for r in roles]
+                # still 还包含独立 wake_task；它不是 hunt worker，不能混入 pending。
+                pending = {t for t in still if t in task_roles}
+                if wake_task in done:
+                    delegate_wake.clear()
+                    wake_task = None
+                hunt_done = {t for t in done if t in task_roles}
+                if hunt_done:
+                    await _take(hunt_done)
+                    pending.difference_update(hunt_done)
+                # 本 slice 里若有 spawn 抢槽超时，立即收掉剩余 hunt 并收口，
+                # 不再空等其它 worker 或等到 8 分钟后的宽限。
+                if self._take_force_turn_close():
+                    await _force_close_remaining()
+                    break
+                # 每次唤醒都 drain；drain delegated 前按项目槽压力回收旧 worker。
+                if getattr(self.ctx, "delegated_tasks", None):
+                    await self._reclaim_stale_worker_slots(scheduled_roles)
+                await _announce_delegated(_drain_delegated())
+            results = (
+                [by_role.get("lead")]
+                + [by_role.get(r) for r in roles]
+                + delegated_results
+            )
         finally:
+            if wake_task is not None and not wake_task.done():
+                wake_task.cancel()
             try:
-                await self._reap_idle_workers(used_roles={"lead", *roles})
+                if previous_wake is None:
+                    delattr(self.ctx, "_delegate_wake")
+                else:
+                    self.ctx._delegate_wake = previous_wake
+            except Exception:
+                pass
+            if pending:
+                # 正常路径 pending 已空；异常/外部 cancel 也必须收掉全部子任务。
+                left = await _stop_tasks(set(pending), halt_all=True)
+                if left:
+                    orphaned = True
+            if orphaned or any(not t.done() for t in self._hunt_tasks):
+                # _run_turn_guarded 会再做 restart/close；无法确认终结时停止本 run。
+                raise asyncio.TimeoutError("turn tasks did not terminate after cancel")
+            try:
+                await self._reap_idle_workers(used_roles={"lead", *scheduled_roles})
             except Exception:
                 pass
             self._kick_review()
@@ -1286,6 +2472,8 @@ class ProjectAgent:
             "tool_uses": tool_uses,
             "goal_reached": self.ctx.goal_reached,
             "task_subagents": list(getattr(self.ctx, "task_subagents", None) or []),
+            "research_calls": int(getattr(self, "_research_turn_calls", 0) or 0),
+            "research_total_calls": int(getattr(self, "_research_calls", 0) or 0),
         }
 
 

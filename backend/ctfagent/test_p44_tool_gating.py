@@ -47,6 +47,31 @@ def test_plain_web_question_hides_internal_tools():
     assert a == {"scan": False, "channel": False}
 
 
+def test_multistage_category_enables_tools_without_description_clue():
+    """平台题型标签命中多阶段时，不要求题面重复写“内网/横向”。"""
+    for cfg in (
+        {"category": "多阶段渗透", "track": "ctf", "objective": "flag"},
+        {"ctf_category": "multistage", "track": "ctf", "objective": "flag"},
+        {"ctf_category": "multi-stage", "track": "ctf", "objective": "flag"},
+    ):
+        a = internal_tools_allowed(_proj(cfg), "flag")
+        assert a["scan"] and a["channel"], cfg
+    p = _proj({"track": "ctf", "objective": "flag"})
+    p["category"] = "多阶段渗透"
+    assert internal_tools_allowed(p, "flag")["scan"] is True
+
+
+def test_generic_category_does_not_enable_internal_tools():
+    for cfg in (
+        {"category": "web", "ctf_category": "web", "track": "ctf"},
+        {"category": "reverse", "ctf_category": "reverse", "track": "ctf"},
+        {"track": "ctf"},
+    ):
+        assert internal_tools_allowed(_proj(cfg), "flag") == {
+            "scan": False, "channel": False,
+        }, cfg
+
+
 def test_internal_questions_enable_tools():
     for cfg in (SSRF_CFG, OPS_CFG):
         a = internal_tools_allowed(_proj(cfg), "flag")

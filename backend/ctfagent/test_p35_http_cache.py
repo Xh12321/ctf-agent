@@ -42,17 +42,16 @@ def test_get_same_request_same_key():
     assert a is not None and a == b, "同请求（大小写/头顺序不同）应命中同一键"
 
 
-def test_cookie_not_in_key():
-    """P67-M6b：Cookie 不再进缓存键。
-
-    原设计（Cookie 进键）实测失效：登录后反复打同一 URL 一直 miss
-    （实测同一 URL 7 次未命中 + 4 次命中，缓存只挡一半）。
-    现在键只按 (method, url, 显式请求头, body)；命中会标 cached，
-    需要重打加 x-ctfagent-no-cache。
-    """
+def test_cookie_and_authorization_are_in_key():
+    """P0：不同认证身份绝不能共享响应，相同身份仍可命中。"""
     a = cache_key("GET", "http://t/me", {"Cookie": "sid=1"}, None)
     b = cache_key("GET", "http://t/me", {"Cookie": "sid=2"}, None)
-    assert a == b
+    assert a is not None and b is not None and a != b
+    assert a == cache_key("GET", "http://t/me", {"cookie": "sid=1"}, None)
+
+    token_a = cache_key("GET", "http://t/me", {"Authorization": "Bearer a"}, None)
+    token_b = cache_key("GET", "http://t/me", {"Authorization": "Bearer b"}, None)
+    assert token_a is not None and token_b is not None and token_a != token_b
 
 
 def test_writes_are_never_cached():

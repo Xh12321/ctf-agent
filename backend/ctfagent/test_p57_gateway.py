@@ -36,4 +36,4 @@ def test_pi_base_url_empty_falls_back(monkeypatch, tmp_path):
 
     agent = pi_runtime.ensure_pi_agent_dir(hosted=True)
     models = json.loads((agent / "models.json").read_text(encoding="utf-8"))
-    assert models["providers"]["deepseek"]["baseUrl"].endswith("tsecbench.gw")
+    assert models["providers"]["deepseek"]["baseUrl"].endswith("tsecbench.gw/v1")

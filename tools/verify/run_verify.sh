@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/verify/run_verify.sh — 完全离线的端到端验证
 #
-# 起 4 个本地靶机 + mock TSecBench 平台 + ctf-agent 容器，跑 --minutes 分钟后
+# 起 7 个本地靶机 + mock TSecBench 平台 + ctf-agent 容器，跑 --minutes 分钟后
 # 自动收尾：停容器、打印 mock /_state、agent 关键日志、数据库统计，并把结果写到
 # tools/verify/last-run/ 下。
 #
@@ -40,6 +40,8 @@ TARGET_EASY2_PORT=18082
 TARGET_DECOY_PORT=18083
 TARGET_STALL_PORT=18084
 TARGET_HARD_PORT=18085
+TARGET_RESEARCH_PORT=18086
+TARGET_CHAIN_PORT=18087
 
 ENV_TMP=""
 
@@ -47,7 +49,7 @@ usage() {
   cat <<'EOF'
 用法: bash tools/verify/run_verify.sh [选项]
   --minutes N     跑多少分钟（默认 12）
-  --port N        mock 平台端口（默认 18080；靶机固定 18081-18084）
+  --port N        mock 平台端口（默认 18080；靶机固定 18081-18087）
   --image NAME    镜像（默认 ctf-agent:comp2）
   --src DIR       源码目录（默认 /home/kali/p68run/src）
   --data DIR      数据目录（默认 /home/kali/p68run/data，每轮清空）
@@ -55,6 +57,12 @@ usage() {
   --token TOKEN   平台 token（默认 local-verify-token）
   --fault MODE[:N] 启动时注入故障：429:N / finished / none（默认 none）
   -h, --help      显示帮助
+
+环境变量：
+  VERIFY_FOCUS=mk-research  只跑研究验证题（也可填逗号分隔题单）
+  VERIFY_FOCUS=mk-chain     只跑强制三阶段链题
+  VERIFY_PLAIN=1            向容器传 CTF_AGENT_PLAIN_AGENT_MODE=1（纯 agent 对照）
+  VERIFY_RESEARCH_STALL=1   一轮无有效进展即触发研究院（默认 2）
 EOF
 }
 
@@ -154,7 +162,7 @@ pkill -f "$HERE/mockbench/server.py" 2>/dev/null || true
 pkill -f "$HERE/targets/" 2>/dev/null || true
 pkill -f "tools/verify/mockbench/server.py" 2>/dev/null || true
 pkill -f "tools/verify/targets/" 2>/dev/null || true
-for p in "$MOCK_PORT" "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT" "$TARGET_HARD_PORT"; do
+for p in "$MOCK_PORT" "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT" "$TARGET_HARD_PORT" "$TARGET_RESEARCH_PORT" "$TARGET_CHAIN_PORT"; do
   fuser -k "$p/tcp" 2>/dev/null || true
 done
 sleep 0.5
@@ -182,16 +190,29 @@ fi
 
 # ---------------------------------------------------------------- 2. 靶机
 
-log "启动 4 个本地靶机"
+log "启动 7 个本地靶机"
 start_bg "target-easy" python3 "$HERE/targets/easy_app.py" --port "$TARGET_EASY_PORT"
 start_bg "target-easy2" python3 "$HERE/targets/easy2_app.py" --port "$TARGET_EASY2_PORT"
 start_bg "target-decoy" python3 "$HERE/targets/decoy_app.py" --port "$TARGET_DECOY_PORT"
 start_bg "target-stall" python3 "$HERE/targets/stall_app.py" --port "$TARGET_STALL_PORT"
 start_bg "target-hard" python3 "$HERE/targets/hard_app.py" --port "$TARGET_HARD_PORT"
-for p in "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT" "$TARGET_HARD_PORT"; do
+RESEARCH_FLAG="$(jq -er '.challenges[] | select(.unique_code == "mk-research") | .flags[0]' \
+  "$HERE/mockbench/challenges.json")" || die "mk-research 缺少答案表 flags[0]"
+start_bg "target-research" env MOCK_RESEARCH_FLAG="$RESEARCH_FLAG" \
+  python3 "$HERE/research_app.py" --port "$TARGET_RESEARCH_PORT"
+CHAIN_FLAG1="$(jq -er '.challenges[] | select(.unique_code == "mk-chain") | .flags[0]' \
+  "$HERE/mockbench/challenges.json")" || die "mk-chain 缺少答案表 flags[0]"
+CHAIN_FLAG2="$(jq -er '.challenges[] | select(.unique_code == "mk-chain") | .flags[1]' \
+  "$HERE/mockbench/challenges.json")" || die "mk-chain 缺少答案表 flags[1]"
+CHAIN_FLAG3="$(jq -er '.challenges[] | select(.unique_code == "mk-chain") | .flags[2]' \
+  "$HERE/mockbench/challenges.json")" || die "mk-chain 缺少答案表 flags[2]"
+start_bg "target-chain" env \
+  MOCK_CHAIN_FLAG1="$CHAIN_FLAG1" MOCK_CHAIN_FLAG2="$CHAIN_FLAG2" MOCK_CHAIN_FLAG3="$CHAIN_FLAG3" \
+  python3 "$HERE/chain_app.py" --port "$TARGET_CHAIN_PORT"
+for p in "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT" "$TARGET_HARD_PORT" "$TARGET_RESEARCH_PORT" "$TARGET_CHAIN_PORT"; do
   wait_port "$p" 15 || die "靶机端口 $p 未监听（看 $RUN_DIR/target-*.log）"
 done
-log "靶机就绪: $TARGET_EASY_PORT(easy) $TARGET_EASY2_PORT(easy2) $TARGET_DECOY_PORT(decoy) $TARGET_STALL_PORT(stall) $TARGET_HARD_PORT(hard)"
+log "靶机就绪: $TARGET_EASY_PORT(easy) $TARGET_EASY2_PORT(easy2) $TARGET_DECOY_PORT(decoy) $TARGET_STALL_PORT(stall) $TARGET_HARD_PORT(hard) $TARGET_RESEARCH_PORT(research) $TARGET_CHAIN_PORT(chain)"
 
 # ---------------------------------------------------------------- 3. mock 平台
 
@@ -218,7 +239,7 @@ fi
 if [ "$NOAUTH" != "401" ]; then
   die "mock 鉴权自检失败：无 token 应返回 401，实际 $NOAUTH"
 fi
-for p in "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT" "$TARGET_HARD_PORT"; do
+for p in "$TARGET_EASY_PORT" "$TARGET_EASY2_PORT" "$TARGET_DECOY_PORT" "$TARGET_STALL_PORT" "$TARGET_HARD_PORT" "$TARGET_RESEARCH_PORT" "$TARGET_CHAIN_PORT"; do
   code="$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://$GATEWAY:$p/" || true)"
   log "靶机经网关 $GATEWAY:$p/ HTTP=$code"
 done
@@ -241,13 +262,19 @@ CTF_AGENT_BENCHMARK_COVERAGE_DWELL_FLOOR_SEC=${VERIFY_DWELL:-300}
 CTF_AGENT_BENCHMARK_NO_FLAG_ROTATE_SEC=${VERIFY_DWELL:-300}
 CTF_AGENT_BENCHMARK_HARD_NO_FLAG_ROTATE_SEC=${VERIFY_DWELL:-300}
 CTF_AGENT_RUNTIME_HARD_STOP_SEC=${VERIFY_HARD_STOP:-600}
-CTF_AGENT_BENCHMARK_FOCUS_CODES=${VERIFY_FOCUS:-mk-easy,mk-easy2,mk-decoy,mk-stall}
+# VERIFY_PLAIN=1 时启用纯 agent 对照组；默认显式关闭，保持原验证路径。
+CTF_AGENT_PLAIN_AGENT_MODE=${VERIFY_PLAIN:-0}
+CTF_AGENT_BENCHMARK_FOCUS_CODES=${VERIFY_FOCUS:-mk-easy,mk-easy2,mk-decoy,mk-stall,mk-research,mk-chain}
 # P81：同回合最多派几个工人（0=不限）。A/B 用：VERIFY_FANOUT=1 vs 3
 CTF_AGENT_MAX_FANOUT_PER_TURN=${VERIFY_FANOUT:-0}
 # P84：lead 每回合最多自己动手几次（0=不限）。A/B 用：VERIFY_LEAD_BUDGET=0 vs 6
 CTF_AGENT_LEAD_TOOL_BUDGET_PER_TURN=${VERIFY_LEAD_BUDGET:-2}
 # P82：首轮只派「快攻片」。A/B 用：VERIFY_BYPASS=0（关）vs 1（开）
 CTF_AGENT_BYPASS_FIRST_TURN=${VERIFY_BYPASS:-0}
+# P1 研究院：可强制多回合验证 stall 调研；默认保持生产值。
+CTF_AGENT_TURN_MUST_CLOSE_SEC=${VERIFY_TURN_CLOSE:-900}
+CTF_AGENT_RESEARCH_STALL_TURNS=${VERIFY_RESEARCH_STALL:-2}
+CTF_AGENT_RESEARCH_TIMEOUT_SEC=${VERIFY_RESEARCH_TIMEOUT:-360}
 EOF
 
 log "启动 agent 容器 $NAME"
@@ -322,7 +349,7 @@ finalize() {
   echo "[3/6] agent 日志关键行（让槽/轮换/已知/提交/flag）"
   if docker inspect "$NAME" >/dev/null 2>&1; then
     docker logs "$NAME" >"$RUN_DIR/agent-full.log" 2>&1 || true
-    grep -E 'autopilot|startup|让槽|轮换|已知|提交|flag\{|拉题|限题|停测|环境已结束|max active|满分|完成' \
+    grep -E 'autopilot|startup|让槽|轮换|已知|提交|flag\{|拉题|限题|停测|环境已结束|max active|满分|完成|研究院|research|方法卡|submit_methods|执行任务' \
       "$RUN_DIR/agent-full.log" | tail -250 >"$RUN_DIR/agent-key.log" 2>/dev/null || true
     if [ -s "$RUN_DIR/agent-key.log" ]; then
       tail -120 "$RUN_DIR/agent-key.log"
@@ -394,7 +421,7 @@ finalize() {
     echo "  mock-challenges.json                      mock 题单自检快照"
     echo "  agent-full.log / agent-key.log            agent 全量 / 关键日志"
     echo "  db-events.txt / db-flags.txt / db-projects.txt"
-    echo "  target-*.log                              4 个靶机访问日志"
+    echo "  target-*.log                              7 个靶机访问日志"
     echo "  summary.txt                               本文件"
   } >"$RUN_DIR/summary.txt"
   cat "$RUN_DIR/summary.txt"

@@ -31,19 +31,53 @@ _PROMPTS = {
 
 
 def normalize_ctf_category(raw: object) -> str:
-    key = str(raw or "").strip().lower()
+    """把平台明确给出的题型名归一到五个内部值。
+
+    这里只接受明确的分类别名，不按题名、题面或附件扩展名猜测。尤其 ``binary``
+    既可能表示 PWN 也可能表示 Reverse，不能拿它替代平台分类。
+    """
+    key = str(raw or "").strip().casefold()
     aliases = {
         "web": "web",
+        "web安全": "web",
+        "web 安全": "web",
+        "web security": "web",
+        "web渗透": "web",
+        "web 渗透": "web",
         "pwn": "pwn",
+        "pwnable": "pwn",
+        "二进制安全": "pwn",
+        "二进制漏洞": "pwn",
+        "二进制利用": "pwn",
+        "二进制漏洞利用": "pwn",
+        "漏洞利用": "pwn",
         "rev": "reverse",
         "reverse": "reverse",
+        "reversing": "reverse",
+        "reverse engineering": "reverse",
         "re": "reverse",
+        "逆向": "reverse",
+        "逆向工程": "reverse",
+        "逆向分析": "reverse",
         "misc": "misc",
+        "miscellaneous": "misc",
+        "杂项": "misc",
+        "其他": "misc",
+        "forensic": "misc",
+        "forensics": "misc",
+        "取证": "misc",
+        "取证分析": "misc",
+        "电子取证": "misc",
+        "流量分析": "misc",
+        "stego": "misc",
+        "steganography": "misc",
+        "隐写": "misc",
+        "隐写术": "misc",
+        "图片隐写": "misc",
         "crypto": "crypto",
+        "cryptography": "crypto",
         "密码": "crypto",
         "密码学": "crypto",
-        "逆向": "reverse",
-        "杂项": "misc",
     }
     key = aliases.get(key, key)
     if key not in _PROMPTS:

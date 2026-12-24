@@ -7,6 +7,7 @@
 - 脱敏纪律：回写的 atom 不含 IP/flag/路径。
 """
 from __future__ import annotations
+from backend.ctfagent._testdata import require_deskb, require_kb_writeups, require_vuln_kb, require_wordlists
 
 import json
 import os
@@ -68,6 +69,7 @@ class CampaignAtomsTests(unittest.TestCase):
         self.assertEqual(r3["added"], 0)  # 太短被丢弃
 
     def test_campaign_file_not_build_artifact(self):
+        require_deskb()
         deskb.append_campaign_atoms([{"atom": "战役回流的可迁移手法描述应当独立存放", "domain": "web"}])
         # campaign_atoms.json 是独立文件，与 build 产物 atoms.json 分离
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "campaign_atoms.json")))

@@ -50,6 +50,7 @@ from .advisor_bind import (
 from .advisor_schedule import should_review_advisor
 from .ai_supervisor import (
     SupervisorPlan,
+    _as_id_list,
     await_supervisor_plan,
     consult_supervisor,
     format_ai_steer,
@@ -92,6 +93,7 @@ _SKIP_TEXT = {
 
 _KEEP_PLAN_QUALITY = frozenset({"flag", "finding", "capability_edge", "valuable_node"})
 _MOVING_QUALITY = _KEEP_PLAN_QUALITY | frozenset({"weak_graph", "info_node"})
+_DROP_RESULT_SUMMARY = "御主收回：新事实已淘汰、方向重复或排队价值低。"
 
 
 def should_hold_active_plan(
@@ -604,11 +606,6 @@ def is_noise_repeat(token: str) -> bool:
     return False
 
 
-def intent_tactic(intent: dict | None) -> str:
-    sk = str((intent or {}).get("strategy_key") or "")
-    return sk.split("::")[-1] if "::" in sk else sk
-
-
 def _internal_graph_hosts(graph: dict | None) -> set[str]:
     """图上已出现的内网/容器网主机（scope-expanded / 跳板 target），不含入口同 /24。
 
@@ -1013,7 +1010,94 @@ class LoopSupervisor:
                 rec["outcome"] = self.last_plan_outcome
             self.plan_history[-1] = rec
 
-    def _apply_plan(self, plan: SupervisorPlan, *, repeats: list[str], invert_ops: bool = False, postex_pivot: bool = False, open_intents: list | None = None, bind_flags: dict | None = None) -> None:
+    async def _apply_intent_drops(
+        self, plan: SupervisorPlan, open_intents: list | None,
+    ) -> list | None:
+        """只收回本轮候选里明确列出、尚未开始的 open/deferred Intent。
+
+        open_intents 是模型可撤项的白名单；缺省或空列表时不查全库、不撤任何项。
+        返回编译 binding 应使用的候选，已 deferred 的重复 drop 也会过滤但不重复写日志。
+        """
+        plan.drop = _as_id_list(getattr(plan, "drop", None))
+        if not plan.drop or not open_intents:
+            return open_intents
+        by_id = {
+            str(it.get("id") or "").strip(): it
+            for it in open_intents
+            if isinstance(it, dict) and str(it.get("id") or "").strip()
+        }
+        claimed_ids = {str(i or "").strip() for i in (self.claimed_ids or []) if str(i or "").strip()}
+        dropped: list[str] = []
+        newly_deferred: list[str] = []
+        for iid in plan.drop:
+            item = by_id.get(iid)
+            if item is None or iid in claimed_ids or bool(item.get("claimed")):
+                continue
+            status = str(item.get("status") or "open").strip().lower()
+            if status not in ("open", "deferred"):
+                continue
+            try:
+                if int(item.get("attempt_count") or 0) != 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            # 快照只负责授权；写入前复核数据库现状，避免快照后的 active/claimed 被撤回。
+            try:
+                current = await gstore.get_intent(self.project_id, iid)
+            except Exception:
+                current = None
+            if not isinstance(current, dict):
+                continue
+            current_status = str(current.get("status") or "open").strip().lower()
+            if (
+                current_status not in ("open", "deferred")
+                or iid in claimed_ids
+                or bool(current.get("claimed"))
+            ):
+                continue
+            try:
+                if int(current.get("attempt_count") or 0) != 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if current_status == "open":
+                try:
+                    updated = await gstore.set_intent_status(
+                        self.project_id, iid, "deferred",
+                        result_summary=_DROP_RESULT_SUMMARY,
+                        run_id=self.run_id,
+                    )
+                except Exception:
+                    updated = None
+                if not isinstance(updated, dict) or updated.get("status") != "deferred":
+                    continue
+                item.update(updated)
+                newly_deferred.append(iid)
+            else:
+                item.update(current)
+            dropped.append(iid)
+        if newly_deferred:
+            await emit(
+                self.project_id, "log",
+                {"level": "info", "message": (
+                    f"御主收回 {len(newly_deferred)} 个未开始排队 Intent"
+                    f"（新事实淘汰/重复/低价值）：{', '.join(newly_deferred)}"
+                )},
+                run_id=self.run_id,
+            )
+        dropped_set = set(dropped)
+        return [
+            it for it in open_intents
+            if str(it.get("id") or "").strip() not in dropped_set
+        ]
+
+    async def _apply_plan(
+        self, plan: SupervisorPlan, *, repeats: list[str], invert_ops: bool = False,
+        postex_pivot: bool = False, open_intents: list | None = None,
+        bind_flags: dict | None = None,
+    ) -> None:
+        # drop 必须先于 binding：收回项既不能被 must 再选中，也不能由自动补位复活。
+        open_intents = await self._apply_intent_drops(plan, open_intents)
         extra_parts: list[str] = []
         from ..objective import objective_is_src
         cycle = objective_is_src(self.objective)
@@ -1118,6 +1202,7 @@ class LoopSupervisor:
                 "diagnosis": (bind.diagnosis if bind else None) or plan.diagnosis,
                 "next_plan": (bind.next_plan if bind else None) or plan.next_plan,
                 "must_intents": list((bind.must_intents if bind else None) or plan.must_intents),
+                "drop": list(plan.drop or []),
                 "prefer_tactics": list((bind.prefer_tactics if bind else None) or plan.prefer_tactics),
                 "defer_families": list((bind.deny_tactics if bind else None) or plan.defer_families),
                 "ban_repeats": list((bind.ban_repeats if bind else None) or plan.ban_repeats),
@@ -1380,7 +1465,7 @@ class LoopSupervisor:
         bind_flags = self._binding_graph_flags(
             graph, correct_flags=c_flags, flag_count=flag_count,
         )
-        self._apply_plan(
+        await self._apply_plan(
             plan, repeats=[], invert_ops=invert_ops, postex_pivot=postex_pivot,
             open_intents=opens or None, bind_flags=bind_flags,
         )
@@ -2017,7 +2102,7 @@ class LoopSupervisor:
         bind_flags = self._binding_graph_flags(
             graph, correct_flags=correct_flags, flag_count=flag_count,
         )
-        self._apply_plan(
+        await self._apply_plan(
             plan, repeats=repeats, invert_ops=invert_ops, postex_pivot=postex_pivot,
             open_intents=open_intents, bind_flags=bind_flags,
         )

@@ -71,4 +71,18 @@ def test_gateway_on_rewrites(monkeypatch, tmp_path):
 
     agent = pi_runtime.ensure_pi_agent_dir(hosted=True)
     models = json.loads((agent / "models.json").read_text(encoding="utf-8"))
-    assert models["providers"]["deepseek"]["baseUrl"].endswith("tsecbench.gw")
+    assert models["providers"]["deepseek"]["baseUrl"].endswith("tsecbench.gw/v1")
+
+
+def test_hosted_gateway_rejects_public_override(monkeypatch, tmp_path):
+    import pytest
+    from backend.ctfagent import llm_gateway
+
+    monkeypatch.setenv("CTF_AGENT_HOSTED", "1")
+    with pytest.raises(ValueError):
+        llm_gateway.validate_hosted_gateway_url("https://api.deepseek.com/v1")
+    with pytest.raises(ValueError):
+        llm_gateway.validate_hosted_gateway_url("http://api.deepseek.com.evil.test/v1")
+    assert llm_gateway.validate_hosted_gateway_url(
+        "http://api.deepseek.com.tsecbench.gw/v1"
+    ) == llm_gateway.HOSTED_DEEPSEEK_URL

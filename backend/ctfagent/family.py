@@ -32,6 +32,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -120,7 +121,19 @@ async def signature(project: dict) -> dict:
                                or row.get("name"))
         except Exception:
             pass
-    return {"id": pid, "products": products, "ports": _ports_of(rows), "desc": desc[:300]}
+    try:
+        from .agents.ctf_prompts import normalize_ctf_category
+        category = normalize_ctf_category(cfg.get("ctf_category"))
+    except Exception:
+        category = ""
+    attachments = cfg.get("attachments") or []
+    if not isinstance(attachments, (list, tuple)):
+        attachments = []
+    return {
+        "id": pid, "products": products, "ports": _ports_of(rows), "desc": desc[:300],
+        "category": category, "no_scene": bool(cfg.get("no_scene")),
+        "attachments": tuple(str(x) for x in attachments[:20]),
+    }
 
 
 def _ports_distinctive(ports: set[int]) -> bool:
@@ -130,8 +143,21 @@ def _ports_distinctive(ports: set[int]) -> bool:
 
 
 def related(a: dict, b: dict) -> list[str]:
-    """两道题算不算同族；返回命中原因（空 = 不算）。"""
+    """两道题算不算同族；返回命中原因（空 = 不算）。
+
+    类别冲突时不再因为共享产品/端口就串打法。附件题必须双方都有相同
+    明确类别；类别缺失时宁可不迁移，也不把 Crypto 经验送进 Forensics。
+    """
     reasons: list[str] = []
+    ca, cb = str(a.get("category") or ""), str(b.get("category") or "")
+    if ca and cb and ca != cb:
+        return []
+    attachment_side = bool(
+        a.get("no_scene") or b.get("no_scene")
+        or a.get("attachments") or b.get("attachments")
+    )
+    if attachment_side and (not ca or not cb or ca != cb):
+        return []
     shared = (a.get("products") or set()) & (b.get("products") or set())
     if shared:
         reasons.append("同产品 " + "/".join(sorted(shared))[:60])
@@ -205,8 +231,10 @@ def transferable(sib: dict, mine_products: set[str]) -> dict:
             blob = f"{it.get('claim') or ''} {it.get('evidence') or ''} {it.get('cluster') or ''}".lower()
             if keys and not any(k.lower() in blob for k in keys):
                 continue
-            if it.get("source") and str(it.get("source")) and str(it.get("source")) == sib.get("code"):
-                pass
+            # 全局黑板只是传输介质，不是“任意题的最近情报都可复用”。
+            # 只接受来源项目明确等于该同族题的条目；角色名/空来源一律不迁移。
+            if str(it.get("source") or "") not in {str(sib.get("id") or ""), str(sib.get("code") or "")}:
+                continue
             if _CRED_HINT.search(blob):
                 if len(creds) < MAX_CREDS:
                     creds.append(it)
@@ -215,6 +243,17 @@ def transferable(sib: dict, mine_products: set[str]) -> dict:
     except Exception:
         pass
     return {"tech": tech, "creds": creds, "scripts": _replay_scripts(sib["id"])}
+
+
+def replay_cmd(path: str) -> str:
+    """把 replay 路径变成可直接执行的完整命令，路径含空格也安全。"""
+    raw = str(path or "").strip()
+    suffix = Path(raw).suffix.lower()
+    interpreter = {
+        ".py": "python3", ".sh": "bash", ".pl": "perl", ".rb": "ruby", ".js": "node",
+    }.get(suffix, "")
+    quoted = shlex.quote(raw)
+    return f"{interpreter} {quoted}" if interpreter else quoted
 
 
 def render(sibs: list[dict], transfers: dict, *, max_chars: int = 1100) -> str:
@@ -231,7 +270,9 @@ def render(sibs: list[dict], transfers: dict, *, max_chars: int = 1100) -> str:
         for it in tr.get("creds") or []:
             lines.append(f"  - 凭据：{_squash(it.get('claim'))[:100]}")
         for sp in tr.get("scripts") or []:
-            lines.append(f"  - 可重放脚本：{sp}（先 cat 读懂，换成本题地址再用）")
+            lines.append(
+                f"  - 可重放脚本：{sp}（先 cat 读懂并换成本题地址；执行：`{replay_cmd(sp)}`）"
+            )
         if not any(tr.get(k) for k in ("tech", "creds", "scripts")):
             lines.append("  - 暂无已验证产物；先把本题的入口/指纹对一遍")
     text = "\n".join(lines)

@@ -61,10 +61,16 @@ def test_loop_has_per_turn_direction_checkpoint():
 
 
 def test_checkpoint_passes_signals_to_consult():
-    """检查点必须把信号传进 _maybe_consult_critic（避免同轮重复查库）。"""
+    """检查点必须把信号传进 _maybe_consult_critic（避免同轮重复查库）。
+
+    窗口放宽：2026-12-09 战术族耗尽改造在信号计算与 consult 之间插入了
+    持久化步骤，固定 1200 字符窗口会误报；这里改为在 consult 调用块内查找。
+    """
     i = LOOP_SRC.find("_compute_direction_signals(project_id)")
     assert i > 0
-    seg = LOOP_SRC[i: i + 1200]
+    j = LOOP_SRC.find("_maybe_consult_critic(", i)
+    assert j > 0, "信号计算后没有调用 _maybe_consult_critic"
+    seg = LOOP_SRC[j: j + 1400]
     assert "signals=_sig_now" in seg, "信号没传进 _maybe_consult_critic"
 
 

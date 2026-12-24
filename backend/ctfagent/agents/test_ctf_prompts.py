@@ -35,6 +35,26 @@ class CtfPromptTests(unittest.TestCase):
         self.assertEqual(normalize_ctf_category("逆向"), "reverse")
         self.assertEqual(normalize_ctf_category("nope"), "")
 
+    def test_common_category_aliases_and_ambiguous_binary(self):
+        from ctfagent.agents.ctf_prompts import normalize_ctf_category
+
+        for raw, expected in [
+            ("Web Security", "web"),
+            ("PWN", "pwn"),
+            ("Reverse Engineering", "reverse"),
+            ("Cryptography", "crypto"),
+            ("Forensic", "misc"),
+            ("forensics", "misc"),
+            ("取证", "misc"),
+            ("Stego", "misc"),
+            ("隐写", "misc"),
+            ("杂项", "misc"),
+        ]:
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_ctf_category(raw), expected)
+        # binary 可能是 PWN 或 Reverse，不可由分类器乱猜。
+        self.assertEqual(normalize_ctf_category("binary"), "")
+
 
 class ChallengeNameTests(unittest.TestCase):
     def test_basename_only(self):

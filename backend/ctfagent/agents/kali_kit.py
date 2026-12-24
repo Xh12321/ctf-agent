@@ -183,7 +183,7 @@ def kit_dirsearch(repo_root: str | None = None) -> str:
 KIT_BIN = """# 逆向
 - 不假设 file、strings、objdump、gdb 的安装路径。需要时用仓库或题面已经给出的文件，用 `python3` 处理。
 - 不要 which，不要写 /usr/bin。
-- Python 仅这些库可用：`z3`、`Crypto`、`sympy`、`PIL`、`capstone`。本机没有 pwntools / gmpy2，不要 which。ROP/打包用 python3+capstone 手动构造字节。
+- Python 解题库：`z3`、`Crypto`、`sympy`、`PIL`、`capstone`、`pwntools`、`gmpy2`、`fpylll`、`numpy`。镜像 PATH 已指向项目 venv；ROP/打包优先 pwntools，格攻击用 fpylll，不要再手工重复造轮子。可选库（如 angr）先导入验证，失败再降级。
 """
 
 SKILL_FRONTMATTER = """---

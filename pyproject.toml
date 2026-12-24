@@ -1,0 +1,21 @@
+[tool.ruff]
+# 只查"会炸"的三类：未定义名（F821）、重复定义（F811）、语法级错误（E9）。
+# 不做过样式/行长类检查 —— 这个项目的风格是长期手写堆积的，先保命再谈整洁。
+target-version = "py312"
+line-length = 120
+exclude = [
+    "backend/ctfagent/deskb_data",
+    "tools/deskb_data",
+    "tools/wordlists",
+    ".venv",
+    "__pycache__",
+]
+
+[tool.ruff.lint]
+select = ["F821", "F811", "E9"]
+
+[tool.pytest.ini_options]
+# 后台跑（nohup）时 test_process_reaper 会误判，这是已知环境问题，不是代码缺陷。
+testpaths = ["backend/ctfagent"]
+addopts = ""
+asyncio_default_fixture_loop_scope = "function"

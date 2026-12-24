@@ -226,7 +226,6 @@ class ProcLens:
 
 def selftest():
     """Region 解析（含 "(deleted)" 尾巴）+ 活进程透镜：PIE 基址页对齐、vaddr0 读到 ELF 头。"""
-    import subprocess
     import sys as _sys
     import time
     ok = True

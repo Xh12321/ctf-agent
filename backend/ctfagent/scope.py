@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import shlex
 import time
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 
 # 平台自身的托管域后缀：这些不是"题目目标"，而是跑分平台/模型网关的地址。
@@ -290,16 +292,181 @@ def is_plausible_dns_host(host: str) -> bool:
     return True
 
 
-def public_hosts_in_text(*texts: str) -> list[str]:
-    blob = " ".join(str(t or "") for t in texts)
+# scope 的调用方既可能是 host/node_key，也可能是 curl/http 命令。普通报告正文
+# 不在此列：只有下面明确的连接语法才能产生待校验主机。
+_TEXT_CONNECT_PROGS = frozenset({
+    "curl", "wget", "http", "https", "nc", "ncat", "netcat", "ssh", "scp", "sftp",
+    "nmap", "masscan", "ffuf", "feroxbuster", "gobuster", "sqlmap", "nikto",
+    "redis-cli", "mysql", "psql", "mongo", "ftp", "lftp", "smbclient", "rpcclient",
+    "hydra", "nuclei", "whatweb", "wafw00f", "nxc", "crackmapexec", "smbmap",
+})
+_TEXT_DATA_FLAGS = frozenset({
+    "-d", "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode",
+    "--form-string", "-F", "--form", "-H", "--header", "-b", "--cookie",
+    "--cookie-jar", "-A", "--user-agent", "-e", "--referer", "--json", "--url-query",
+    "--mail-from", "--mail-rcpt", "--oauth2-bearer", "-x", "--proxy", "--socks5",
+    "--socks5-hostname", "--proxy1.0",
+})
+_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+_NODE_HOST_RE = re.compile(r"^[a-z][a-z0-9_.-]*:\d{1,5}/[^@\s]+@(\S+)$", re.I)
+_SCHEMELESS_HTTP_HOST_RE = re.compile(
+    r"^https?:(?!//)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?::\d{1,5})?(?:/|$)",
+    re.I,
+)
+
+
+def _append_public_host(out: list[str], host: str | None) -> None:
+    h = _norm_host(str(host or "").split(":")[0])
+    if h and not _IP_RE.match(h) and h not in out and is_plausible_dns_host(h):
+        out.append(h)
+
+
+def _exact_public_host(raw: str) -> str:
+    """仅接受完整 host[:port] 或完整 URL；不扫描其周围的报告文字。"""
+    value = str(raw or "").strip().strip("'\"")
+    if not value or any(c.isspace() for c in value):
+        return ""
+    if "://" in value:
+        try:
+            host = urlsplit(value).hostname or ""
+        except ValueError:
+            return ""
+        return _norm_host(host) if is_plausible_dns_host(host) else ""
+    m = _HOSTNAME_IN_TEXT_RE.fullmatch(value)
+    if m:
+        host = _norm_host(m.group(1))
+        return host if is_plausible_dns_host(host) else ""
+    m = _SCHEMELESS_HTTP_HOST_RE.match(value)
+    if m:
+        host = _norm_host(m.group(1))
+        return host if is_plausible_dns_host(host) else ""
+    # 图节点键 svc:443/http@embed.example；这里的 @ 不是邮箱/凭证。
+    m = _NODE_HOST_RE.fullmatch(value)
+    if m:
+        return _exact_public_host(m.group(1).split("/", 1)[0])
+    return ""
+
+
+def _request_public_hosts(text: str) -> list[str]:
+    """从明确的 URL/host/网络命令中抽连接目标，忽略请求体和 userinfo。"""
+    value = str(text or "").strip()
+    if not value:
+        return []
+    exact = _exact_public_host(value)
+    if exact:
+        return [exact]
+    try:
+        tokens = shlex.split(value)
+    except ValueError:
+        tokens = value.split()
     out: list[str] = []
-    for raw in _HOSTNAME_IN_TEXT_RE.findall(blob):
-        h = _norm_host(str(raw or "").split(":")[0])
-        if not h or _IP_RE.match(h) or h in out:
+    i = 0
+    while i < len(tokens):
+        prog = tokens[i].rsplit("/", 1)[-1].lower()
+        upper = tokens[i].upper()
+        if upper in _HTTP_METHODS and i + 1 < len(tokens):
+            _append_public_host(out, _exact_public_host(tokens[i + 1]))
+            i += 2
             continue
-        if is_plausible_dns_host(h):
-            out.append(h)
+        if prog not in _TEXT_CONNECT_PROGS:
+            i += 1
+            continue
+        j = i + 1
+        skip_next = False
+        while j < len(tokens) and tokens[j] not in {";", "&&", "||", "|"}:
+            tok = tokens[j]
+            if skip_next:
+                skip_next = False
+                j += 1
+                continue
+            if tok.startswith("-") and "=" in tok:
+                flag, val = tok.split("=", 1)
+                if flag in _TEXT_DATA_FLAGS or (prog in {"curl", "wget"} and flag in {"-u", "--user"}):
+                    j += 1
+                    continue
+                tok = val
+            elif tok in _TEXT_DATA_FLAGS or (prog in {"curl", "wget"} and tok in {"-u", "--user"}):
+                skip_next = True
+                j += 1
+                continue
+            if tok.startswith("-"):
+                j += 1
+                continue
+            # user@host 只有出现在真正的 ssh/scp/sftp 目标位置才是主机；
+            # 独立凭证、邮箱和 URL userinfo 不会被当成报告中的注册域。
+            if prog in {"ssh", "scp", "sftp"} and "@" in tok and "://" not in tok:
+                tok = tok.rsplit("@", 1)[-1]
+            _append_public_host(out, _exact_public_host(tok))
+            j += 1
+        i = max(j, i + 1)
     return out
+
+
+def public_hosts_in_text(*texts: str, targets_only: bool = True) -> list[str]:
+    """返回需要 scope 校验的公网主机。
+
+    默认只读完整 URL、完整 host/node_key、HTTP 方法和网络命令的真实目标。
+    报告文本、用户资料、邮箱与凭证里的 ``admin@admin.com`` 不会产生 ``admin.com``。
+    ``targets_only=False`` 仅供敏感政府/教育域安全策略使用；它不是项目授权校验，
+    但仍会跳过邮箱及非连接语法的 userinfo。
+    """
+    if targets_only:
+        out: list[str] = []
+        for text in texts:
+            for host in _request_public_hosts(str(text or "")):
+                if host not in out:
+                    out.append(host)
+        return out
+
+    blob = " ".join(str(t or "") for t in texts)
+    out = []
+    for match in _HOSTNAME_IN_TEXT_RE.finditer(blob):
+        raw = match.group(1)
+        prefix = re.search(r"\S*$", blob[:match.start(1)]).group(0)
+        if prefix.endswith("@"):
+            is_url_authority = "://" in prefix
+            is_node_key = bool(re.match(r"^[a-z][a-z0-9_.-]*:\d{1,5}/", prefix, re.I))
+            if not is_url_authority and not is_node_key:
+                continue
+        _append_public_host(out, raw)
+    return out
+
+
+def unauthorized_public_ip(
+    host: str,
+    scope: "Scope | None",
+    *,
+    primary: str = "",
+    peers: list | None = None,
+) -> str | None:
+    """裸公网 IP 闸（P0-2，2026-12-12）。
+
+    `unauthorized_public_host` 只查域名，注释写"IP 交给私网闸"；
+    但私网闸只覆盖 RFC1918 —— **裸公网 IP 一路放行**（实测 `curl http://1.2.3.4/`
+    返回 allow=True）。CTF/靶场作业对象都在私网，公网 IP 只可能是：
+    ① 抄错的地址、② 外联误触、③ 被诱导打真实主机。三种都该拦。
+    OOB/infra 主机（回调域名、平台自身）放行，那个方向是题面要求的外联。
+    """
+    h = _norm_host(host)
+    if not h or not _IP_RE.match(h):
+        return None
+    if h in {_norm_host(str(p).split(":")[0]) for p in (peers or []) if p}:
+        return None
+    if is_oob_or_infra_host(h):
+        return None
+    try:
+        if scope is not None and scope.host_in_scope(h):
+            return None
+    except Exception:
+        pass
+    if is_loopback(h) or is_private(h):
+        return None  # 交给 loopback / 私网闸，避免两处判断打架
+    shown = _norm_host(str(primary or "").split(":")[0]) or "当前作业对象"
+    return (
+        f"{h} 是裸公网 IP，不在本项目授权范围（{shown}）。"
+        "作业对象应是私网入口；要外联用题目给的 OOB 通道，别直接打公网"
+    )
 
 
 def unauthorized_public_host(

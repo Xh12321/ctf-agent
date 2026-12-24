@@ -110,6 +110,9 @@ def channels_from_graph(graph: dict | None) -> list[dict]:
     for node in (graph or {}).get("nodes") or []:
         if not isinstance(node, dict):
             continue
+        tags = {str(t).lower() for t in (node.get("tags") or [])} if isinstance(node.get("tags"), list) else set()
+        if str(node.get("status") or "").lower() == "stale" or tags & {"stale", "retest_required"}:
+            continue  # old instance channels must be re-proved before use
         ntype = str(node.get("type") or "")
         detail = _as_dict(node.get("detail"))
         explicit = detail.get("channel")

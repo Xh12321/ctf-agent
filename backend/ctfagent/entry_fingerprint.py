@@ -246,6 +246,110 @@ def classify_http_surface(
     return out
 
 
+# ---------------------------------------------------------------- 技术栈抽取
+# 为什么单独做（2026-12-11）：`classify_http_surface` 抽的是**能力面**
+# （graphql/jwt/json_api…），不抽技术栈；于是 `svc:` 节点长期只有
+# `http/host/port/auto` 这些标签，`pace-19` 那种跑满 44 个节点只出 1 个
+# `apache` —— 依赖技术栈指纹的机制（M9 同族派卡、跨题经验复用）全部饿死。
+_TECH_SERVER = {
+    "apache": "apache", "nginx": "nginx", "tomcat": "tomcat", "jetty": "jetty",
+    "iis": "iis", "lighttpd": "lighttpd", "caddy": "caddy", "openresty": "openresty",
+    "gunicorn": "gunicorn", "werkzeug": "werkzeug", "uvicorn": "uvicorn",
+    "weblogic": "weblogic", "jboss": "jboss", "wildfly": "jboss", "kestrel": "aspnet",
+    "envoy": "envoy", "traefik": "traefik", "python": "python", "php": "php",
+}
+_TECH_POWERED = {
+    "php": "php", "asp.net": "aspnet", "express": "node", "servlet": "java",
+    "jsp": "java", "spring": "spring", "next.js": "node", "nuxt": "node",
+    "django": "django", "flask": "flask", "rails": "rails", "laravel": "laravel",
+}
+_TECH_COOKIE = {
+    "jsessionid": "java", "phpsessid": "php", "asp.net_sessionid": "aspnet",
+    "csrftoken": "django", "laravel_session": "laravel", "connect.sid": "node",
+    "_session_id": "rails", "think_lang": "thinkphp", "ci_session": "codeigniter",
+}
+_TECH_BODY = (
+    ("wp-content", "wordpress"), ("wp-includes", "wordpress"), ("wp-json", "wordpress"),
+    ("wp/v2", "wordpress"), ("wordpress", "wordpress"),
+    ("/media/system/js/", "joomla"), ("joomla", "joomla"),
+    ("drupal.settings", "drupal"), ("drupal", "drupal"),
+    ("thinkphp", "thinkphp"), ("whitelabel error page", "spring"),
+    ("struts", "struts"), ("jenkins", "jenkins"), ("gitlab", "gitlab"),
+    ("phpmyadmin", "phpmyadmin"), ("apache tomcat", "tomcat"),
+    ("grafana", "grafana"), ("kibana", "kibana"), ("elasticsearch", "elasticsearch"),
+)
+_TECH_SURFACES_MAX = 8
+
+
+def tech_stack_tags(res: dict | None) -> list[str]:
+    """从 HTTP 结果里抽**技术栈** token（apache/php/tomcat/wordpress…）。
+
+    只看 `Server` / `X-Powered-By` / `X-Generator` / `Set-Cookie` 名 / 正文特征 /
+    URL 后缀。**fail-safe**：抽不到就返回空（403 空响应、纯 API 都常见），
+    宁可没有标签，也不猜一个错的技术栈去误导后续派卡。
+    """
+    if not isinstance(res, dict):
+        return []
+    desk = res.get("desktop") if isinstance(res.get("desktop"), dict) else {}
+    headers = res.get("headers")
+    if not isinstance(headers, dict):
+        headers = desk.get("headers") if isinstance(desk, dict) else None
+    body = res.get("body")
+    if body is None and isinstance(desk, dict):
+        body = desk.get("body")
+    url = res.get("url") or res.get("final_url")
+    out: list[str] = []
+
+    def _add(tag: str) -> None:
+        if tag and tag not in out and len(out) < _TECH_SURFACES_MAX:
+            out.append(tag)
+
+    low_hdr: dict[str, str] = {}
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            low_hdr[str(k).strip().lower()] = str(v)
+    server = low_hdr.get("server", "").lower()
+    for kw, tag in _TECH_SERVER.items():
+        if kw in server:
+            _add(tag)
+    for hname, table in (("x-powered-by", _TECH_POWERED), ("x-generator", _TECH_BODY)):
+        val = low_hdr.get(hname, "").lower()
+        if not val:
+            continue
+        if hname == "x-powered-by":
+            for kw, tag in table.items():
+                if kw in val:
+                    _add(tag)
+        else:
+            for kw, tag in table:
+                if kw in val:
+                    _add(tag)
+    cookie = low_hdr.get("set-cookie", "").lower()
+    if cookie:
+        for kw, tag in _TECH_COOKIE.items():
+            if kw in cookie:
+                _add(tag)
+    blob = ""
+    if isinstance(body, str):
+        blob = body[:4096]
+    elif isinstance(body, (bytes, bytearray)):
+        blob = bytes(body)[:4096].decode("utf-8", "ignore")
+    low_body = blob.lower()
+    if low_body:
+        for kw, tag in _TECH_BODY:
+            if kw in low_body:
+                _add(tag)
+    if isinstance(url, str) and url:
+        path = url.split("?", 1)[0].lower()
+        if path.endswith(".php") or "/index.php" in path:
+            _add("php")
+        if path.endswith(".jsp") or "/.do" in path or path.endswith(".action"):
+            _add("java")
+        if path.endswith(".aspx") or path.endswith(".asp"):
+            _add("aspnet")
+    return out
+
+
 def surfaces_from_http_result(res: dict | None) -> list[str]:
     """从 http_request 结果打表面标签。正文或头任一命中即可。"""
     if not isinstance(res, dict):

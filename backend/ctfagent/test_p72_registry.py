@@ -13,7 +13,7 @@ payload_probe / kb_search 只在 tool_names 里列了，实际清单只有 19 �
 测试构造：两个最小 AgentContext（Same scope/guard，``project={"config": {}}``）：
 - objective="flag" → 清单含 report_flag/request_hint，不含内网扫描三件套；
 - 默认 objective（getshell）→ 清单含 fscan_run/lan_sweep/channel_request，不含夺旗两件套。
-两次构造的并集应恰好等于 ``tool_names()`` 的全部 32 个名字，
+两次构造的并集应恰好等于 ``tool_names()`` 的全部 35 个名字，
 这样每个工具定义都能被检查到 name/description/inputSchema 三要素。
 """
 from __future__ import annotations
@@ -29,10 +29,10 @@ from backend.ctfagent.agents.tools import build_ctfagent_tools, tool_names  # no
 from backend.ctfagent.exec.guard import Guard  # noqa: E402
 from backend.ctfagent.scope import Scope  # noqa: E402
 
-KEY_TOOLS = ("intel_share", "intel_read", "payload_probe", "kb_search")
+KEY_TOOLS = ("intel_share", "intel_read", "payload_probe", "kb_search", "relay_http", "oob_session")
 # 受局面/目标门控、不同 objective 下允许缺失的工具
 FLAG_ONLY = {"report_flag", "request_hint"}
-INTERNAL_ONLY = {"fscan_run", "lan_sweep", "channel_request"}
+INTERNAL_ONLY = {"fscan_run", "lan_sweep", "channel_request", "relay_http"}
 
 
 def _ctx(objective: str) -> AgentContext:
@@ -54,9 +54,9 @@ def _built(objective: str) -> dict[str, object]:
 
 
 def test_tool_names_count_and_key_tools():
-    """无 objective 时清单共 31 条，且包含 P69/P67/P75 新增的工具。"""
+    """无 objective 时清单共 35 条，且包含 P69/P67/P75 新增的工具。"""
     names = tool_names()
-    assert len(names) == 32, names
+    assert len(names) == 35, names
     assert len(set(names)) == len(names), "工具名不得重复"
     for name in KEY_TOOLS:
         assert name in names, f"{name} 不在 tool_names() 里"

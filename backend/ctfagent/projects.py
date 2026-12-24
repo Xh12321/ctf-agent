@@ -383,6 +383,62 @@ async def reclassify_hunt_failures() -> int:
     return len(ids)
 
 
+ACCEPTED_FLAGS_KEY = "accepted_flags"
+
+
+async def accepted_flags(pid: str) -> set[str]:
+    """本题**已经交给平台并被接受**的旗值（持久化，跨 run / 跨实例都在）。
+
+    为什么必须持久化（2026-12-12 实测）：原来只有进程级集合 `_ACCEPTED_FLAG_VALUES`
+    和会话级 `ctx.flags_captured`。每遍 close/reopen 换容器、换 ctx 之后两者都清空，
+    于是新 run 会把已经交过的旗**重新交一遍** —— 当天四局合计 **30 次重复提交**
+    （平台回 duplicate +0），全是白花的平台调用与模型往返。
+    """
+    proj = await get_project(pid)
+    cfg = (proj or {}).get("config") or {}
+    raw = cfg.get(ACCEPTED_FLAGS_KEY)
+    if not isinstance(raw, list):
+        return set()
+    return {str(v).strip() for v in raw if str(v).strip()}
+
+
+async def remember_accepted_flag(pid: str, value: str, *, limit: int = 60) -> None:
+    v = str(value or "").strip()
+    if not pid or not v:
+        return
+    proj = await get_project(pid)
+    if not proj:
+        return
+    cfg = dict(proj.get("config") or {})
+    raw = cfg.get(ACCEPTED_FLAGS_KEY)
+    vals = [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+    if v in vals:
+        return
+    vals.append(v)
+    cfg[ACCEPTED_FLAGS_KEY] = vals[-max(1, int(limit)):]
+    try:
+        await update_config(pid, cfg)
+    except Exception:
+        pass
+
+
+async def clear_accepted_flags(pid: str, *, epoch: int = 0) -> None:
+    """清掉本题的已接受旗值（实例重建后旗值可能重新生成）。"""
+    proj = await get_project(pid)
+    if not proj:
+        return
+    cfg = dict(proj.get("config") or {})
+    if ACCEPTED_FLAGS_KEY not in cfg and not epoch:
+        return
+    cfg.pop(ACCEPTED_FLAGS_KEY, None)
+    if epoch:
+        cfg["flag_epoch_cleared"] = int(epoch)
+    try:
+        await update_config(pid, cfg)
+    except Exception:
+        pass
+
+
 async def update_config(pid: str, config: dict) -> None:
     await db.execute("UPDATE projects SET config=?, updated_at=? WHERE id=?", (_dumps(config), now(), pid))
 

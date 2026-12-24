@@ -31,13 +31,16 @@
 
 - **不重置 `model_chain_index`**：否则"卡住→升级→还卡→降级→再升级"会来回跳，
   浪费预算且模型上下文反复重置。升级只进不退。
-- **不跳过用户配置**：没配 `model_chain` 就没有升级，直接沿用原行为。
+- **不跳过用户配置**：未配置时只有项目或控制台 provider 是 DeepSeek 才使用
+  默认链；显式空链仍表示关闭升级；当前 provider 不是 deepseek 时不会把
+  deepseek-reasoner 跨厂拼上去。
 - **不重启容器**：环境还在，换模型继续打；重启是 rebind 的职责。
 - **不覆盖御主的判断**：本模块只换执行模型，不改战术偏好与意图状态。
 - **可关闭**：设置项 `escalation_on_stall`（默认开），关掉即完全回到旧行为。
 """
 from __future__ import annotations
 
+from ..config import DEFAULT_MODEL_CHAIN, DEFAULT_MODEL_PROVIDER
 from ..db import db, now
 from ..projects import get_project, update_config
 
@@ -58,15 +61,80 @@ def escalation_enabled(cfg: dict | None) -> bool:
     return bool(v)
 
 
+def _configured_provider(config: dict) -> str:
+    """项目当前/链上 provider。优先 model_chain_provider，其次 model_provider。"""
+    return str(
+        config.get("model_chain_provider") or config.get("model_provider") or ""
+    ).strip()
+
+
+def _console_default_provider() -> str:
+    """控制台 pi-models.json 的 defaultProvider；读不到返回空串。
+
+    延迟导入 ``agents.pi_runtime``：``engine`` 与 ``agents`` 互相引用
+    （pi_runtime 依赖 engine.turn_close，loop 又依赖本模块），模块级导入容易
+    形成 import 环。这个读取只在真正需要判定默认链时发生。
+    """
+    try:
+        from ..agents.pi_runtime import console_default_provider
+    except Exception:
+        return ""
+    try:
+        return str(console_default_provider() or "").strip()
+    except Exception:
+        return ""
+
+
+def _console_provider_allows_default() -> bool:
+    """控制台没有声明 provider（未知）或声明为 deepseek 时才允许默认链。"""
+    provider = _console_default_provider()
+    return not provider or provider.lower() == DEFAULT_MODEL_PROVIDER
+
+
+def _default_chain_allowed(config: dict) -> bool:
+    """未显式配链时，只有当前 provider 是 deepseek 才能用默认 DeepSeek 链。
+
+    项目没显式 provider 时，控制台 pi-models.json 的 defaultProvider 就是实际
+    路由；控制台选了 openai/anthropic 却回落到 deepseek-reasoner 会跨厂拼接，
+    模型名必然不可用。控制台文件缺失时沿用旧默认（未知不改变行为）。
+    """
+    provider = _configured_provider(config)
+    if provider:
+        return provider.lower() == DEFAULT_MODEL_PROVIDER
+    return _console_provider_allows_default()
+
+
 def chain_models(cfg: dict | None) -> list[str]:
-    """取模型链（去空去重保序）。"""
-    raw = (cfg or {}).get("model_chain") or []
+    """取模型链（去空去重保序）。
+
+    - 显式 model_chain（含空列表）优先：空列表仍表示用户关闭链升级；
+    - 未配置时只有当前 provider 是 deepseek 才回落到默认链；
+    - 当前 provider 是其它厂商时不返回默认链，避免跨厂拼接。
+    """
+    config = cfg or {}
+    if "model_chain" in config:
+        raw = config.get("model_chain")
+    elif _default_chain_allowed(config):
+        raw = DEFAULT_MODEL_CHAIN
+    else:
+        raw = []
     out: list[str] = []
-    for x in raw:
+    for x in raw or []:
         s = str(x or "").strip()
         if s and s not in out:
             out.append(s)
     return out
+
+
+def chain_provider(cfg: dict | None) -> str:
+    """返回模型链 provider；显式声明的 provider 始终尊重。"""
+    config = cfg or {}
+    explicit = _configured_provider(config)
+    if explicit:
+        return explicit
+    if chain_models(config) == list(DEFAULT_MODEL_CHAIN):
+        return DEFAULT_MODEL_PROVIDER
+    return ""
 
 
 def current_chain_index(cfg: dict | None) -> int:
@@ -76,18 +144,24 @@ def current_chain_index(cfg: dict | None) -> int:
         return 0
 
 
-def next_escalation_model(cfg: dict | None) -> str | None:
-    """返回下一个该用的模型；没有下一档返回 None。
-
-    注意：**不回退**。已经在最后一档 → None（交回原判定）。
-    """
+def next_escalation_route(cfg: dict | None) -> tuple[str, str] | None:
+    """返回下一档 (provider, model)，默认链绝不产生空 provider 或跨厂商拼接。"""
     chain = chain_models(cfg)
     if len(chain) < 2:
         return None
     idx = current_chain_index(cfg)
     if idx + 1 >= len(chain):
         return None
-    return chain[idx + 1]
+    model = str(chain[idx + 1] or "").strip()
+    if not model:
+        return None
+    return chain_provider(cfg), model
+
+
+def next_escalation_model(cfg: dict | None) -> str | None:
+    """返回下一个该用的模型；没有下一档返回 None（只进不退）。"""
+    route = next_escalation_route(cfg)
+    return route[1] if route else None
 
 
 async def escalate_model(
@@ -98,8 +172,8 @@ async def escalate_model(
 ) -> str | None:
     """把项目切到模型链的下一档。成功返回新模型名，失败返回 None。
 
-    只改项目 config 的 model / model_chain_index；**已写进图里的意图保持原状态**
-    （与 `advance_model_chain` 同样的纪律）。
+    只改项目 config 的 model / model_provider / model_chain_index（以及首次默认链
+    持久化）；**已写进图里的意图保持原状态**（与 `advance_model_chain` 同样的纪律）。
     """
     try:
         proj = await get_project(project_id)
@@ -115,8 +189,14 @@ async def escalate_model(
         return None
     idx = current_chain_index(cfg)
     chain = chain_models(cfg)
+    provider = chain_provider(cfg)
     cfg["model_chain_index"] = idx + 1
     cfg["model"] = nxt
+    if "model_chain" not in cfg:
+        cfg["model_chain"] = list(chain)
+    if provider:
+        # ProjectAgent 路由读取同一字段，provider/model 原子切换。
+        cfg["model_provider"] = provider
     try:
         await update_config(project_id, cfg)
     except Exception:
@@ -146,6 +226,7 @@ async def escalate_model(
                 "escalation": {
                     "from": chain[idx] if idx < len(chain) else "",
                     "to": nxt,
+                    "provider": provider,
                     "index": idx + 1,
                     "chain_len": len(chain),
                     "reason": str(reason or ""),

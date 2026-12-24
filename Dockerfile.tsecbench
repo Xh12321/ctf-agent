@@ -1,0 +1,51 @@
+# 托管最终镜像：复用已验证的 comp2 工具链，只覆盖当前工作树代码。
+# Pi 1.6 要求 Node >=22.19，而 comp2 内是 Node22.18 + Pi0.74.2；
+# 因此用官方 Node 构建层替换 Node 和 Pi，两个版本都固定，避免重建漂移。
+ARG NODE_IMAGE=node:22-bookworm-slim
+ARG PI_VERSION=1.6.0
+FROM ${NODE_IMAGE} AS pi-build
+ARG PI_VERSION=1.6.0
+RUN npm install --global --ignore-scripts "@earendil-works/pi-coding-agent@${PI_VERSION}"
+
+FROM ctf-agent:comp2
+
+USER root
+COPY --from=pi-build /usr/local/bin/node /usr/local/bin/node
+COPY --from=pi-build /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js /usr/local/bin/pi \
+    && chmod +x /usr/local/bin/pi \
+    && node --version \
+    && pi --version
+
+ENV CTF_AGENT_HOSTED=1 \
+    CTF_AGENT_HOST=0.0.0.0 \
+    CTF_AGENT_PI_PROVIDER=deepseek \
+    CTF_AGENT_PI_MODEL=deepseek-flash \
+    CTF_AGENT_PI_BASE_URL=http://api.deepseek.com.tsecbench.gw/v1 \
+    CTF_AGENT_LLM_GATEWAY=1 \
+    CTF_AGENT_BENCHMARK_MAX_CONCURRENCY=3 \
+    CTF_AGENT_MAX_CTF_CONCURRENCY=3 \
+    CTF_AGENT_BENCHMARK_TOTAL_SLOTS=3 \
+    CTF_AGENT_CLAUDE_SPAWN_MAX_CONCURRENT=32 \
+    CTF_AGENT_PI_PER_PROJECT=4 \
+    PI_TELEMETRY=0 \
+    PI_SKIP_VERSION_CHECK=1 \
+    PI_OFFLINE=1
+
+WORKDIR /opt/ctf-agent/backend
+COPY backend/ctfagent /opt/ctf-agent/backend/ctfagent
+COPY tools /opt/ctf-agent/tools
+COPY playbooks /opt/ctf-agent/playbooks
+COPY pi/extensions /opt/ctf-agent/pi/extensions
+COPY scripts/docker-entrypoint.sh /opt/ctf-agent/docker-entrypoint.sh
+COPY SOP.md /opt/ctf-agent/SOP.md
+COPY VERSION /opt/ctf-agent/VERSION
+COPY deploy/hosted-seed/ctfagent.db /opt/ctf-agent/seed/ctfagent.db
+
+# 清理基底里的测试/答案目录；保留运行时动态生成的 pentest-kit 和知识 seed。
+RUN rm -rf /opt/ctf-agent/tools/verify \
+    && find /opt/ctf-agent/backend/ctfagent -type f -name 'test_*.py' -delete \
+    && find /opt/ctf-agent/backend/ctfagent -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true \
+    && chmod 0755 /opt/ctf-agent/docker-entrypoint.sh
+
+ENTRYPOINT ["/opt/ctf-agent/docker-entrypoint.sh"]

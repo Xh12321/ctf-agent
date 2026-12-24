@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # 构建托管镜像并导出为平台可上传的 .tar.gz（上限 3GB）。
 # 用法: scripts/export-hosted-image.sh [tag] [outfile]
+# 默认基于已有 ctf-agent:comp2 覆盖当前代码；可用 DOCKERFILE=Dockerfile 全量重建。
 # 未指定 outfile 时优先写到 Downloads（若存在），否则写到仓库根。
 # 本地 backend/data（库 / 工作区 / 历史答题）不进镜像；进了就失败。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TAG="${1:-ctf-agent:latest}"
+DOCKERFILE="${DOCKERFILE:-Dockerfile.tsecbench}"
 STAMP="$(date +%Y%m%d-%H%M)"
 OUT_DIR=""
 for d in "${HOME}/Downloads" "${HOME}/hgfs/Downloads" "/mnt/hgfs/Downloads"; do
@@ -26,7 +28,7 @@ LIMIT=$((3 * 1024 * 1024 * 1024))
 
 cd "$ROOT"
 
-if grep -E '^[[:space:]]*COPY[[:space:]]+backend/data' Dockerfile; then
+if grep -E '^[[:space:]]*COPY[[:space:]]+backend/data' "$DOCKERFILE"; then
   echo "[!] Dockerfile 不能 COPY backend/data（本地库/工作区不准进镜像）" >&2
   exit 1
 fi
@@ -35,13 +37,13 @@ if [[ "${SKIP_BUILD:-}" == "1" ]]; then
   echo "[*] SKIP_BUILD=1，使用已有镜像 ${TAG}"
 else
   echo "[*] docker build -t ${TAG}"
-  docker build -t "$TAG" -f Dockerfile .
+  docker build -t "$TAG" -f "$DOCKERFILE" .
 fi
 
 echo "[*] 检查镜像未带本地库/工作区/对话/题解痕迹"
 docker run --rm --entrypoint /bin/bash "$TAG" -lc "$(cat <<'INNER'
 set -euo pipefail
-hits=$(find /opt/ctf-agent -type f \( -name "*.db" -o -name "*.db-wal" -o -name "*.db-shm" -o -name "*.jsonl" \) 2>/dev/null || true)
+hits=$(find /opt/ctf-agent/backend/data -type f \( -name "*.db" -o -name "*.db-wal" -o -name "*.db-shm" -o -name "*.jsonl" \) 2>/dev/null || true)
 if [ -n "${hits}" ]; then
   echo "[!] 镜像里出现数据库或对话文件：" >&2
   echo "${hits}" >&2
@@ -57,8 +59,16 @@ if [ -d /opt/ctf-agent/.cursor ] || [ -d /root/.cursor ]; then
   echo "[!] 镜像里出现编辑器对话目录" >&2
   exit 1
 fi
-if [ ! -f /opt/ctf-agent/skills/recon-fanout/SKILL.md ]; then
-  echo "[!] 镜像缺少 CTF skill recon-fanout" >&2
+if [ ! -f /opt/ctf-agent/backend/ctfagent/agents/project_skills.py ]; then
+  echo "[!] 镜像缺少动态 pentest-kit 技能生成器" >&2
+  exit 1
+fi
+if [ ! -f /opt/ctf-agent/seed/ctfagent.db ]; then
+  echo "[!] 镜像缺少知识种子库" >&2
+  exit 1
+fi
+if [ "${CTF_AGENT_PI_BASE_URL:-}" != "http://api.deepseek.com.tsecbench.gw/v1" ] || [ "${CTF_AGENT_LLM_GATEWAY:-}" != "1" ]; then
+  echo "[!] 镜像未固定平台白名单模型网关" >&2
   exit 1
 fi
 if [ ! -f /opt/ctf-agent/pi/extensions/ctfagent-tools.ts ]; then

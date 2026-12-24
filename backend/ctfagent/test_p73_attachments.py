@@ -99,9 +99,13 @@ def _logs(tmpdb) -> list[str]:
     return out
 
 
-def _desc(tmpdb) -> str:
+def _config(tmpdb) -> dict:
     row = _run(tmpdb.fetchone("SELECT config FROM projects WHERE id=?", (PID,)))
-    return str((json.loads((row or {})["config"] or "{}")).get("description") or "")
+    return json.loads((row or {})["config"] or "{}")
+
+
+def _desc(tmpdb) -> str:
+    return str(_config(tmpdb).get("description") or "")
 
 
 def test_warn_when_no_attachments(tmpdb):
@@ -112,6 +116,10 @@ def test_warn_when_no_attachments(tmpdb):
     msgs = _logs(tmpdb)
     assert any("没有下发任何附件" in m for m in msgs), msgs
     assert "警告" in _desc(tmpdb)
+    assert _config(tmpdb)["no_attachments"] is True
+    assert _config(tmpdb)["completion_reason"] == "no_attachments"
+    row = _run(tmpdb.fetchone("SELECT status FROM projects WHERE id=?", (PID,)))
+    assert row["status"] == "error"
 
 
 def test_warn_is_idempotent(tmpdb):

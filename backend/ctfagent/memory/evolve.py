@@ -701,7 +701,7 @@ async def ai_refine_playbook(
         + ("\n".join(pb_lines) or "（空）")
         + "\n\n请蒸馏最多 3 条：思想、方式方法、路线。只消耗上面列出的栈/线索/手法，不要补链上没有的 hop。"
     )
-    from ..agents.pi_runtime import query_text, role_model
+    from ..agents.pi_runtime import role_model
     model = role_model(
         getattr(settings, "evolve_model", None),
         getattr(settings, "supervisor_model", None),
@@ -827,7 +827,7 @@ async def distill_successes(project: dict | None, graph: dict | None = None, *,
     # 2) 取可迁移事实。
     # 2026-11-19（P30）：**优先用父台账里「本题贡献」的条目**（有肉）。
     # P29 复盘发现：纯骨架 lesson（idea 全空）价值远低于台账流动的手法句 ——
-    # 而父台账（sharedledger）正是�����题收尾时抽出来的、已脱敏的手法集合。
+    # 而父台账（sharedledger）正是各题收尾时抽出来的、已脱敏的手法集合。
     # 顺序：① 本题台账（第一手）；② 父台账里 source=本题 的条目（已脱敏的手法）。
     facts: list[str] = []
     env_notes: list[tuple[str, str]] = []

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .llm_gateway import hosted_enabled
+from .mission import matching_parent_id, mission_fingerprint, mission_metadata
 
 
 def hosted_focus_codes() -> list[str]:
@@ -17,6 +18,7 @@ def hosted_parent_extra() -> dict:
     extra = {
         "autopilot": True, "track": "ctf", "objective": "flag",
         "benchmark_platform": str(getattr(settings, "benchmark_platform", "") or "tsecbench"),
+        **mission_metadata(str(getattr(settings, "benchmark_token", "") or "").strip()),
     }
     focus = hosted_focus_codes()
     if focus:
@@ -75,8 +77,23 @@ async def _maybe_platform_self_check(parent_id: str) -> None:
         print(f"[selftest] 自检异常: {e}")
 
 
+async def _backfill_mission_metadata(parent_id: str, token: str) -> None:
+    """Legacy same-token parents join their namespace without touching children/flags."""
+    from .projects import get_project, update_config
+
+    parent = await get_project(parent_id)
+    if not parent:
+        return
+    cfg = dict(parent.get("config") or {})
+    wanted = mission_metadata(token)
+    if all(cfg.get(key) == value for key, value in wanted.items()):
+        return
+    cfg.update(wanted)
+    await update_config(parent_id, cfg)
+
+
 async def ensure_hosted_benchmark() -> dict | None:
-    """CTF_AGENT_HOSTED=1 且已注入答题 API 时，确保存在 autopilot 评测父项目。"""
+    """Ensure one autopilot parent per token-derived mission namespace."""
     if not hosted_enabled():
         return None
     from .config import settings
@@ -89,20 +106,23 @@ async def ensure_hosted_benchmark() -> dict | None:
         print("[startup] hosted：尚未注入 BENCHMARK_BASE_URL / BENCHMARK_TOKEN，无法自动开打")
         return None
     rows = await db.fetchall(
-        "SELECT id FROM projects WHERE kind='benchmark' AND parent_id IS NULL ORDER BY created_at"
+        "SELECT id, config FROM projects WHERE kind='benchmark' AND parent_id IS NULL ORDER BY created_at"
     )
-    if rows:
-        pid = str(rows[0]["id"])
+    pid = matching_parent_id(rows, token)
+    if pid:
         try:
+            await _backfill_mission_metadata(pid, token)
             await _apply_focus_to_parent(pid)
         except Exception as e:
-            print(f"[startup] hosted：写入 focus_codes 失败：{e}")
-        print(f"[startup] hosted：复用评测项目 {pid}")
+            print(f"[startup] hosted：更新任务配置失败：{e}")
+        print(f"[startup] hosted：复用评测项目 {pid} namespace=hosted-{mission_fingerprint(token)}")
         await _maybe_platform_self_check(pid)
         return None
+    # A different token is a different mission: leave every old row untouched and
+    # create a fresh parent so no child project, flag or container state is reused.
     extra = hosted_parent_extra()
     proj = await create_benchmark_project(
-        "ctf-agent",
+        f"ctf-agent-{mission_fingerprint(token)}",
         base,
         token,
         extra,

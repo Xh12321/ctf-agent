@@ -1,5 +1,6 @@
 """P3 bctf-2026 靠拢：CTF 活体模板 / request_hint 移除 / 交旗节奏 / lanes / pentest-kit。"""
 from __future__ import annotations
+from backend.ctfagent._testdata import require_deskb, require_kb_writeups, require_vuln_kb, require_wordlists
 
 import unittest
 
@@ -118,6 +119,7 @@ class PentestKitTests(unittest.TestCase):
         静态版按 bctf 实测手写，与运行时生成器长期不同步（原测试注释已承认
         「输出不同步」）。现在直接用生成器断言，消除漂移源。
         """
+        require_wordlists()
         from ctfagent.agents.kali_kit import skill_markdown
         text = skill_markdown()
         self.assertTrue(text.startswith("---\nname: pentest-kit"))
@@ -131,12 +133,16 @@ class PentestKitTests(unittest.TestCase):
             self.assertIn("爆破阶梯", section)
             self.assertIn("unix_passwords", section)
         kit = commander_kit()
-        self.assertIn("pwntools / gmpy2", kit)
+        self.assertIn("`pwntools`", kit)
+        self.assertIn("`gmpy2`", kit)
+        self.assertIn("`fpylll`", kit)
+        self.assertNotIn("本机没有 pwntools", kit)
         self.assertIn("password.lst（88406）", kit)
         self.assertTrue(skill_markdown().startswith("---\nname: pentest-kit"))
 
     def test_wordlists_assets_exist(self):
         from pathlib import Path
+        require_wordlists()
         from ctfagent.config import REPO_ROOT
         base = Path(REPO_ROOT) / "tools" / "wordlists"
         self.assertTrue((base / "lookup_device_defaults.py").is_file())

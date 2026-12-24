@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import sqlite3
@@ -877,7 +878,7 @@ def _vuln_pivot_tags(tags: list | None) -> bool:
 
 
 def _should_promote_intranet_host(host: str, tags: list | None, primary: str) -> bool:
-    """跳板发现的内网地址升成 target；���口、邻题���同机 vhost、纯线索不升。"""
+    """跳板发现的内网地址升成 target；入口、邻题和同机 vhost、纯线索不升。"""
     host = (host or "").strip().lower().split(":")[0].rstrip(".")
     if not host:
         return False
@@ -1371,8 +1372,26 @@ async def adopt_entry_host(
         )
         await recompute_rce_path(project_id, run_id=run_id)
     old_hosts = [h for h in (_host_from_target_key(k) for k in retired) if h]
+    # 入口换址：图里的旧 IP 会迁移（rewrite_host_in_graph），Intent 文本也得迁，
+    # 否则地址一变就留下一堆照着已消失主机打的计划，整遍指纹白做。
+    _intent_moved = 0
+    for _old in old_hosts:
+        if _old and _old != host:
+            try:
+                _intent_moved += await rewrite_host_in_intents(project_id, _old, host)
+            except Exception:
+                pass
+    if _intent_moved:
+        await emit(
+            project_id, "log",
+            {"level": "info",
+             "message": (f"入口换址：{_intent_moved} 条 Intent 里的旧地址已从 "
+                         f"{', '.join(old_hosts)} 迁到 {host}，不用重打已证过的面。")},
+            run_id=run_id,
+        )
     deferred = await defer_intents_for_absent_entry_hosts(
         project_id, host, extra_hosts=old_hosts, run_id=run_id,
+        keep_hosts=sorted(keep),
     )
     return {"entry": new_key, "retired": retired, "deferred": deferred}
 
@@ -1405,9 +1424,16 @@ async def defer_intents_for_absent_entry_hosts(
     current_host: str,
     *,
     extra_hosts: list[str] | None = None,
+    keep_hosts: list[str] | set[str] | None = None,
     run_id: str | None = None,
 ) -> int:
-    """搁置仍指向已换走入口 IP 的 open/active Intent。"""
+    """搁置仍指向已换走入口 IP 的 open/active Intent。
+
+    `keep_hosts` = **本题自己的**入口主机（平台多机题会有 2~3 个，如 HostTrio）。
+    2026-12-09 复盘：不传 keep_hosts 时，这些同题兄弟主机只要在图上还没有节点，
+    就会被当成「换址残留」，于是指向它们的 Intent 被反复搁置（一轮 28 次
+    「入口换址」，每次搁置 2~9 条）。多机题上这等于**自己拆自己的计划**。
+    """
     current_host = (current_host or "").strip().lower().split(":")[0].rstrip(".")
     if not current_host:
         return 0
@@ -1418,8 +1444,18 @@ async def defer_intents_for_absent_entry_hosts(
     }
     extra.discard(current_host)
     extra.discard("")
+    keep = {
+        (h or "").strip().lower().split(":")[0].rstrip(".")
+        for h in (keep_hosts or ())
+        if h
+    }
+    keep.discard("")
+    keep.discard(current_host)
+    extra -= keep
     live = await _live_graph_hosts(project_id)
     live.add(current_host)
+    # 同题兄弟入口主机一律按「还活着」算，不能被当换址残留搁置计划。
+    live |= keep
     leftover_rows = await db.fetchall(
         "SELECT key, tags FROM nodes WHERE project_id=?", (project_id,)
     )
@@ -1427,7 +1463,7 @@ async def defer_intents_for_absent_entry_hosts(
         tags = _loads(r["tags"]) if not isinstance(r["tags"], list) else r["tags"]
         h = _host_of_node(r["key"], tags or [])
         # 只收「入口同网段残留」，不要把 SSRF 看见的容器网 IP 当成换址旧入口。
-        if h and h not in live and _same_slash24(h, current_host):
+        if h and h not in live and h not in keep and _same_slash24(h, current_host):
             extra.add(h)
     live_frags = {_canon_host_fragment(h) for h in live if _canon_host_fragment(h)}
     rows = await db.fetchall(
@@ -1591,6 +1627,161 @@ async def reopen_false_closed_oracle(
         )
         n += 1
     return n
+
+
+STOPLOSS_LEDGER_KEY = "stoploss_ledger"
+
+
+async def record_stoploss_ledger(
+    project_id: str, *, tactic: str, kind: str, path: str = "", limit: int = 20,
+) -> dict | None:
+    """M5 → M3 的落账：停损命中时把 `(战术, 失败类型, 路径)` 记进项目 config。
+
+    为什么需要这一层（2026-12-11 实跑）：`excluded_paths()` 原来只读
+    `intents.failure_fingerprint`，但那个字段实际被**引擎的行政动作**占满
+    （`规则刷新…`、`本机 flag 已交…改打邻机…`），而"模型主动否证一条 Intent"
+    在赢旗的题上极少发生 —— 结果 `excluded_paths()` 一局下来 0 组，
+    M3 注入面永远空转。
+
+    所以让 M5（判「无效」的那一层）自己记账：它每命中一次就累积一次，
+    下一回合 `excluded_paths()` 把台账并进「已排除路径」，M3 才有稳定数据源。
+    计数口径是「命中次数」，不是「失败次数」——一次命中代表连续 ≥4 次同类失败。
+    """
+    kind = str(kind or "").strip().lower()
+    if not kind or kind not in ("denied", "notfound", "refused", "timeout"):
+        return None
+    tactic = str(tactic or "").strip()[:40] or "(未知战术)"
+    from ..projects import get_project, update_config
+    proj = await get_project(project_id)
+    if not proj:
+        return None
+    cfg = dict(proj.get("config") or {})
+    ledger = cfg.get(STOPLOSS_LEDGER_KEY)
+    if not isinstance(ledger, dict):
+        ledger = {}
+    key = f"{tactic}|{kind}"
+    item = ledger.get(key)
+    if not isinstance(item, dict):
+        item = {"count": 0, "path": "", "last": 0}
+    item["count"] = int(item.get("count") or 0) + 1
+    if path:
+        item["path"] = str(path)[:120]
+    item["last"] = now()
+    ledger[key] = item
+    if len(ledger) > limit:
+        # 只留最近/最多次的 limit 条，避免 config 无限膨胀
+        keep = sorted(ledger.items(), key=lambda kv: -int((kv[1] or {}).get("count") or 0))[:limit]
+        ledger = dict(keep)
+    cfg[STOPLOSS_LEDGER_KEY] = ledger
+    try:
+        await update_config(project_id, cfg)
+    except Exception:
+        return None
+    return item
+
+
+async def excluded_paths(project_id: str, *, limit: int = 5,
+                     min_count: int | None = None) -> list[dict]:
+    """本回合「已排除路径」：**技术上试不通**的方向（M3 失败台账的注入面）。
+
+    数据早就在 `intents.failure_fingerprint` 里（`faildistill` 用它做跨局蒸馏），
+    但**从没进过回合指令** —— 同一条死路会被下一回合、下一个从者、下一遍重走一遍。
+
+    ## 为什么不能直接按指纹分组（2026-12-11 实测踩坑）
+
+    四局库里 137 条带指纹的失败意图，绝大多数是**行政动作不是技术失败**：
+
+    | 内容 | p89run 计数 |
+    |---|---|
+    | `ai-supervisor defer family=…`（顾问搁置） | 89 |
+    | `入口换址：旧地址不是新主机…` | 27 |
+    | `规则刷新：该 tactic 不再适用…` / `本机 flag 已交…搁置…` | 一部分 |
+
+    把这些当「不要再试」注入会**反着教模型**：比如「本机 flag 已交、剩余在邻机，
+    改打邻机身份面」明明是在说"去打邻机"，写成「已排除」就会让模型放弃正确的下一步。
+    所以这里只收**能被 `stoploss.classify_failure` 归类为技术失败**的指纹，
+    并且按 `(战术, 失败类型)` 聚合 —— 同一战术在不同主机上撞同一类失败才合并，
+    比按指纹原文分组更接近真实（实测原文几乎全不重复）。
+    """
+    try:
+        from ..agents.stoploss import classify_failure as _classify
+    except Exception:
+        def _classify(_t: str) -> str:  # type: ignore
+            return ""
+    rows = await db.fetchall(
+        """SELECT strategy_key, failure_fingerprint, status, attempt_count
+           FROM intents
+           WHERE project_id=? AND IFNULL(failure_fingerprint,'') <> ''""",
+        (project_id,),
+    )
+    groups: dict[tuple[str, str], dict] = {}
+    for r in rows or []:
+        fp = str(r.get("failure_fingerprint") or "").strip()
+        if not fp:
+            continue
+        kind = _classify(fp)
+        if not kind:
+            # 归不了类 = 不是技术失败（顾问搁置/换址/规则刷新/让路），不能写「不要再试」
+            continue
+        sk = str(r.get("strategy_key") or "")
+        tactic = sk.split("::")[-1] if "::" in sk else sk
+        try:
+            n = max(1, int(r.get("attempt_count") or 1))
+        except (TypeError, ValueError):
+            n = 1
+        key = (tactic or "?", kind)
+        item = groups.setdefault(key, {
+            "strategy": tactic or "", "kind": kind, "count": 0, "fingerprint": fp[:120],
+        })
+        item["count"] += n
+    # 合并 M5 台账（`record_stoploss_ledger`）：它是"连续同类失败"的直接证据，
+    # 不依赖模型是否主动否证 Intent。同 (战术, 类型) 取两者较大值，避免重复计数。
+    try:
+        from ..projects import get_project as _gp
+        _proj = await _gp(project_id)
+        _ledger = ((_proj or {}).get("config") or {}).get(STOPLOSS_LEDGER_KEY)
+    except Exception:
+        _ledger = None
+    if isinstance(_ledger, dict):
+        for key, item in _ledger.items():
+            if not isinstance(item, dict):
+                continue
+            try:
+                tac, _, kind = str(key).rpartition("|")
+            except Exception:
+                continue
+            kind = str(kind or "").strip().lower()
+            if kind not in ("denied", "notfound", "refused", "timeout"):
+                continue
+            try:
+                n = int(item.get("count") or 0)
+            except (TypeError, ValueError):
+                n = 0
+            if n < 1:
+                continue
+            gkey = (tac or "(未知战术)", kind)
+            cur = groups.get(gkey)
+            if cur is None:
+                groups[gkey] = {
+                    "strategy": tac or "(未知战术)", "kind": kind,
+                    "count": n, "fingerprint": str(item.get("path") or "")[:120],
+                }
+            else:
+                cur["count"] = max(int(cur.get("count") or 0), n)
+                if not cur.get("fingerprint") and item.get("path"):
+                    cur["fingerprint"] = str(item.get("path"))[:120]
+
+    # 阈值单一来源：与 M5「停损」共用 stop_threshold（2026-12-12 审计核验）。
+    # 原来这里写死 ≥2、M5 用 ≥4，同一件事两个门槛，模型会看到互相矛盾的指令。
+    if min_count is None:
+        try:
+            from ..config import settings as _st
+            min_count = max(1, int(getattr(_st, "stop_threshold", 3) or 3))
+        except Exception:
+            min_count = 3
+    out = [v for v in groups.values() if v["count"] >= max(1, int(min_count))]
+    out.sort(key=lambda x: -x["count"])
+    return out[: max(1, int(limit))]
 
 
 async def reopen_false_disproved_hop_auth(
@@ -3803,6 +3994,155 @@ async def _rce_path_from_marks(project_id: str) -> dict:
             "frontier_mode": False}
 
 
+async def rewrite_host_in_intents(project_id: str, old_ip: str, new_ip: str) -> int:
+    """入口换址：把 Intent 文本里的旧入口 IP 迁到新 IP。
+
+    图里有 `rewrite_host_in_graph`，但 Intent 的 strategy_key / description /
+    rationale / from_keys 是自由文本，从来没人迁移 —— 地址一变就留下一堆
+    「照着已消失主机打」的计划。2026-12-09 实测：`pace-28` 第二遍重开换了实例
+    （`target:10.0.180.37 并入 target:10.0.180.34`），一次性搁置 **20 条** Intent，
+    首遍的指纹与证据全废，只能重打一遍，单题成本 $1.15（是其它题的 5 倍）。
+
+    两种写法都要迁：点号形式（`10.0.180.37:80`）和 **dashed 形式**
+    （`strategy_key` 用的是 `0-10-180-37-80::…`，这是 Intent 的去重键）。
+    """
+    old_ip = str(old_ip or "").strip().lower()
+    new_ip = str(new_ip or "").strip().lower()
+    if not old_ip or not new_ip or old_ip == new_ip:
+        return 0
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", old_ip):
+        return 0
+    if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", new_ip):
+        return 0
+    pats = [
+        (re.compile(r"(?<![\d.])" + re.escape(old_ip) + r"(?![\d.])"),
+         new_ip),
+    ]
+    # `strategy_key` 形如 `0-10-180-37-80::…`：dashed 形式有两种写法 ——
+    # 全八位 `10-0-180-37`，以及**去掉 0 段**的 `10-180-37`（实测就是后者）。
+    # dashed IP 前后都是 `-`，所以边界只判「邻接字符不是数字」。
+    def _dash_forms(ip: str) -> list[str]:
+        parts = ip.split(".")
+        forms = ["-".join(parts)]
+        trimmed = "-".join(o for o in parts if o != "0")
+        if trimmed and trimmed not in forms:
+            forms.append(trimmed)
+        return forms
+
+    for ov, nv in zip(_dash_forms(old_ip), _dash_forms(new_ip)):
+        if not ov or not nv or "-" not in ov:
+            continue
+        pats.append((re.compile(r"(?<!\d)" + re.escape(ov) + r"(?!\d)"), nv))
+    try:
+        rows = await db.fetchall(
+            "SELECT id, strategy_key, description, rationale, from_keys"
+            " FROM intents WHERE project_id=?",
+            (project_id,),
+        )
+    except Exception:
+        return 0
+    moved = 0
+    for r in rows or []:
+        vals = []
+        changed = False
+        for k in ("strategy_key", "description", "rationale", "from_keys"):
+            v = r.get(k)
+            if not isinstance(v, str) or not v:
+                vals.append(v)
+                continue
+            nv = v
+            for pat, repl in pats:
+                nv = pat.sub(repl, nv)
+            if nv != v:
+                changed = True
+            vals.append(nv)
+        if not changed:
+            continue
+        try:
+            await db.execute(
+                "UPDATE intents SET strategy_key=?, description=?, rationale=?, from_keys=?"
+                " WHERE id=?",
+                (vals[0], vals[1], vals[2], vals[3], r["id"]),
+            )
+            moved += 1
+        except Exception:
+            continue
+    return moved
+
+
+async def rewrite_endpoint_in_intents(
+    project_id: str, old_addr: str, new_addr: str, *, reason: str = "",
+) -> int:
+    """把 Intent 文本里的旧入口 `host[:port]` 迁到新入口，并标「需复核」。
+
+    与 `rewrite_host_in_intents` 的分工：那个只换 host（用于「焦点主机变了、
+    端口不变」）；这个连**端口一起**换 —— 平台给多机题整组重分配地址时，
+    `host:port` 对会整体变（实测 `10.0.180.35:80 → 10.0.180.32:80`）。
+
+    迁移后**不改 status**，只写 `result_summary` 提示「已迁到新入口、需复核」：
+    判死（deferred）会把计划彻底丢掉，而整组换址后同款实例多半仍在，
+    重打一遍指纹比丢掉计划更贵（2026-12-09：pace-24 一次丢 25 条）。
+    """
+    o = str(old_addr or "").strip().lower()
+    n = str(new_addr or "").strip().lower()
+    if not o or not n or o == n:
+        return 0
+    oh, nh = o.split(":")[0], n.split(":")[0]
+    ip_re = r"^\d{1,3}(\.\d{1,3}){3}$"
+    if not re.match(ip_re, oh) or not re.match(ip_re, nh):
+        return 0
+    pats: list[tuple[re.Pattern, str]] = []
+    if ":" in o and ":" in n:
+        pats.append((re.compile(re.escape(o)), n))
+    for ov, nv in ((oh, nh), (oh.replace(".", "-"), nh.replace(".", "-")),
+                   ("-".join(x for x in oh.split(".") if x != "0"),
+                    "-".join(x for x in nh.split(".") if x != "0"))):
+        if not ov or not nv or ov == nv:
+            continue
+        sep = "-" if "-" in ov and "." not in ov else ""
+        if sep:
+            pat = re.compile(r"(?<!\d)" + re.escape(ov) + r"(?!\d)")
+        else:
+            pat = re.compile(r"(?<![\d.])" + re.escape(ov) + r"(?![\d.])")
+        pats.append((pat, nv))
+    note = reason or f"入口换址：{o} → {n}，这个面已迁到新入口，需在新实例上复核一次"
+    try:
+        rows = await db.fetchall(
+            "SELECT id, strategy_key, description, rationale, from_keys"
+            " FROM intents WHERE project_id=?",
+            (project_id,),
+        )
+    except Exception:
+        return 0
+    moved = 0
+    for r in rows or []:
+        vals = []
+        changed = False
+        for k in ("strategy_key", "description", "rationale", "from_keys"):
+            v = r.get(k)
+            if not isinstance(v, str) or not v:
+                vals.append(v)
+                continue
+            nv = v
+            for pat, repl in pats:
+                nv = pat.sub(repl, nv)
+            if nv != v:
+                changed = True
+            vals.append(nv)
+        if not changed:
+            continue
+        try:
+            await db.execute(
+                "UPDATE intents SET strategy_key=?, description=?, rationale=?,"
+                " from_keys=?, result_summary=? WHERE id=?",
+                (vals[0], vals[1], vals[2], vals[3], note[:400], r["id"]),
+            )
+            moved += 1
+        except Exception:
+            continue
+    return moved
+
+
 async def rewrite_host_in_graph(project_id: str, old_ip: str, new_ip: str) -> dict:
     """入口 IP 变化时，把图里的旧地址整体迁移到新地址（P43-2）。
 
@@ -3986,6 +4326,7 @@ async def get_graph(project_id: str, *, heal: bool = False) -> dict:
             bool(n["is_rce"]),
         )
         for n in nodes
+        if str(n["status"] or "").lower() != "stale"
     )
     out = {
         "nodes": [_serialize_node(n) for n in nodes],

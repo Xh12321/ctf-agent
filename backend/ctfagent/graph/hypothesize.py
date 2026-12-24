@@ -663,6 +663,207 @@ def _mk(
     )
 
 
+# chain.py 的四个默认后立足点微任务，加一个证据触发的 privesc。
+# 只接这个既有白名单，不创建 PhaseManager 或另一套调度入口；
+# 入库与排序仍由 store.add_intent / rank_intents 负责。
+_CHAIN_FOOTHOLD_STRATEGIES = frozenset({
+    "chain_access_replay",
+    "chain_local_state",
+    "chain_credential_review",
+    "chain_privesc_candidates",
+    "chain_network_discovery",
+})
+# 只有已有的**具体**同语义工作才压制链微任务；generic privesc_lateral
+# （“提权与横向”）并不证明访问重放、本机取证等缺口已经完成。
+_CHAIN_SPECIFIC_DUPLICATES = {
+    "chain_access_replay": re.compile(
+        r"chain_access_replay|access\s+replay|replay.{0,30}(?:shell|access|session)|"
+        r"(?:重放|恢复|重连).{0,24}(?:访问|会话|shell|立足点)", re.I,
+    ),
+    "chain_local_state": re.compile(
+        r"chain_local_state|local\s+(?:identity|state|forensics)|"
+        r"(?:本机|本地)(?:取证|状态采集)|(?:采集|记录).{0,24}(?:uid|identity|hostname)",
+        re.I,
+    ),
+    "chain_credential_review": re.compile(
+        r"chain_credential_review|credential\s+review|creds_\*|"
+        r"(?:凭据|凭证|口令)(?:复核|复审)|复核.{0,24}(?:凭据|凭证|口令)", re.I,
+    ),
+    "chain_privesc_candidates": re.compile(
+        r"chain_privesc_candidates|privesc\s+candidates?|"
+        r"sudo\s+-l|setuid|suid\s+(?:候选|candidate)|提权候选", re.I,
+    ),
+    "chain_network_discovery": re.compile(
+        r"chain_network_discovery|network\s+discovery|"
+        r"(?:内网|网络)(?:发现|侦察)|(?:interfaces?|routes?|neighbo(?:u)?rs?).{0,30}discover",
+        re.I,
+    ),
+}
+
+
+def _chain_record_text(record) -> str:
+    if isinstance(record, IntentIn):
+        return " ".join((
+            record.strategy_key or "", record.description or "", record.rationale or "",
+            " ".join(record.from_keys or []),
+        ))
+    if isinstance(record, dict):
+        return " ".join(str(record.get(k) or "") for k in (
+            "key", "strategy_key", "strategy", "description", "rationale",
+            "host", "from", "from_keys",
+        ))
+    return str(record or "")
+
+
+def _chain_source_host(graph: dict, node: dict) -> str:
+    """只把任务挂到图上实际立足点的主机，不信任任务描述自报的新主机。"""
+    from ..engine.intranet_reach import node_host
+
+    host = str(node_host(node) or node.get("host") or "").strip().lower().rstrip(".")
+    if host:
+        return host
+    # 单宿主旧图可能只有入口 target 带 host:；chain._analyze 同样会把
+    # 其余节点归到这个唯一宿主。多宿主图不做这种猜测。
+    hosts = {
+        str(node_host(n) or "").strip().lower().rstrip(".")
+        for n in (graph.get("nodes") or []) if isinstance(n, dict)
+    }
+    hosts.discard("")
+    return next(iter(hosts)) if len(hosts) == 1 else ""
+
+
+def append_required_foothold_tasks(
+    graph: dict | None,
+    intents: list[IntentIn],
+    *,
+    node: dict,
+) -> list[IntentIn]:
+    """在普通 foothold 假设后补齐默认微任务及证据触发的 privesc。
+
+    chain.py 是证据、完成/否证与 scope 的权威过滤器；这里再做宿主机绑定、
+    固定 strategy 白名单和具体同语义去重。返回的新 IntentIn 仍进入原有
+    store.add_intent 去重及 rank_intents 调度，没有旁路执行通道。
+    """
+    out = list(intents or [])
+    if not isinstance(graph, dict) or str(node.get("type") or "").lower() != "foothold":
+        return out
+    if not _confirmed_chain_node(node):
+        return out
+    try:
+        from ..chain import required_foothold_tasks
+        tasks = required_foothold_tasks(graph) or []
+    except Exception:
+        # 链视图是增强，不可用其故障破坏既有节点假设生成。
+        return out
+    if not isinstance(tasks, (list, tuple)):
+        return out
+    source_key = str(node.get("key") or "").strip()
+    source_host = _chain_source_host(graph, node)
+    if not source_key or not source_host:
+        return out
+
+    # 旧 foothold 规则里的“本地提权 + 横向/跳板”是同语义总括项。链视图可用时
+    # 由可核验微任务取代它，避免同一候选池同时派宽泛与具体工作；如果调用方
+    # 已生成 sudo/SUID/网络发现等更具体项，则原样保留，下面会按对应缺口去重。
+    compacted: list[IntentIn] = []
+    for item in out:
+        raw_strategy = str(item.strategy_key or "") if isinstance(item, IntentIn) else ""
+        if raw_strategy.split("::")[-1].lower() == "privesc_lateral":
+            text = _chain_record_text(item)
+            if not (
+                _CHAIN_SPECIFIC_DUPLICATES["chain_privesc_candidates"].search(text)
+                or _CHAIN_SPECIFIC_DUPLICATES["chain_network_discovery"].search(text)
+            ):
+                continue
+        compacted.append(item)
+    out = compacted
+
+    records = [*out]
+    for name in ("intents", "disproved", "tasks", "negative_facts"):
+        raw = graph.get(name) or []
+        if isinstance(raw, (list, tuple)):
+            records.extend(raw)
+    seen_strategies = {
+        str(r.get("strategy_key") or "") for r in records if isinstance(r, dict)
+    }
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        tactic = str(task.get("strategy_key") or "").strip().lower()
+        host = str(task.get("host") or "").strip().lower().rstrip(".")
+        description = " ".join(str(task.get("description") or "").split()).strip()
+        task_key = str(task.get("key") or "").strip()
+        if (
+            tactic not in _CHAIN_FOOTHOLD_STRATEGIES
+            or not host or host != source_host
+            or not description or not task_key
+        ):
+            continue
+        # 固定命名空间避免不同宿主共用裸 tactic 在 store 的唯一索引里相撞。
+        scoped_strategy = f"chain:{host}::{tactic}"
+        if scoped_strategy in seen_strategies:
+            continue
+        # chain.required_foothold_tasks 已过滤裸/带前缀的同宿主已有项；这里
+        # 额外处理当前尚未落库的 out，以及更具体的既有 privesc/lateral 工作。
+        duplicate = False
+        specific = _CHAIN_SPECIFIC_DUPLICATES[tactic]
+        for record in records:
+            text = _chain_record_text(record)
+            if not text:
+                continue
+            raw_strategy = ""
+            if isinstance(record, IntentIn):
+                raw_strategy = str(record.strategy_key or "")
+            elif isinstance(record, dict):
+                raw_strategy = str(record.get("strategy_key") or record.get("strategy") or "")
+            same_strategy = raw_strategy.split("::")[-1].lower() == tactic
+            if same_strategy and (not host or host in text.lower()):
+                duplicate = True
+                break
+            if specific.search(text) and host in text.lower():
+                duplicate = True
+                break
+        if duplicate:
+            continue
+        phase = str(task.get("phase") or "foothold").strip().lower()
+        item = IntentIn(
+            **{"from": [source_key]},
+            description=description,
+            rationale=(
+                f"已确认立足点的链式缺口（host={source_host}, phase={phase}）；"
+                "只复核现有证据与授权范围内目标，不扩权到新主机"
+            ),
+            est_success=0.82,
+            strategy_key=scoped_strategy,
+            evidence_fingerprint=evidence_fingerprint(node, task_key),
+            priority=_priority(0.82, str(node.get("severity") or "high"), 0.12),
+            status="open",
+        )
+        out.append(item)
+        records.append(item)
+        seen_strategies.add(scoped_strategy)
+    return out
+
+
+def _confirmed_chain_node(node: dict) -> bool:
+    """与 chain.py 的否定/越界口径对齐；placeholder 不能制造立足点任务。"""
+    if node.get("scope") is False or node.get("in_scope") is False:
+        return False
+    if node.get("confirmed") is False or node.get("verified") is False:
+        return False
+    status = str(node.get("verification_status") or node.get("status") or "").strip().lower()
+    if status in {
+        "candidate", "disproved", "excluded", "false", "false_positive", "hypothesis",
+        "negative", "out_of_scope", "pending", "proposed", "rejected", "unconfirmed",
+        "unverified",
+    }:
+        return False
+    return not (_tags(node) & {
+        "candidate", "disproved", "excluded", "false-positive", "hypothesis",
+        "out-of-scope", "placeholder", "proposed", "rejected", "unconfirmed", "unverified",
+    })
+
+
 def _node_is_ssrf(blob: str, tags: set[str]) -> bool:
     return any(x in blob or x in tags for x in ("ssrf",))
 
@@ -1598,6 +1799,8 @@ def hypotheses_for_node(
                         ))
                         break
 
+    if ntype == "foothold" and graph:
+        out = append_required_foothold_tasks(graph, out, node=node)
     return out
 
 

@@ -41,6 +41,13 @@ after.html
 .dockerignore
 Dockerfile
 scripts/export-hosted-image.sh
+# 生产镜像不包含验证靶场、答案表、测试代码或 VPN/私钥材料
+tools/verify
+tools/verify/**
+backend/**/test_*.py
+**/*.ovpn
+**/*.pem
+**/*.key
 # 技能说明必须进镜像；其它 md 仍排除
 !/skills/**/*.md
 # 开题路由闸门运行时必需：tools/route.py 读 SOP.md + playbooks/cards/*.md

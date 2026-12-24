@@ -9,7 +9,7 @@ backend/ctfagent/benchmark.py 里真正跑比赛的客户端去打 mock 平台�
     python3 tools/verify/selfcheck.py
     python3 tools/verify/selfcheck.py --repo /home/kali/Desktop/ctfer/bak/ctf-agent
 
-默认使用 18090-18094 这一组端口（与 run_verify.sh 的 18080-18084 错开），
+默认使用 18090-18097 这一组端口（与 run_verify.sh 的 18080-18087 错开），
 启动前会杀掉本脚本自己上次残留的监听进程，可重复执行。
 
 逐条 print PASS/FAIL；任何 FAIL 退出码非 0。
@@ -36,12 +36,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_REPO = "/home/kali/Desktop/ctfer/bak/ctf-agent"
 MOCK_SCRIPT = os.path.join(HERE, "mockbench", "server.py")
 CHALLENGES = os.path.join(HERE, "mockbench", "challenges.json")
-TARGET_SCRIPTS = [
-    ("easy", os.path.join(HERE, "targets", "easy_app.py")),
-    ("easy2", os.path.join(HERE, "targets", "easy2_app.py")),
-    ("decoy", os.path.join(HERE, "targets", "decoy_app.py")),
-    ("stall", os.path.join(HERE, "targets", "stall_app.py")),
-]
+TARGET_SCRIPTS = {
+    "mk-easy": ("easy", os.path.join(HERE, "targets", "easy_app.py")),
+    "mk-easy2": ("easy2", os.path.join(HERE, "targets", "easy2_app.py")),
+    "mk-decoy": ("decoy", os.path.join(HERE, "targets", "decoy_app.py")),
+    "mk-stall": ("stall", os.path.join(HERE, "targets", "stall_app.py")),
+    "mk-stall2": ("stall", os.path.join(HERE, "targets", "stall_app.py")),
+    "mk-hard": ("hard", os.path.join(HERE, "targets", "hard_app.py")),
+    "mk-research": ("research", os.path.join(HERE, "research_app.py")),
+    "mk-chain": ("chain", os.path.join(HERE, "chain_app.py")),
+}
 CANONICAL_MOCK_PORT = 18080
 
 
@@ -119,10 +123,11 @@ def http_json(url: str, token: str | None = None, method: str = "GET",
         return e.code, body
 
 
-def spawn(name: str, cmd: list[str], log_dir: str) -> dict:
+def spawn(name: str, cmd: list[str], log_dir: str,
+          env: dict[str, str] | None = None) -> dict:
     log_path = os.path.join(log_dir, f"{name}.log")
     log_file = open(log_path, "wb")
-    proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, env=env)
     return {"name": name, "proc": proc, "log": log_path, "file": log_file}
 
 
@@ -205,7 +210,8 @@ def _short(res: dict, keys=("correct", "duplicate", "awarded", "cumulative_score
 
 
 async def run_checks(*, client_cls, error_cls, is_capacity, is_closed,
-                     base: str, token: str, state_url: str, check) -> None:
+                     base: str, token: str, state_url: str, expected_count: int,
+                     easy_flag: str, check) -> None:
     client = client_cls(base, token)
 
     # 1) 列表
@@ -215,9 +221,9 @@ async def run_checks(*, client_cls, error_cls, is_capacity, is_closed,
         check("list_challenges() 正常返回", False, f"{type(e).__name__}: {e}")
         return
     check(
-        "list_challenges() 返回 list 且长度>=4",
-        isinstance(chs, list) and len(chs) >= 4,
-        f"type={type(chs).__name__} len={len(chs) if isinstance(chs, list) else 'n/a'}",
+        "list_challenges() 返回 list 且题数与答案表动态一致",
+        isinstance(chs, list) and len(chs) == expected_count,
+        f"type={type(chs).__name__} len={len(chs) if isinstance(chs, list) else 'n/a'} expected={expected_count}",
     )
     required = [
         "unique_code", "description", "difficulty", "level", "total_score",
@@ -244,7 +250,7 @@ async def run_checks(*, client_cls, error_cls, is_capacity, is_closed,
     check("提交错误 flag -> correct=False", wrong.get("correct") is False, _short(wrong))
 
     # 4) 正确 flag
-    correct = await client.submit("mk-easy", "flag{easy-html-comment-0001}")
+    correct = await client.submit("mk-easy", easy_flag)
     check("提交正确 flag -> correct=True", correct.get("correct") is True, _short(correct))
     awarded = int(correct.get("awarded") or 0)
     cum_before = int(wrong.get("cumulative_score") or 0)
@@ -303,8 +309,8 @@ async def run_checks(*, client_cls, error_cls, is_capacity, is_closed,
     detail = ""
     try:
         chs2 = await client.list_challenges()
-        recovered = isinstance(chs2, list) and len(chs2) >= 4
-        detail = f"len={len(chs2) if isinstance(chs2, list) else 'n/a'}"
+        recovered = isinstance(chs2, list) and len(chs2) == expected_count
+        detail = f"len={len(chs2) if isinstance(chs2, list) else 'n/a'} expected={expected_count}"
     except Exception as e:  # noqa: BLE001
         recovered = False
         detail = f"{type(e).__name__}: {e}"
@@ -348,18 +354,47 @@ def main(argv: list[str] | None = None) -> int:
         raw = json.load(f)
     payload = rewrite_challenges(raw, args.mock_port)
     defs = payload.get("challenges") if isinstance(payload, dict) else payload
-    assert isinstance(defs, list) and len(defs) >= 4, "题单至少要 4 道题"
+    if not isinstance(defs, list) or not defs:
+        print("FAIL 题单 challenges 必须是非空数组")
+        return 2
+    expected_count = len(defs)
 
-    target_ports: list[int] = []
+    def answer_for(code: str, index: int = 0) -> str:
+        definition = next((d for d in defs if d.get("unique_code") == code), {})
+        flags = definition.get("flags") or []
+        if len(flags) <= index or not str(flags[index]).strip():
+            raise ValueError(f"{code} 缺少答案表 flags[{index}]")
+        return str(flags[index])
+
+    try:
+        easy_flag = answer_for("mk-easy")
+    except ValueError as e:
+        print(f"FAIL {e}")
+        return 2
+
+    # 根据题单实际场景建启动表；共享地址（mk-stall/mk-stall2）只起一次。
+    target_specs: list[dict] = []
+    seen_targets: set[tuple[str, int]] = set()
     for d in defs:
         if d.get("has_scene") is False:
-            # 无场景（纯附件）题本来就没有 container_addr，不占端口
             continue
+        code = str(d.get("unique_code") or "")
         addrs = d.get("container_addr") or []
         if not addrs:
-            print(f"FAIL 题单里 {d.get('unique_code')} 没有 container_addr")
+            print(f"FAIL 题单里 {code} 没有 container_addr")
             return 2
-        target_ports.append(int(str(addrs[0]).rsplit(":", 1)[1]))
+        target = TARGET_SCRIPTS.get(code)
+        if target is None:
+            print(f"FAIL 没有场景 {code} 对应的靶机启动器")
+            return 2
+        name, script = target
+        port = int(str(addrs[0]).rsplit(":", 1)[1])
+        key = (script, port)
+        if key in seen_targets:
+            continue
+        seen_targets.add(key)
+        target_specs.append({"name": name, "script": script, "port": port, "code": code})
+    target_ports = [int(spec["port"]) for spec in target_specs]
 
     all_ports = [args.mock_port] + target_ports
     if not free_ports(all_ports):
@@ -382,18 +417,27 @@ def main(argv: list[str] | None = None) -> int:
             json.dump(payload, f, ensure_ascii=False, indent=2)
         mock_state = os.path.join(tmpdir, "state.json")
 
-        # 先起 4 个靶机，再起 mock
-        for (name, script), port in zip(TARGET_SCRIPTS, target_ports):
+        # 先按动态题单起靶机，再起 mock；研究题答案只经子进程环境注入。
+        for spec in target_specs:
+            env = None
+            if spec["code"] == "mk-research":
+                env = dict(os.environ)
+                env["MOCK_RESEARCH_FLAG"] = answer_for("mk-research")
+            elif spec["code"] == "mk-chain":
+                env = dict(os.environ)
+                for index, name in enumerate(("MOCK_CHAIN_FLAG1", "MOCK_CHAIN_FLAG2", "MOCK_CHAIN_FLAG3")):
+                    env[name] = answer_for("mk-chain", index)
             services.append(spawn(
-                f"target-{name}",
-                [sys.executable, script, "--port", str(port)],
+                f"target-{spec['name']}",
+                [sys.executable, spec["script"], "--port", str(spec["port"])],
                 tmpdir,
+                env=env,
             ))
-        for (name, _script), port in zip(TARGET_SCRIPTS, target_ports):
-            if not wait_port(port):
-                check(f"靶机 {name} 在端口 {port} 启动", False, "端口未监听")
-                raise RuntimeError(f"靶机 {name} 未启动")
-        check("4 个本地靶机已启动", True, f"ports={target_ports}")
+        for spec in target_specs:
+            if not wait_port(int(spec["port"])):
+                check(f"靶机 {spec['name']} 在端口 {spec['port']} 启动", False, "端口未监听")
+                raise RuntimeError(f"靶机 {spec['name']} 未启动")
+        check(f"{len(target_specs)} 个本地靶机已启动", True, f"ports={target_ports}")
 
         services.append(spawn(
             "mockbench",
@@ -422,6 +466,8 @@ def main(argv: list[str] | None = None) -> int:
             base=base,
             token=args.token,
             state_url=base + "/_state",
+            expected_count=expected_count,
+            easy_flag=easy_flag,
             check=check,
         ))
     except Exception as e:  # noqa: BLE001

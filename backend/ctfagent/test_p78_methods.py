@@ -61,6 +61,40 @@ def test_verified_requires_quote_matching_output(tmp_path):
     assert "对不上" in reasons["原话对不上"]
 
 
+def test_verified_fails_closed_when_evidence_read_failed(tmp_path):
+    res = M.add(_ws(tmp_path), [{
+        "title": "证据读取失败",
+        "steps": ["checksec --file=./chall"],
+        "verified": True,
+        "quote": "RELRO: Full RELRO",
+    }], quote_blob="")
+    assert res["accepted"] == []
+    assert "无法读取工具输出" in res["rejected"][0]["reason"]
+
+
+def test_binary_crypto_and_forensics_commands_count_as_concrete(tmp_path):
+    res = M.add(_ws(tmp_path), [
+        {"title": "ROP 扫描", "steps": ["ROPgadget --binary ./chall"]},
+        {"title": "流量分层", "steps": ["tshark -r capture.pcap -q -z io,phs"]},
+        {"title": "格攻击求解", "steps": ["sage solve.sage"]},
+    ])
+    assert len(res["accepted"]) == 3, res
+
+
+def test_workspace_relative_poc_path_is_accepted(tmp_path):
+    ws = _ws(tmp_path)
+    evidence = Path(ws) / "raw" / "probe.txt"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text("HTTP 200 and normalization proof", encoding="utf-8")
+    res = M.add(ws, [{
+        "title": "归一化与编码组合绕过",
+        "steps": ["curl -s 'http://target/public/%2e%2e/download?file=x'"],
+        "poc": "raw/probe.txt",
+    }])
+    assert len(res["accepted"]) == 1, res
+    assert res["accepted"][0]["poc"] == str(evidence)
+
+
 def test_poc_path_must_exist(tmp_path):
     ws = _ws(tmp_path)
     real = "tools/cve.py"

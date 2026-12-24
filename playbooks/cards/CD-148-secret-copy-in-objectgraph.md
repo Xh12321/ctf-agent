@@ -29,7 +29,7 @@
 - **反例/坑**
   - **`{{ settings.SECRET_KEY }}` 通常就是空**（settings 默认不在模板上下文）——这**不代表**拿不到，
     只说明要用对象图而不是配置表；
-  - Django 模板禁止属性名以 `_` 开头，所以 `__globals__`��类 dunder 逃逸在这条路上不通，
+  - Django 模板禁止属性名以 `_` 开头，所以 `__globals__` 这类 dunder 逃逸在这条路上不通，
     **优先找"不给下划线"的实例属性**（`signer.key`、`session.items`）；
   - 列表要用**下标**而不是方法：`messages.storages.0` 可以，`messages.storages[0]` 不行；
   - 上下文处理器是否生效要单独验：`debug` 在 `INTERNAL_IPS` 未命中时就是空，

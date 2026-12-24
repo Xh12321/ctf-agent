@@ -35,11 +35,16 @@ def test_strip_workspace_cd():
     assert strip_workspace_cd("nmap -sV 10.0.0.1", ws) == "nmap -sV 10.0.0.1"
 
 
-def test_strip_unlocks_cmdcache():
+def test_strip_unlocks_local_readonly_cmdcache():
     ws = "/opt/ctf-agent/backend/data/workspaces/p_abc"
-    raw = f"cd {ws} && curl -s http://10.0.0.1/api"
-    assert not is_readonly(raw)          # 修改前：含 &&，cmdcache 直接放弃
+    raw = f"cd {ws} && cat notes.txt"
+    assert not is_readonly(raw)          # 含 &&，未归一化前保守放弃
     assert is_readonly(strip_workspace_cd(raw, ws))
+    # 归一化只解锁轻量本地文件读取，网络与目录扫描工具仍不得进入命令缓存。
+    curl = f"cd {ws} && curl -s http://10.0.0.1/api"
+    assert not is_readonly(strip_workspace_cd(curl, ws))
+    directory = f"cd {ws} && ls -la"
+    assert not is_readonly(strip_workspace_cd(directory, ws))
 
 
 def test_simple_curl_get_accepts_plain_get():

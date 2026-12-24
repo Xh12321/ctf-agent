@@ -80,6 +80,23 @@ async def lifespan(app: FastAPI):
         await bootstrap_admin()
     except Exception as e:
         print(f"[startup] 管理员引导失败：{e}")
+    # events 保留策略（审计遗留项，2026-12-12）：只增表会一直涨；
+    # 每题保留最近 N 条，flag/usage 不删（审计依据）。失败静默。
+    try:
+        from .events import prune_events as _prune_events
+        _kept = int(getattr(settings, "events_retention_per_project", 20000) or 0)
+        if _kept > 0:
+            _n = await _prune_events(_kept)
+            if _n:
+                print(f"[startup] events 清理：删除 {_n} 条旧事件（保留每题最近 {_kept} 条）")
+    except Exception as e:
+        print(f"[startup] events 清理跳过：{e}")
+    # 机制档案（2026-12-12 审计 §5）：A/B 时能从库里确认这局跑的是哪组。
+    try:
+        from .mechanisms import describe as _mech_desc
+        print(f"[startup] 机制{_mech_desc()}")
+    except Exception as e:
+        print(f"[startup] 机制档案读取失败：{e}")
     # 崩溃/重启后：runs 表孤儿行无法继续，先收口。项目 status=running 先记下来再续跑，
     # 不要一上来全部改 idle，否则 systemd 重启会把进行中的猎丢掉。
     db_running = [
@@ -181,6 +198,18 @@ async def lifespan(app: FastAPI):
         await _run_manager.checkpoint_for_shutdown(timeout=8.0)
     except Exception as e:
         print(f"[shutdown] 记录续跑清单失败：{e}")
+    # 进程级记忆蒸馏队列统一收尾：先等，超时才取消；失败只 warn，不能挡关机。
+    try:
+        from .engine.loop import drain_memory_queue
+        await drain_memory_queue(timeout=8.0)
+    except Exception as e:
+        print(f"[shutdown] 记忆队列 drain 失败：{e}")
+    # T5：进程退出兜底清掉所有带题目标记的残留子进程。
+    try:
+        from .process_reaper import kill_challenge_procs
+        kill_challenge_procs(None)
+    except Exception as e:
+        print(f"[shutdown] 清理残留进程失败：{e}")
     await db.close()
 
 

@@ -235,6 +235,7 @@ async def peer_challenge_entry_addrs(project_id: str) -> set[str]:
             cfg = _loads(cfg) or {}
         if not isinstance(cfg, dict):
             cfg = {}
+        paired = 0
         for a in ((cfg.get("benchmark") or {}).get("container_addr") or []):
             raw = str(a or "").strip()
             h = _norm_host(raw.split(":")[0])
@@ -245,10 +246,16 @@ async def peer_challenge_entry_addrs(project_id: str) -> set[str]:
                     n = 0
                 if 1 <= n <= 65535:
                     out.add(f"{h}:{n}")
+                    paired += 1
             elif h and _IP_RE.match(h) and host and h != host:
                 # 只有 IP、没有端口时仍记下，由 host 级闸处理
                 pass
-        if host and _IP_RE.match(host):
+        # 只有「单入口题」才允许用 target × ports 兜底。
+        # 多机题（HostTrio）的 ports 是**几台主机端口的并集**，再乘一次会凭空
+        # 造出不存在的邻题入口（实测 pace-25 的 ports=[80,6379,8080] 被乘成
+        # 10.0.180.34:8080 / 10.0.180.37:8080），反过来把本题合法的 svc 节点
+        # 判成「触碰邻题」拒写（2026-12-09 一轮 6 条节点被拒）。
+        if host and _IP_RE.match(host) and paired <= 1:
             for n in ports:
                 out.add(f"{host}:{n}")
     return subtract_own_entries(out, own)

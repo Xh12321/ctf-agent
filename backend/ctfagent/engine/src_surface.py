@@ -183,7 +183,7 @@ def suggest_src_types(graph: dict | None) -> SrcTypeAdvice:
     if _BACKDOOR_RE.search(hay):
         want("backdoor", "有管理/调试/隐藏入口迹象")
     if _NDAY_RE.search(hay):
-        want("nday", "已识别产品或版本，WebSearch 查已知 CVE/N-day")
+        want("nday", "已识别产品或版本，`vuln_search` 查已知 CVE/N-day")
 
     # 活体 HTTP 但还没分型：只开便宜且常见的注入+越权，不把 11 类全开。
     if not hits and not oss:
@@ -212,5 +212,5 @@ def format_src_surface_brief(graph: dict | None) -> str:
     if advice.skipped:
         bits = [p.label for p in advice.skipped]
         lines.append("暂缓：" + "、".join(bits) + "（没有对应面就不要硬派工人）。")
-    lines.append("有版本指纹才 WebSearch 查 N-day；纯私有 OSS 不要假装有 SQLi/XSS。")
+    lines.append("有版本指纹才 `vuln_search` 查 N-day；纯私有 OSS 不要假装有 SQLi/XSS。")
     return "\n".join(lines)

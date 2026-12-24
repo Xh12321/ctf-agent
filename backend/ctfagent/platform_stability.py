@@ -1,0 +1,176 @@
+"""Pure consecutive-observation rules for benchmark platform state."""
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any
+
+CATALOG_CONFIRM_THRESHOLD = 3
+CONTAINER_CONFIRM_THRESHOLD = 2
+# Keep the existing health contract: `available` is registered but not running.
+CONTAINER_RUNNING_STATES = frozenset({"running", "started", "up", "healthy"})
+
+
+def container_is_open(status: Any) -> bool:
+    return str(status or "stopped").strip().lower() in CONTAINER_RUNNING_STATES
+
+
+def _counter(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _catalog_state(state: dict | None) -> dict:
+    state = state if isinstance(state, dict) else {}
+    streaks_raw = state.get("missing_streaks") if isinstance(state.get("missing_streaks"), dict) else {}
+    confirmed_raw = state.get("missing_confirmed") if isinstance(state.get("missing_confirmed"), list) else []
+    return {
+        "empty_streak": _counter(state.get("empty_streak")),
+        "empty_confirmed": bool(state.get("empty_confirmed")),
+        "missing_streaks": {str(k): _counter(v) for k, v in streaks_raw.items() if str(k)},
+        "missing_confirmed": sorted({str(x) for x in confirmed_raw if str(x)}),
+    }
+
+
+def _code(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def observe_catalog(
+    state: dict | None,
+    challenges: list[dict] | None,
+    expected_codes: list[str] | set[str] | tuple[str, ...] = (),
+) -> tuple[dict, dict]:
+    """Observe one successful list response (``None`` means request failure).
+
+    Empty catalogs need three consecutive responses before confirmation.  A
+    locally known challenge missing from non-empty catalogs has its own 3-streak.
+    Recovery clears the corresponding streak and confirmation immediately.
+    """
+    old = _catalog_state(state)
+    if challenges is None:
+        return deepcopy(old), {
+            "platform_ok": False, "observation": "error", "empty_pending": False,
+            "empty_confirmed": old["empty_confirmed"], "newly_confirmed_missing": [],
+            "recovered_missing": [], "missing_pending": dict(old["missing_streaks"]),
+        }
+    new = deepcopy(old)
+    expected = sorted({_code(x) for x in (expected_codes or ()) if _code(x)})
+    remote = sorted({
+        _code(ch.get("unique_code")) for ch in (challenges or [])
+        if isinstance(ch, dict) and _code(ch.get("unique_code"))
+    })
+    report: dict[str, Any] = {
+        "platform_ok": True,
+        "newly_confirmed_missing": [],
+        "recovered_missing": [],
+    }
+    if not challenges:
+        new["empty_streak"] = old["empty_streak"] + 1
+        new["empty_confirmed"] = new["empty_streak"] >= CATALOG_CONFIRM_THRESHOLD
+        report.update({
+            "observation": "empty",
+            "empty_pending": not new["empty_confirmed"],
+            "empty_confirmed": new["empty_confirmed"],
+            "empty_streak": new["empty_streak"],
+            "missing_pending": dict(new["missing_streaks"]),
+        })
+        return new, report
+
+    new["empty_streak"] = 0
+    new["empty_confirmed"] = False
+    remote_set = set(remote)
+    confirmed = set(new["missing_confirmed"])
+    streaks: dict[str, int] = {}
+    for code in expected:
+        if code in remote_set:
+            if old["missing_streaks"].get(code) or code in confirmed:
+                report["recovered_missing"].append(code)
+            confirmed.discard(code)
+            continue
+        streak = old["missing_streaks"].get(code, 0) + 1
+        streaks[code] = streak
+        if streak >= CATALOG_CONFIRM_THRESHOLD and code not in confirmed:
+            report["newly_confirmed_missing"].append(code)
+        if streak >= CATALOG_CONFIRM_THRESHOLD:
+            confirmed.add(code)
+    new["missing_streaks"] = streaks
+    new["missing_confirmed"] = sorted(confirmed)
+    report.update({
+        "observation": "ok" if not streaks else "missing",
+        "empty_pending": False,
+        "empty_confirmed": False,
+        "empty_streak": 0,
+        "missing_pending": {k: v for k, v in streaks.items() if v < CATALOG_CONFIRM_THRESHOLD},
+    })
+    return new, report
+
+
+def _container_state(state: dict | None) -> dict:
+    state = state if isinstance(state, dict) else {}
+    return {
+        "unhealthy_streak": _counter(state.get("unhealthy_streak")),
+        "reopen_suggested": bool(state.get("reopen_suggested")),
+        "stable_status": str(state.get("stable_status") or ""),
+        "pending_status": str(state.get("pending_status") or ""),
+    }
+
+
+def observe_container(state: dict | None, status: Any) -> tuple[dict, dict]:
+    """Require two consecutive non-running states before suggesting a reopen."""
+    old = _container_state(state)
+    observed = str(status or "unknown").strip().lower() or "unknown"
+    new = deepcopy(old)
+    if container_is_open(observed):
+        recovered = bool(old["unhealthy_streak"] or old["reopen_suggested"])
+        new.update({
+            "unhealthy_streak": 0, "reopen_suggested": False,
+            "stable_status": observed, "pending_status": "",
+        })
+        return new, {
+            "observation": "healthy", "reopen_suggested": False,
+            "new_reopen_suggestion": False, "recovered": recovered,
+            "unhealthy_streak": 0,
+        }
+    streak = old["unhealthy_streak"] + 1
+    suggested = streak >= CONTAINER_CONFIRM_THRESHOLD
+    new["unhealthy_streak"] = streak
+    new["reopen_suggested"] = suggested
+    new["pending_status"] = "" if suggested else observed
+    # A single anomaly never replaces the last confirmed status.
+    if suggested or not new["stable_status"]:
+        new["stable_status"] = observed if suggested else ""
+    return new, {
+        "observation": "unhealthy",
+        "reopen_suggested": suggested,
+        "new_reopen_suggestion": suggested and not old["reopen_suggested"],
+        "recovered": False,
+        "unhealthy_streak": streak,
+    }
+
+
+def observe_container_config(config: dict | None, status: Any) -> tuple[dict, dict]:
+    """Apply ``observe_container`` to a project config without mutating it."""
+    out = deepcopy(config) if isinstance(config, dict) else {}
+    benchmark = out.get("benchmark") if isinstance(out.get("benchmark"), dict) else {}
+    benchmark = deepcopy(benchmark)
+    state = _container_state(out.get("container_stability"))
+    if not state["stable_status"]:
+        state["stable_status"] = str(
+            benchmark.get("container_status") or out.get("container_status") or ""
+        )
+    new_state, report = observe_container(state, status)
+    out["container_stability"] = new_state
+    out["container_reopen_suggested"] = bool(new_state["reopen_suggested"])
+    if new_state["stable_status"]:
+        benchmark["container_status"] = new_state["stable_status"]
+    out["benchmark"] = benchmark
+    report["stable_status"] = new_state["stable_status"]
+    return out, report
+
+
+__all__ = [
+    "CATALOG_CONFIRM_THRESHOLD", "CONTAINER_CONFIRM_THRESHOLD", "CONTAINER_RUNNING_STATES",
+    "container_is_open", "observe_catalog", "observe_container", "observe_container_config",
+]

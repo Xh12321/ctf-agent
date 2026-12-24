@@ -17,6 +17,16 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 REPO_ROOT = BASE_DIR.parent
 
+# 真实默认 stall 升级链。provider 与模型必须原子使用，不能拿控制台其它
+# provider 去承载 deepseek-reasoner；模型定义由 agents.pi_runtime 统一补齐。
+DEFAULT_MODEL_PROVIDER = "deepseek"
+DEFAULT_MODEL_CHAIN = ("deepseek-flash", "deepseek-reasoner")
+
+# 大模型直连的 httpx 客户端：托管/平台网关必须 trust_env=False（环境里的
+# HTTP(S)_PROXY 会把白名单网关流量劫持到代理，破出平台出口 scope）；非托管
+# 本地部署默认尊重代理环境变量，公司网/本机 Clash 才能连上模型。
+PI_TRUST_ENV_DEFAULT = True
+
 # 平台托管注入 BENCHMARK_*（无前缀）；必须在 Settings() 之前别名。
 apply_platform_env_aliases()
 
@@ -149,6 +159,14 @@ class Settings(BaseSettings):
     supervisor_consult_retry_base_sec: float = 4.0
     supervisor_cooldown_sec: float = 8.0
     supervisor_fail_cooldown_sec: float = 0.0
+    # 独立研究院：只读检索/核对，超时仅关闭 research 会话；次数按 ProjectAgent 生命周期计。
+    research_timeout_sec: int = 360
+    research_cooldown_sec: int = 240
+    research_per_run: int = 2
+    research_stall_turns: int = 2
+    # 入口已有确认事实且本地 KB/PoC 有可靠命中时，不等 stall 即并行研究。
+    research_entry_enabled: bool = True
+    research_max_tool_calls: int = 12
     # 一份监督方案至少经过这么多「有工具」回合才允许换方案。
     supervisor_plan_dwell_turns: int = 2
     # 连续这么多回合无有效进展才再问顾问（与 quality 门闩一起用）。
@@ -164,10 +182,41 @@ class Settings(BaseSettings):
     # 不中途打断从者。0=关闭中途让出（默认）。360s 只卡等御主令。
     turn_advisor_yield_sec: int = 0
     # 单轮从者+工人必须在此时限内交回御主。CTF/SRC/红队共用。0=关闭。
-    turn_must_close_sec: int = 15 * 60
-    # 回合内无思考/工具/命令才当会话卡死；不是顾问让出，也不卡长命令。
-    turn_hang_sec: int = 8 * 60
-    cmd_timeout: int = 0               # 0=单条命令不限时
+    # 单回合必须交回御主的硬闸。2026-12-10 实测：四局 48 个回合里有 3 个正好撞在
+    # 900s 上（907/909/907s），每次都把首遍 20 分钟的 75% 吃掉。降到 7 分钟后，
+    # 撞闸的那段时间会变成「御主多一次开口机会」，而长命令另有墙钟兜底（见下）。
+    turn_must_close_sec: int = 7 * 60
+    # 2026-12-12 审计核验（最高 ROI）：`pass_has_room_for_turn` 的 need_sec 原来用的是
+    # **回合闸全长**（420s），含义变成"剩余不足 420s 就一个回合都不开"。
+    # 但短回合并不会被砍半（loop 里 turn_timeout = min(attack_remaining, turn_timeout)），
+    # 剩 300s 的回合就是 300s 的完整回合。于是每遍最后最多 420s 被主动放弃。
+    # 改成"至少要够跑完一次工具调用 + 一次模型往返"，实测取 180s。
+    turn_min_useful_sec: int = 3 * 60
+    # lead 后仅对确无进展的 worker 应用 idle 宽限；HTTP/命令 inflight 与长思考除外。
+    # 活跃 worker 由现有回合/遍次预算收口，不再使用旧的 180s 总宽限硬砍。
+    worker_after_lead_idle_sec: float = 120.0
+    worker_after_lead_max_sec: float = 180.0  # 兼容旧环境键；运行时已不用于硬杀
+    # 回合超时后 cancel + restart/close 的终结确认上限；无法确认则停止本 run。
+    turn_cleanup_join_sec: float = 5.0
+    # 抢槽超时快速收口时，等待 lead 自然返回的有界宽限；避免取消 lead 丢本回合结果。
+    force_close_lead_grace_sec: float = 20.0
+    # 全 max 下静默思考可能超过 5 分钟；900s 仍限制真正卡死，但不再误杀长思考。
+    turn_hang_sec: int = 900
+    # 长思考保护窗口；必须覆盖 max 档的常见静默 thinking 时长。
+    thinking_grace_sec: float = 900.0
+    # run_cmd 的两级时间预算（2026-12-07 拆分）：软超时看「无活动」，硬超时看总墙钟。
+    #   cmd_timeout           普通命令无活动软超时；stdout/stderr 或进程组 CPU 活动续期。
+    #   cmd_wall_timeout      普通命令总墙钟；从启动起算，心跳/输出再多也不能延长。
+    #   *_long_*              扫描/爆破/编译/求解类长任务：软 1800s、墙 1800s。
+    # 显式 timeout 同时作为软/硬预算（0=全程不限），见 exec/runner.resolve_*。
+    cmd_timeout: int = 90
+    cmd_wall_timeout: int = 600
+    cmd_long_timeout: int = 1800
+    # 长命令总墙钟。2026-12-10 实测：`dirsearch` 单条跑了 132s，几条累加就把
+    # 一个回合顶到 900s 硬闸；原值 1800s 比首遍预算还长，一条命令能吃掉整遍。
+    # 收到 6 分钟：超过这个量级的扫描应该走 `background=true` + 轮询。
+    cmd_long_wall_timeout: int = 6 * 60
+    cmd_kill_grace_sec: float = 1.0    # 先 TERM 整个进程组，再 KILL 收尾
     # P35-2：同一 HTTP 请求（方法+URL+头+体）在 N 秒内复用响应，0=关闭。
     # 实测 22% 请求完全重复（GET /src ×29、POST /admin 同 payload ×13…）。
     http_cache_ttl_sec: float = 900.0     # P67-M6：60/90s → 900s（目标+参数长期命中）
@@ -186,18 +235,31 @@ class Settings(BaseSettings):
     # 默认关：实测那类会话的工具全被 `hunt stopped` 挡回，681 条 thought 白烧，
     # 一条 finding 也没验出来（secondary_verified 仅 17%）。
     review_idle_sessions: bool = False
+    # 生产模式赛道级自动复核/漏洞页总闸（env 可覆盖）：
+    #   review_auto_*        —— 是否允许后台 finding-review（二次验证 + 红队评级）自动拉起；
+    #   finding_page_auto_*  —— 是否允许自动撰写漏洞页五段。
+    # CTF=objective flag 默认关：纯 CTF 生产不跑后台评审/页面，不抢 Pi 槽也不烧 token；
+    # 非 CTF=SRC/红队/混合 默认开，保留现有自动复核与页面。
+    # 显式重开 CTF：CTF_AGENT_REVIEW_AUTO_CTF=true、CTF_AGENT_FINDING_PAGE_AUTO_CTF=true。
+    review_auto_ctf: bool = False
+    review_auto_nonctf: bool = True
+    finding_page_auto_ctf: bool = False
+    finding_page_auto_nonctf: bool = True
     graph_idle_pause_sec: int = 0                    # CTF：不再按墙钟判图空转（改看方案数）
     graph_idle_empty_plans: int = 6                  # CTF：连续这么多御主方案无新节点/交旗/本地长计算 → 失败
+    # T9：hold 是否计入空转。默认 False = 完全不改现有判定；true 仅用于观测，
+    # 确认不会误伤多旗攻坚（如 CourseCrack 1/9 早停）后再考虑调阈值。
+    graph_idle_count_hold: bool = False
     graph_idle_cmd_progress_sec: int = 60            # 成功 run_cmd 达此时长视为图仍在推进
-    # 开题闸门 G0：首次对该入口发侦察/利用命令前，要求先过一遍能力索引
-    # （tools/route.py record）。on=启用，off=关闭（离线调试/平滑过渡用）。
+    # 开题 G0：首次侦察/利用命令由后端自动跑 tools/route.py 并写真实记录/事件，
+    # 原命令不阻塞、不需要模型额外 record 回合。off 仅关闭自动路由（离线调试用）。
     route_gate: str = "on"
     runtime_review_after_sec: int = 0                # CTF：不再做御主运行时审查
     runtime_review_interval_sec: int = 0
-    runtime_hard_stop_sec: int = 40 * 60             # CTF 第 1 遍：40 分钟强制停止
-    runtime_hard_stop_pass2_sec: int = 120 * 60      # CTF 第 2 遍（回头啃未出/未齐 flag）
-    runtime_hard_stop_pass3_sec: int = 180 * 60      # CTF 第 3 遍
-    runtime_hard_stop_pass_step_sec: int = 60 * 60   # 第 4 遍起每次再加 60 分钟
+    runtime_hard_stop_sec: int = 20 * 60             # CTF 第 1 遍：本遍累计 20 分钟
+    runtime_hard_stop_pass2_sec: int = 40 * 60       # CTF 第 2 遍：本遍累计 40 分钟
+    runtime_hard_stop_pass3_sec: int = 60 * 60       # CTF 第 3 遍：本遍累计 60 分钟；最终遍
+    runtime_hard_stop_pass_step_sec: int = 0         # 兼容旧配置键；绝不自动延伸第四遍
     redteam_runtime_hard_stop_sec: int = 6 * 60 * 60  # 旧键，读入后并进 agent 钟
     entry_unreachable_yield_sec: int = 0
 
@@ -207,6 +269,8 @@ class Settings(BaseSettings):
     pi_bin: str = os.environ.get("CTF_AGENT_PI_BIN", "pi")
     pi_provider: str = os.environ.get("CTF_AGENT_PI_PROVIDER", "deepseek")
     pi_model: str = os.environ.get("CTF_AGENT_PI_MODEL", "deepseek-flash")
+    # 非托管时是否让大模型直连客户端尊重 HTTP(S)_PROXY（托管恒为 False）。
+    pi_trust_env: bool = PI_TRUST_ENV_DEFAULT
 
     default_objective: str = "agent"
     api_token: str = ""
@@ -227,8 +291,31 @@ class Settings(BaseSettings):
 
     benchmark_base_url: str = ""
     benchmark_token: str = ""
-    # P67-F4：同一角色会话连续多少轮后重开（上下文压缩）。0=关闭
+    # 短 Explore：每个明确任务只完成一个 Intent，并在片尾关闭该角色 Pi。
+    # 角色名逗号分隔；普通 worker 不在此列表中，仍按原逻辑池化。
+    explore_roles: str = "recon"
+    explore_max_tool_calls: int = 12
+    explore_max_seconds: float = 240
+    # 按最近一次 Pi usage 的 last_context_tokens 当前窗口轮换；累计账单不参与。
+    # 0=关闭 token 轮换。
+    session_token_budget: int = 250000
+    # P67-F4：无 usage（或 token 轮换关闭）时，连续多少轮后重开。0=关闭
     session_max_rounds: int = 10
+    # 方向性停滞信号阈值（2026-12-09，平台实测 pace-24 收紧）。
+    # 背景：同一 strategy 族（access_control）连续失败 10 次、deferred 累积 28 条
+    # 才触发停滞信号 —— Critic 被请了但结论只是一段 steer 文本，模型继续同族尝试，
+    # 该题成本 $1.75/553 次调用（同批另一题的 2 倍）。
+    # 这里把两个阈值**可配置并收紧**：deferred 6→4、repeat_fail 3→2。
+    # 0 = 关闭对应信号（保留旧语义）。
+    critic_deferred_signal: int = 6        # 被御主搁置的意图数 ≥ 此值 → 方向可能已打空
+    # 同族失败次数 ≥ 此值 → 判为该族耗尽。
+    # 2026-12-09 实测修正：阈值 2 会把 fingerprint/content_enum/protocol_model 这类
+    # **正常探索阶段**的族全部判死（22 次误判事件），模型被禁止走正确路线而零得分。
+    # 同一族失败 2~3 次通常只是换参数/换端点的正常变体尝试；
+    # 真正"同一假设反复死"要到 5 次以上（平台实测痛点是 10 次）。
+    critic_repeat_fail_signal: int = 5
+    # 普通单 Agent：lead 独立执行，不拉默认 worker/research，也不限 lead 动手次数。
+    plain_agent_mode: bool = False
     # P67-F3：payload_probe 单次最多比较几个 payload
     payload_probe_max: int = 12
     # P67-F1：同一目标的探索请求上限（长亭 Superposition 的"探索轮次 <20"纪律）
@@ -244,6 +331,18 @@ class Settings(BaseSettings):
     # TSecBench 平台同时最多 3 个靶场实例 —— 统一 3，避免附件题把场景额度顶掉。
     benchmark_scene_slots: int = 3
     benchmark_attach_slots: int = 3
+    # 2026-12-12 实测：平台每账号只有 **3 个并发容器**（第 4 个起 409 invalid_state）。
+    # scene(3)+attach(3)=6 条车道 → 后 3 条必然撞 409，还会退避重试白烧请求。
+    # 这里给一个总量闸：车道数 = min(scene+attach, benchmark_max_lanes)。
+    benchmark_max_lanes: int = 3
+    # 资源冻结题的复活上限与冷却（2026-12-15 审计 §5.1）：
+    # 原来复活时清零失败计数 → 「失败×3→冻结→复活」无限循环，烧 start 请求与槽位。
+    benchmark_resource_revival_limit: int = 2        # 最多复活几次
+    benchmark_resource_revival_cooldown_sec: int = 1800  # 距上次失败多久才允许复活
+    # 停损/已排除的**单一**阈值（2026-12-12 审计核验）：
+    # 原来 M3 用 ≥2、M5 用 ≥4，同一件事给模型两个不一致的门槛。
+    # 现在两边都读这个值（M5 负责判定+记账，M3 负责渲染）。
+    stop_threshold: int = 3
     # 总闸：真正同时开打的子题数（场景+附件合计）。
     benchmark_total_slots: int = 3
     # 自定义大模型网关 baseUrl（如比赛网关 http://host/path）；空则用默认/托管改写。
@@ -268,9 +367,9 @@ class Settings(BaseSettings):
     # 第二遍 0 flag：0=不提前让槽，打到该遍墙钟硬上限。hard 不再另加时长。
     benchmark_hard_no_flag_rotate_sec: int = 0
     # 覆盖期：每道本轮最多占槽这么久（含部分正确 flag；不按平台满分卡死）。与第 1 遍硬停对齐。
-    benchmark_first_pass_dwell_sec: int = 40 * 60
+    benchmark_first_pass_dwell_sec: int = 20 * 60
     # 与 first_pass 对齐：排队再长也不把覆盖预算往下压（短会话会把「开过」记脏）。
-    benchmark_coverage_dwell_floor_sec: int = 40 * 60
+    benchmark_coverage_dwell_floor_sec: int = 20 * 60
     # 覆盖期未到本遍硬顶时：图闲置至少这么久才切。到硬顶一律让槽。
     benchmark_coverage_grow_grace_sec: int = 8 * 60
     # 短于此时长的 launch→close 不算一次真正 attempt（避免空会话饿死未开过的题）。
@@ -279,14 +378,74 @@ class Settings(BaseSettings):
     benchmark_min_hunt_sec: int = 180
     # start 后等入口 TCP 就绪的上限；0 表示不等。
     benchmark_entry_ready_sec: int = 45
+    # 平台 resource_unavailable 后的单题退避，避免15秒级启动/失败循环。
+    benchmark_resource_retry_backoff_sec: int = 120
+    # 同一子题持续资源失败且有原始错误证据时，进入 environment_blocked；不连坐其它题。
+    benchmark_resource_block_threshold: int = 3
     # 连续这么多 tick 空槽且仍有未开题 → 打看门狗日志（tick 本身仍会 start）。
     benchmark_watchdog_idle_ticks: int = 3
     lab_src_rotate_sec: int = 60 * 60
     benchmark_entry_down_rebind_sec: int = 90
     benchmark_entry_down_yield_sec: int = 8 * 60
     redteam_entry_down_yield_sec: int = 0          # 红队/SRC：入口连不上不暂停；0=关闭
+    # 通道探针（靶场网段内的已知网关）：区分「本题容器僵尸」和「本机到靶场的通道断了」。
+    # 2026-12-09 复盘：VPN 掉线 11 分钟，三题入口同时不可达，旧逻辑全当容器僵尸，
+    # close+start 连做 12 次（pace-25 8 次 / pace-27 4 次），每次重建都换新地址，
+    # 还把攻击图上仍指向同题别台主机的 Intent 全搁置。
+    # fail-open：探针未配置或自身异常 → 照旧重绑，绝不误拦正常恢复。
+    vpn_canary_addr: str = "10.0.100.58:80"
+    # 连续「重建容器后入口依然不可达」的次数上限（跨 pass 累计，成功即清零）。
+    # 2026-12-09 实测：平台给出地址但实例 15 秒内被回收，三题各重建一次全是白做。
+    # 到上限就停手让槽 —— 再重建只会继续烧 attempt，不会救回来。0 = 不限制。
+    benchmark_fruitless_rebind_limit: int = 2
+    # 3 旗多机题（HostTrio 这类）首遍 20 分钟通常不够：实测 `pace-24` 在
+    # agent5 那轮要 46 分钟才 3/3；`pace-27` 在 agent8 那轮 15 分钟 3/3。
+    # 首遍只对 flag_count>=3 的评测题放宽到这里（模板时钟显式指定时不覆盖）。
+    benchmark_multiflag_hard_stop_sec: int = 30 * 60
+    # ---- 观察者（M4，2026-12-11）：旁路监督，只在"低效打转"时出手 ----
+    # 与 Critic 的分工：Critic 回答"下一步打哪"（会诊），观察者只回答
+    # "你刚才这几步是不是在原地打转"（读轨迹）。
+    observer_enabled: bool = True
+    # 机制档案（2026-12-12 审计 §5）：all=全开 / off=全关 / core=只留纯代码那几条。
+    # 用于 A/B：隔离"机制"与"时间预算"各自的贡献。off 不影响正确性修复
+    # （重复提交去重、坏值形状闸、Guard 出口等）。
+    mechanisms_profile: str = "all"
+    # 先易后难（2026-12-12 审计 §11）：8h 任务的总旗数取决于先啃简单题，
+    # hard 题在有限预算里大概率打不完，先占槽就是白占。默认开。
+    benchmark_difficulty_first: bool = True
+    # 规则前置闸：最近这么多条工具结果才值得请一次模型（省钱：多数回合直接跳过）。
+    observer_min_tool_results: int = 6
+    # 打转苗头：最近窗口里同类失败次数 / 同一签名重复次数的门槛。
+    # 平台题面越大越容易"正常地失败很多次"，所以这两个值应当可调；
+    # 生产默认 2/3（宁可漏判，不可误杀），压测/验证时可临时调低。
+    observer_min_kinds: int = 2
+    observer_min_repeat: int = 3
+    # 轨迹自检：每写满 N 条就 emit 一条「轨迹缓冲=N」（0=关闭）。
+    # 动机（2026-12-12）：观察者/停损一直看不到轨迹，而"缓冲到底有没有写进去"
+    # 在运行时是黑盒 —— 只能靠断点日志证明，不能靠猜。
+    trace_selfcheck_every: int = 6
+    trace_selfcheck_max: int = 3
+    # P0-2 Guard 出口（2026-12-12）
+    guard_block_public_ip: bool = True        # 裸公网 IP 不在授权范围就拦
+    guard_block_sensitive_reads: bool = True  # /proc/*/environ、env、自有 db
+    # M7 工具合并：只裁 lead 的工具面（工人不动）。默认关，先 A/B。
+    lead_tool_compact: bool = False
+    # events 保留策略（审计遗留项）：每题保留最近这么多条，flag/usage 永不删。
+    events_retention_per_project: int = 20000
+    # M10 反驳者：专挑单条战果的证据强度（只挑战、不改状态）。
+    refuter_enabled: bool = True
+    refuter_timeout_sec: int = 20
+    refuter_model: str = ""
+    # 单次观察的硬超时；它跑在回合装配里，不能把回合拖长。
+    observer_timeout_sec: int = 20
+    # 只输出一句话建议；空 = 跟随 critic/默认模型。
+    observer_model: str = ""
+    # 连续命中这么多次才建议"打断"（默认只警告，不打断）。
+    observer_interrupt_after: int = 2
     benchmark_autopilot_second_pass: bool = True
     benchmark_max_attempts: int = 8
+    # 短会话不计入 real attempt；仍需独立的总启动上限，防止秒停→重排死循环。
+    benchmark_max_launch_attempts: int = 12
     benchmark_multiflag_threshold: int = 3
     benchmark_max_multiflag_concurrent: int = 1
     # 只打这些 unique_code（逗号分隔）。空=全量。托管分阶段冒烟用，不写死题号。
@@ -300,6 +459,10 @@ class Settings(BaseSettings):
     scout_ssh_quick: bool = True
     scout_ssh_ports: str = "22,2222"
     scout_budget_sec: int = 40
+    # 独立 Redis 小探针：只打 Scope 允许的 host:6379；PING→最多4次AUTH。
+    scout_redis_quick: bool = True
+    scout_redis_ports: str = "6379"
+    scout_redis_budget_sec: int = 20
     # P86：知识库自动供给——代码按局面（题面技术词 + 开局探测的产品指纹）主动查库，
     # 把命中的战术卡/已知漏洞+本地 PoC **路径**注入回合指令。实测：模型自己调 kb_search
     # 的次数是 0（12 道真实题、含 1panel/TCP pwn/JS 沙箱/反序列化），提示词路线无效。

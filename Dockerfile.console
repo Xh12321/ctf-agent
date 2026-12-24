@@ -63,7 +63,7 @@ RUN set -eux; \
       smbclient libimage-exiftool-perl; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*; \
-    NODE_VER=22.18.0; \
+    NODE_VER=22.23.5; \
     arch="$(uname -m)"; \
     case "$arch" in \
       x86_64|amd64) node_arch=linux-x64 ;; \
@@ -111,7 +111,7 @@ RUN set -eux; \
     python3 -m venv /opt/ctf-agent/venv; \
     /opt/ctf-agent/venv/bin/pip install --upgrade pip; \
     /opt/ctf-agent/venv/bin/pip install --no-cache-dir -r /opt/ctf-agent/backend/requirements.txt; \
-    npm install -g @earendil-works/pi-coding-agent; \
+    npm install -g @earendil-works/pi-coding-agent@1.6.0; \
     npm cache clean --force; \
     rm -rf /root/.npm; \
     mkdir -p /opt/ctf-agent/backend/data/workspaces \

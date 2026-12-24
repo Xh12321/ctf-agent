@@ -2,6 +2,7 @@
 
 全部走本地 mock HTTP 服务器,零外网依赖;P10 增量。
 """
+from backend.ctfagent._testdata import require_deskb, require_kb_writeups, require_vuln_kb, require_wordlists
 import importlib.util
 import json
 import subprocess
@@ -210,6 +211,7 @@ class KitWiringTests(unittest.TestCase):
         self.assertIn("query-smuggle", txt)
 
     def test_cloud_knowledge_reachable(self):
+        require_deskb()
         """2026-11-17: 静态 skill 层下线后，云平面知识必须仍可达。
 
         pentest-kit 仍由生成器动态产出（含「云与身份平面」段）；

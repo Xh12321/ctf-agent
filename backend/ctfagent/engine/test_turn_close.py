@@ -75,8 +75,19 @@ class TrackAgnosticCloseTests(unittest.TestCase):
         self.assertIn("_turn_closed", text)
 
     def test_config_cap_shared(self) -> None:
+        """回合闸 2026-12-10 从 15 分钟收到 7 分钟。
+
+        依据：四局 48 个回合里 3 个正好撞 900s（907/909/907s），每次吃掉首遍
+        20 分钟的 75%。收到 7 分钟后，撞闸时间变成「御主多一次开口机会」，
+        长命令另有 `cmd_long_wall_timeout=360` 兜底。
+        """
         from ..config import settings
-        self.assertEqual(int(settings.turn_must_close_sec), 15 * 60)
+        self.assertEqual(int(settings.turn_must_close_sec), 7 * 60)
+        self.assertEqual(int(settings.cmd_long_wall_timeout), 6 * 60)
+        self.assertLess(
+            int(settings.turn_must_close_sec), int(settings.runtime_hard_stop_sec),
+            "回合闸必须小于首遍预算，否则一个回合就能吃掉整遍",
+        )
 
 
 if __name__ == "__main__":

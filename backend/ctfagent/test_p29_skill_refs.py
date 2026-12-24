@@ -29,6 +29,7 @@
 5. 全套提示词里出现的 `skill xxx` 引用，**每一个都必须是真的**。
 """
 from __future__ import annotations
+from backend.ctfagent._testdata import require_deskb, require_kb_writeups, require_vuln_kb, require_wordlists
 
 import re
 import sys
@@ -98,6 +99,7 @@ def test_hint_says_already_loaded():
 
 def test_hint_points_to_real_deskb_docs():
     """WAF 绕过必须指向真实存在的 deskb 笔记。"""
+    require_deskb()
     hint = kali_kit.KIT_SKILL_HINT
     assert "deskb.py doc" in hint
     assert "WAF编码绕过payload" in hint

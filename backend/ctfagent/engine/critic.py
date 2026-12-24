@@ -221,15 +221,81 @@ def parse_critic_reply(text: str) -> dict:
 
 # 独立停滞信号的阈值（2026-11-19 P27）
 # 这两个信号与"本地是否在忙"无关，专门用来抓「在错误方向上勤奋」。
-DEFERRED_SIGNAL = 6        # 被御主搁置的意图数 ≥ 此值 → 方向可能已经打空
-REPEAT_FAIL_SIGNAL = 3     # 同一 strategy 族的失败次数 ≥ 此值 → 同一假设反复死
+#
+# 2026-12-09：阈值改为**可配置并收紧**（平台实测 pace-24：同族 access_control
+# 连续失败 10 次、deferred 累积 28 条才触发停滞信号；该题 $1.75/553 次调用，
+# 是同批另一题的 2 倍）。
+#   settings.critic_deferred_signal   默认 4（原 6）
+#   settings.critic_repeat_fail_signal 默认 2（原 3）
+#
+# **这两个常量名保留为兼容默认值**：旧代码/旧测试按名字取阈值时仍拿得到
+# 「当前配置的默认值」，而不是被写死的历史值。
+# 实际生效的阈值一律走 settings（可用显式参数覆盖）。
+_LEGACY_DEFERRED_SIGNAL = 6      # 收紧前的历史值：仅作 settings 缺失时的兜底
+_LEGACY_REPEAT_FAIL_SIGNAL = 3   # 收紧前的历史值：仅作 settings 缺失时的兜底
+
+
+def _cfg_int(source: object, attr: str, fallback: int) -> int:
+    """从 settings（或任意对象）读 int 配置项；缺失/非法 → fallback。"""
+    raw = getattr(source, attr, None) if source is not None else None
+    if raw is None:
+        return fallback
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return fallback
+
+
+try:                                    # pragma: no cover - 导入期容错
+    from ..config import settings as _settings
+except Exception:                       # pragma: no cover - 配置不可用时兜底
+    _settings = None
+
+DEFERRED_SIGNAL = _cfg_int(              # 兼容默认：被御主搁置的意图数 ≥ 此值 → 方向可能已打空
+    _settings, "critic_deferred_signal", _LEGACY_DEFERRED_SIGNAL)
+REPEAT_FAIL_SIGNAL = _cfg_int(           # 兼容默认：同一 strategy 族失败次数 ≥ 此值 → 同一假设反复死
+    _settings, "critic_repeat_fail_signal", _LEGACY_REPEAT_FAIL_SIGNAL)
+
+
+def _live_settings():
+    """每次实时取 settings —— 测试/运行时替换 config.settings 也能立刻生效。"""
+    try:
+        from .. import config as _cfg
+        return getattr(_cfg, "settings", None) or _settings
+    except Exception:
+        return _settings
+
+
+def _signal_thresholds(
+    *,
+    deferred_threshold: int | None = None,
+    repeat_threshold: int | None = None,
+) -> tuple[int, int]:
+    """取生效阈值：显式参数 > settings > 兼容常量。
+
+    显式参数传 ``None`` 表示"没指定"，走 settings（每轮实时读，配置改了立刻生效）；
+    settings 缺失/非法时回落到模块常量（保证旧调用方永远拿得到整数阈值）。
+    """
+    live = _live_settings()
+
+    def _pick(explicit: int | None, attr: str, fallback: int) -> int:
+        if explicit is not None:
+            try:
+                return int(explicit)
+            except (TypeError, ValueError):
+                return fallback
+        return _cfg_int(live, attr, fallback)
+
+    dth = _pick(deferred_threshold, "critic_deferred_signal", DEFERRED_SIGNAL)
+    rth = _pick(repeat_threshold, "critic_repeat_fail_signal", REPEAT_FAIL_SIGNAL)
+    return dth, rth
 
 
 def direction_stall_signals(
     intents: list[dict] | None,
     *,
-    deferred_threshold: int = DEFERRED_SIGNAL,
-    repeat_threshold: int = REPEAT_FAIL_SIGNAL,
+    deferred_threshold: int | None = None,
+    repeat_threshold: int | None = None,
 ) -> dict:
     """从意图表算「方向性停滞」信号（与本地忙不忙无关）。
 
@@ -252,7 +318,7 @@ def direction_stall_signals(
     "stalled": bool, "why": "..."}`。
     """
     out = {"deferred": 0, "repeat_fail": "", "max_repeat": 0,
-           "stalled": False, "why": ""}
+           "stalled": False, "why": "", "family_fails": {}}
     rows = [i for i in (intents or []) if isinstance(i, dict)]
     if not rows:
         return out
@@ -275,27 +341,240 @@ def direction_stall_signals(
         if tactic:
             fam[tactic] = fam.get(tactic, 0) + 1
     out["deferred"] = deferred
+    out["family_fails"] = dict(fam)
     if fam:
         top, cnt = max(fam.items(), key=lambda kv: kv[1])
         out["repeat_fail"] = top
         out["max_repeat"] = cnt
     reasons = []
-    try:
-        dth = int(deferred_threshold or 0)
-    except (TypeError, ValueError):
-        dth = 0
-    try:
-        rth = int(repeat_threshold or 0)
-    except (TypeError, ValueError):
-        rth = 0
+    dth, rth = _signal_thresholds(
+        deferred_threshold=deferred_threshold,
+        repeat_threshold=repeat_threshold,
+    )
     if dth > 0 and deferred >= dth:
         reasons.append(f"deferred {deferred} 条（≥{dth}）")
     if rth > 0 and out["max_repeat"] >= rth:
         reasons.append(f"战术族 `{out['repeat_fail']}` 已失败 {out['max_repeat']} 次（≥{rth}）")
     out["stalled"] = bool(reasons)
     out["why"] = "；".join(reasons)
+    out["deferred_threshold"] = dth
+    out["repeat_threshold"] = rth
     return out
 
+
+
+# ---------------------------------------------------------------------------
+# 战术族耗尽（2026-12-09）：把「同族反复失败」变成**持久约束**而不是一段 steer
+# ---------------------------------------------------------------------------
+#
+# 平台实测 pace-24：同一 strategy 族（access_control）连续失败 10 次、
+# deferred 累积 28 条才触发停滞信号；Critic 被请了，但结论只是一段 steer 文本
+# （Critic 的 steer 是**一次性**注入，下一回合就清零），模型于是回到同族重试。
+# 该题成本 $1.75/553 次调用 —— 是同批另一题的 2 倍，全是重复试错买来的。
+#
+# 修法：**族耗尽必须可持久化并真正约束后续**。
+#   1. 判定：某族 repeat_fail 达阈值（settings.critic_repeat_fail_signal，默认 2）
+#      → 记入项目级「已耗尽战术族」集合；
+#   2. 落点：项目 config 的 `exhausted_families` = {族名: 失败次数}（随项目持久化）；
+#   3. 注入：**每回合**的回合指令里无条件拼一条硬约束文本（不是一次性注入），
+#      列出已耗尽族 + 失败次数 + 「禁止再作为主线，必须换族或换角度」；
+#   4. 模型无视约束再次同族 → 措辞升级为「禁止」并列出全部已耗尽族；
+#   5. 耗尽时 emit 一条含族名与失败次数的 log，便于观测。
+
+# 项目 config 里存「已耗尽战术族」的键
+EXHAUSTED_FAMILIES_KEY = "exhausted_families"
+# 项目 config 里存「无视约束又被尝试」的计数键（用于措辞升级）
+EXHAUSTED_VIOLATIONS_KEY = "exhausted_family_violations"
+
+
+def normalize_family(name: object) -> str:
+    """战术族名归一：小写 + 去空白（`src::Access_Control` → `access_control`）。"""
+    raw = str(name or "").strip()
+    if not raw:
+        return ""
+    if "::" in raw:
+        raw = raw.rsplit("::", 1)[-1]
+    return raw.strip().lower()
+
+
+def families_to_exhaust(
+    intents: list[dict] | None,
+    *,
+    repeat_threshold: int | None = None,
+) -> dict[str, int]:
+    """从意图表里挑出「已耗尽」的战术族 → {族名: 失败次数}。
+
+    只有**同族失败次数达阈值**的族才进集合；普通族（未达阈值）绝不误伤。
+    阈值默认走 settings（`critic_repeat_fail_signal`，默认 2）。
+    """
+    out: dict[str, int] = {}
+    rows = [i for i in (intents or []) if isinstance(i, dict)]
+    if not rows:
+        return out
+    fam: dict[str, int] = {}
+    for it in rows:
+        status = str(it.get("status") or "").lower()
+        failed = status in ("disproved", "failed", "abandoned", "closed") or bool(
+            str(it.get("failure_fingerprint") or "").strip()
+        )
+        if not failed:
+            continue
+        tactic = normalize_family(it.get("strategy_key") or "")
+        if tactic:
+            fam[tactic] = fam.get(tactic, 0) + 1
+    if not fam:
+        return out
+    _, rth = _signal_thresholds(repeat_threshold=repeat_threshold)
+    if rth <= 0:
+        return out
+    # 绝对次数下限：失败次数太少的族即使"相对阈值"到了也不判死。
+    # 2026-12-09 实测：阈值 2 时 fingerprint/protocol_model/content_enum 这类
+    # 正常探索阶段的族被全部判死，模型被禁止走正确路线 → 零得分。
+    # "同一假设反复死"必须是**多次**同族失败（≥4 次）才成立。
+    floor = max(4, int(rth))
+    for name, cnt in fam.items():
+        if cnt >= floor:
+            out[name] = cnt
+    return out
+
+
+def family_fail_counts(intents: list[dict] | None) -> dict[str, int]:
+    """统计各战术族的失败次数 {族: n}（无视约束度量的基准）。
+
+    口径与 `direction_stall_signals` 一致：只算「失败过」的意图
+    （disproved/failed/abandoned/closed 或带失败指纹的）。
+    """
+    out: dict[str, int] = {}
+    for it in (intents or []):
+        if not isinstance(it, dict):
+            continue
+        status = str(it.get("status") or "").lower()
+        failed = status in ("disproved", "failed", "abandoned", "closed") or bool(
+            str(it.get("failure_fingerprint") or "").strip()
+        )
+        if not failed:
+            continue
+        tactic = normalize_family(it.get("strategy_key") or "")
+        if tactic:
+            out[tactic] = out.get(tactic, 0) + 1
+    return out
+
+
+def merge_exhausted_families(
+    current: dict | None,
+    new: dict | None,
+) -> dict[str, int]:
+    """合并两个「已耗尽族」集合：取同名较大的失败次数（幂等）。"""
+    out: dict[str, int] = {}
+    for src in (current or {}, new or {}):
+        if not isinstance(src, dict):
+            continue
+        for k, v in src.items():
+            name = normalize_family(k)
+            if not name:
+                continue
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                n = 0
+            if n <= 0:
+                n = 1
+            if n > out.get(name, 0):
+                out[name] = n
+    return out
+
+
+def merge_violation_counts(
+    current: dict | None,
+    new: dict | None,
+) -> dict[str, int]:
+    """合并「无视约束又被尝试」的计数：取同名较大值（幂等）。"""
+    out: dict[str, int] = {}
+    for src_ in (current or {}, new or {}):
+        if not isinstance(src_, dict):
+            continue
+        for k, v in src_.items():
+            name = normalize_family(k)
+            if not name:
+                continue
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                n = 0
+            if n > out.get(name, 0):
+                out[name] = n
+    return out
+
+
+def exhausted_family_note(
+    exhausted: dict | None,
+    *,
+    violations: dict | None = None,
+) -> str:
+    """渲染「已耗尽战术族」硬约束文本（空集合 → 空串）。
+
+    这是**每回合常驻**的硬约束（与 Critic 的一次性 steer 不同）：
+    族耗尽必须持续压制，直到项目重开。
+
+    `violations` = {族名: 被无视约束后又尝试的次数}。
+    某族被再次尝试 ≥2 次 → 措辞升级为「禁止」并列出**全部**已耗尽族；
+    第一次无视 → 仍列清单，但点名"无视约束后已再次尝试 N 次"。
+    """
+    items: list[tuple[str, int]] = []
+    for k, v in (exhausted or {}).items():
+        name = normalize_family(k)
+        if not name:
+            continue
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            n = 0
+        items.append((name, max(n, 1)))
+    if not items:
+        return ""
+    items.sort(key=lambda kv: (-kv[1], kv[0]))
+    vio: dict[str, int] = {}
+    for k, v in (violations or {}).items():
+        name = normalize_family(k)
+        if not name:
+            continue
+        try:
+            vio[name] = int(v or 0)
+        except (TypeError, ValueError):
+            vio[name] = 0
+    escalated = any(v >= 2 for v in vio.values())
+    lines: list[str] = []
+    if escalated:
+        lines.append("## 【已耗尽战术族 · 硬约束（禁止）】")
+        lines.append(
+            "以下战术族已连续失败并被判定为**耗尽**，且已被无视约束后再犯；"
+            "本轮及后续轮次**禁止**再作为主线："
+        )
+    else:
+        lines.append("## 【已耗尽战术族 · 硬约束】")
+        lines.append(
+            "以下战术族已连续失败并被判定为**耗尽**，禁止再作为主线，必须换族或换角度："
+        )
+    for name, n in items:
+        cnt = vio.get(name, 0)
+        tail = f"（无视约束后已再次尝试 {cnt} 次）" if cnt >= 1 else ""
+        lines.append(f"- {name}：已连续失败 {n} 次{tail}")
+    if escalated:
+        lines.append(
+            "**执行要求：不得再把上述战术族当作本轮主线**"
+            "（换族、换角度、换观测通道都可以）；"
+            "继续在已耗尽族上重试视为无效动作。"
+        )
+    else:
+        lines.append(
+            "**执行要求：不得再把上述战术族当作本轮主线**，必须换族或换角度"
+            "（换观测通道 / 换判定入口同样算换角度）。"
+        )
+    return "\n".join(lines) + "\n"
+
+def family_from_strategy_key(strategy_key: object) -> str:
+    """意图的 strategy_key → 战术族名（与 direction_stall_signals 同口径）。"""
+    return normalize_family(strategy_key)
 
 def critic_due(
     *,
@@ -306,6 +585,8 @@ def critic_due(
     already_ran: int = 0,
     deferred: int = 0,
     max_repeat_fail: int = 0,
+    deferred_threshold: int | None = None,
+    repeat_threshold: int | None = None,
 ) -> bool:
     """是否该请 Critic 介入。
 
@@ -353,9 +634,13 @@ def critic_due(
         rf = int(max_repeat_fail or 0)
     except (TypeError, ValueError):
         rf = 0
-    if DEFERRED_SIGNAL > 0 and df >= DEFERRED_SIGNAL:
+    dth, rth = _signal_thresholds(
+        deferred_threshold=deferred_threshold,
+        repeat_threshold=repeat_threshold,
+    )
+    if dth > 0 and df >= dth:
         return True
-    if REPEAT_FAIL_SIGNAL > 0 and rf >= REPEAT_FAIL_SIGNAL:
+    if rth > 0 and rf >= rth:
         return True
     return False
 
@@ -398,6 +683,161 @@ async def consult_critic(
     if not blob:
         return {"verdict": "on_track", "repeated": [], "unexplored": [], "reason": "", "steer": ""}
     return parse_critic_reply(blob)
+
+
+class CriticBackground:
+    """Critic 的后台单在飞调用，语义对齐 loop 的 SupervisorBackground。
+
+    回合末只 schedule，不在 worker 上等待 LLM；下一回合用 consume 非阻塞收割。
+    同回合去重，旧调用在飞时绝不重复查询。等待期间若出现凭证、漏洞、立足点、
+    flag 等关键新事实，则设置 review_pending；旧结果消费后可强制复核一次，
+    仍受 loop 的每场最多两次限制。
+    """
+
+    def __init__(self, project_id: str, rid: str):
+        self.project_id = project_id
+        self.rid = rid
+        self._task: asyncio.Task | None = None
+        self._task_turn = 0
+        self._task_facts: tuple | None = None
+        self._last_facts: tuple | None = None
+        self._scheduled_turns: set[int] = set()
+        self._review_pending = False
+
+    @staticmethod
+    def _critical_facts(graph: dict | None, flags: int) -> tuple:
+        keys: list[str] = []
+        for node in (graph or {}).get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            if str(node.get("type") or "").lower() not in {
+                "credential", "vuln", "foothold", "goal", "flag",
+            }:
+                continue
+            key = str(node.get("key") or node.get("id") or node.get("title") or "")
+            if key:
+                keys.append(key)
+        findings: list[str] = []
+        for finding in (graph or {}).get("findings") or []:
+            if not isinstance(finding, dict):
+                continue
+            if str(finding.get("verification_status") or "").lower() not in {"verified", "flaky"}:
+                continue
+            findings.append(str(finding.get("id") or finding.get("key") or finding.get("title") or ""))
+        try:
+            nflags = int(flags or 0)
+        except (TypeError, ValueError):
+            nflags = 0
+        return nflags, tuple(sorted(set(keys))), tuple(sorted(set(findings)))
+
+    @property
+    def in_flight(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    @property
+    def ready(self) -> bool:
+        return self._task is not None and self._task.done()
+
+    @property
+    def has_pending(self) -> bool:
+        """在飞或已完成但尚未消费；两种状态都不能再拉一个重复调用。"""
+        return self._task is not None
+
+    @property
+    def review_pending(self) -> bool:
+        return self._review_pending
+
+    def schedule(
+        self, *, turn: int, prompt: str, graph: dict | None = None,
+        flags: int = 0, timeout: float | None = None,
+    ) -> bool:
+        """仅入队并立即返回；返回值表示是否真正启动了新 LLM 调用。"""
+        turn = int(turn or 0)
+        facts = self._critical_facts(graph, flags)
+        changed = self._last_facts is not None and facts != self._last_facts
+        self._last_facts = facts
+        if changed and self._task is not None and (
+            self.in_flight or self._task_facts != facts
+        ):
+            self._review_pending = True
+        if turn in self._scheduled_turns:
+            return False
+        self._scheduled_turns.add(turn)
+        if self._task is not None:
+            return False
+        # review_pending 的强制语义由 loop 在 critic_due 闸口处理；到这里即获准启动。
+        self._review_pending = False
+        self._task_turn = turn
+        self._task_facts = facts
+        self._task = asyncio.create_task(
+            self._run(prompt=prompt, timeout=timeout),
+            name=f"critic:{self.rid}:turn-{turn}",
+        )
+        return True
+
+    async def _run(self, *, prompt: str, timeout: float | None = None) -> dict | None:
+        from ..config import settings
+        try:
+            wait = float(
+                timeout if timeout is not None
+                else getattr(settings, "critic_timeout_sec", 90) or 90
+            )
+        except (TypeError, ValueError):
+            wait = 90.0
+        try:
+            # 即使替身/transport 忽略自己的 timeout，后台任务也必须有总上限。
+            result = await asyncio.wait_for(
+                globals()["consult_critic"](prompt, project_id=self.project_id),
+                timeout=max(0.01, wait),
+            )
+            return result if isinstance(result, dict) else None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            try:
+                from ..events import emit
+                await asyncio.wait_for(emit(
+                    self.project_id, "log",
+                    {"level": "warn", "message": (
+                        f"Critic 后台复核失败（不影响主循环）：{type(exc).__name__}: {exc}"
+                    )[:500]},
+                    run_id=self.rid,
+                ), timeout=1.0)
+            except (asyncio.CancelledError, Exception):
+                pass
+            return None
+
+    def consume(self) -> dict | None:
+        """下一回合非阻塞收割；每个结果只返回一次，on_track 空意见不注入。"""
+        task = self._task
+        if task is None or not task.done():
+            return None
+        self._task = None
+        try:
+            result = task.result()
+        except (asyncio.CancelledError, Exception):
+            return None
+        if not isinstance(result, dict):
+            return None
+        if result.get("verdict") == "on_track" and not result.get("steer"):
+            return None
+        return result
+
+    async def cancel(self) -> None:
+        task = self._task
+        self._task = None
+        self._review_pending = False
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        # 不等无视取消的协程；与 supervisor 一样，最多留 1 秒清理窗口。
+        await asyncio.wait({task}, timeout=1.0)
+        if task.done():
+            try:
+                task.exception()
+            except (asyncio.CancelledError, Exception):
+                pass
 
 
 def critic_steer_block(critic: dict | None) -> str:

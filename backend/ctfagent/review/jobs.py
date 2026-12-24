@@ -11,8 +11,14 @@ from ..i18n.strings import msg
 
 _JOBS: dict[str, dict[str, Any]] = {}
 _ACTIVE: dict[tuple[str, str, str], str] = {}
+# session 的自动复核循环遇 DB 读取失败时，原本的局部 attempts 可能记不到数。
+# 这里按本次进程再记一道硬上限，保证异常也不会形成无界 create_task 循环。
+_AUTO_ATTEMPTS: dict[tuple[str, str, str], int] = {}
 _IDLE_LOCKS: dict[str, asyncio.Lock] = {}
 _JOBS_LOCK = asyncio.Lock()
+
+REVIEW_JOB_TIMEOUT_SEC = 15 * 60
+REVIEW_PAGE_TIMEOUT_SEC = 10 * 60
 
 
 class ReviewBusy(Exception):
@@ -155,11 +161,103 @@ def reviewing_modes(pid: str, fid: str) -> set[str]:
     return modes
 
 
+def _done_modes(pid: str, fid: str) -> set[str]:
+    done: set[str] = set()
+    for job in _JOBS.values():
+        if str(job.get("project_id") or "") != pid or str(job.get("finding_id") or "") != fid:
+            continue
+        if job.get("status") != "done":
+            continue
+        mode = str(job.get("mode") or "")
+        if mode == "both":
+            done.update(("secondary", "rating"))
+        elif mode in ("secondary", "rating"):
+            done.add(mode)
+    return done
+
+
+def _already_done(pid: str, fid: str, mode: str) -> bool:
+    done = _done_modes(pid, fid)
+    if mode == "both":
+        return {"secondary", "rating"}.issubset(done)
+    return mode in done
+
+
+def _auto_attempt_open(pid: str, fid: str, mode: str) -> bool:
+    key = (pid, fid, mode)
+    return int(_AUTO_ATTEMPTS.get(key, 0) or 0) < REVIEW_ATTEMPT_CAP
+
+
+def _note_auto_claim(pid: str, fid: str, mode: str) -> None:
+    key = (pid, fid, mode)
+    _AUTO_ATTEMPTS[key] = int(_AUTO_ATTEMPTS.get(key, 0) or 0) + 1
+
+
+def _live_goal_reached(agent: Any) -> bool:
+    """只用 live agent 已有快照做同步判断；不在 claim 里查库或等待 I/O。"""
+    ctx = getattr(agent, "ctx", None)
+    if bool(getattr(ctx, "goal_reached", False)):
+        return True
+    project = getattr(ctx, "project", None) or getattr(agent, "project", None) or {}
+    cfg = project.get("config") or {} if isinstance(project, dict) else {}
+    if not isinstance(cfg, dict):
+        return False
+    objective = getattr(agent, "objective", None) or cfg.get("objective") or cfg.get("track")
+    try:
+        from ..objective import ctf_full_score, objective_allows_flag
+        if not objective_allows_flag(objective):
+            return False
+        benchmark = cfg.get("benchmark") if isinstance(cfg.get("benchmark"), dict) else {}
+        got = benchmark.get("correct_flag_count")
+        if got is None:
+            got = getattr(ctx, "flags_correct", 0)
+        needed = cfg.get("flag_count") or getattr(ctx, "flags_needed", 1)
+        return bool(ctf_full_score(flags_correct=int(got or 0), flag_count=needed))
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def defer_heavy_review(pid: str) -> bool:
+    """活猎未收口时，NVD/CVSS 与完整漏洞页都让位给继续利用。"""
+    try:
+        live = live_hunt_agent(str(pid or ""))
+        return live is not None and not _live_goal_reached(live)
+    except Exception:
+        # 状态快照异常不能拖垮主猎或永久禁用最终撰稿；退回既有行为。
+        return False
+
+
+def _install_report_gate() -> None:
+    """挡住 tools/session 的两条既有撰稿入口；实现仍只落在 jobs。
+
+    返回未改写的 finding 表示本次跳过，调用方不会当失败，也不会再重试刷屏。
+    停猎 drain 或通关后 gate 自动放开，最终报告导出仍读同一组 DB 字段。
+    """
+    from ..report import pi_finding_page as pages
+
+    if getattr(pages, "_review_defer_gate_installed", False):
+        return
+    original = pages.ensure_pi_page
+
+    async def gated(project_id: str, finding: dict, *, project: dict | None = None) -> dict:
+        if defer_heavy_review(project_id):
+            return dict(finding or {})
+        return await original(project_id, finding, project=project)
+
+    pages._review_defer_gate_installed = True
+    pages.ensure_pi_page = gated
+
+
 def claim(pid: str, fid: str, mode: str, *, source: str = "manual") -> dict[str, Any]:
     mode = str(mode or "").strip().lower()
     if mode not in ("secondary", "rating", "both"):
         raise ValueError("mode")
-    if _busy_for(pid, fid, mode):
+    if _busy_for(pid, fid, mode) or _already_done(pid, fid, mode):
+        raise ReviewBusy()
+    if mode in ("rating", "both") and defer_heavy_review(pid):
+        # pending 保留在 DB，通关/停猎后的 drain 会接手；自动任务不消耗失败次数。
+        raise ReviewBusy()
+    if source == "auto" and not _auto_attempt_open(pid, fid, mode):
         raise ReviewBusy()
     jid = uuid.uuid4().hex[:16]
     job = {
@@ -178,6 +276,8 @@ def claim(pid: str, fid: str, mode: str, *, source: str = "manual") -> dict[str,
     }
     _JOBS[jid] = job
     _ACTIVE[(pid, fid, mode)] = jid
+    if source == "auto":
+        _note_auto_claim(pid, fid, mode)
     return dict(job)
 
 
@@ -248,17 +348,30 @@ async def _run_idle(project: dict, finding: dict, mode: str, job_id: str = "") -
             pass
 
 
+def _job_timeout() -> float:
+    try:
+        from ..config import settings
+        configured = float(getattr(settings, "review_job_timeout_sec", 0) or 0)
+    except Exception:
+        configured = 0.0
+    return max(0.001, configured or float(REVIEW_JOB_TIMEOUT_SEC))
+
+
 async def _execute(job_id: str, project: dict, finding: dict, mode: str) -> None:
     pid = str(project.get("id") or "")
     try:
         live = live_hunt_agent(pid)
-        if live is not None:
-            await _run_on_live(live, finding, mode, job_id)
-        else:
-            await _run_idle(project, finding, mode, job_id)
+        run = (
+            _run_on_live(live, finding, mode, job_id)
+            if live is not None else _run_idle(project, finding, mode, job_id)
+        )
+        await asyncio.wait_for(run, timeout=_job_timeout())
         release(job_id, status="done")
+    except asyncio.CancelledError:
+        release(job_id, status="error", error="cancelled")
+        raise
     except Exception as e:
-        release(job_id, status="error", error=str(e)[:240])
+        release(job_id, status="error", error=(str(e)[:240] or type(e).__name__))
 
 
 _DRAINING: set[str] = set()
@@ -395,10 +508,15 @@ async def _drain(project: dict) -> None:
                 one["_review_mode"] = mode
                 one["_job_id"] = job["id"]
                 try:
-                    await _run_idle(project, one, mode, job["id"])
+                    await asyncio.wait_for(
+                        _run_idle(project, one, mode, job["id"]), timeout=_job_timeout(),
+                    )
                     release(job["id"], status="done")
+                except asyncio.CancelledError:
+                    release(job["id"], status="error", error="cancelled")
+                    raise
                 except Exception as e:
-                    release(job["id"], status="error", error=str(e)[:240])
+                    release(job["id"], status="error", error=(str(e)[:240] or type(e).__name__))
                 still = []
                 try:
                     still = await findings_pending_review(pid)
@@ -417,6 +535,24 @@ async def _drain(project: dict) -> None:
                         print(f"[review] {pid} {fid} {mode} 已试 {n} 次仍未写回，先验下一条")
     finally:
         _DRAINING.discard(pid)
+        # 五段完整报告同样后置；即使 rating 已 done，也不能漏掉最后的页面补写。
+        try:
+            from ..engine.scheduler import manager
+            shutting_down = bool(getattr(manager, "shutting_down", False))
+        except Exception:
+            shutting_down = True
+        if not shutting_down and live_hunt_agent(pid) is None:
+            try:
+                from ..report.pi_finding_page import fill_missing_pi_pages
+                await asyncio.wait_for(
+                    fill_missing_pi_pages(pid, project=project),
+                    timeout=float(REVIEW_PAGE_TIMEOUT_SEC),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # 撰稿失败只影响这次补写；最终导出仍可回退到 evidence/rating 字段。
+                pass
 
 
 async def resume_pending_reviews() -> None:
@@ -502,3 +638,7 @@ def start_manual(project: dict, finding: dict, mode: str) -> dict[str, Any]:
         release(job["id"], status="error", error="no event loop")
         raise
     return snapshot(job["id"]) or job
+
+
+# main 启动时即安装，保证首次 report_finding 的同步撰稿也受后置策略约束。
+_install_report_gate()

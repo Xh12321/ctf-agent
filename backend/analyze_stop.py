@@ -8,9 +8,12 @@ c.row_factory = sqlite3.Row
 q = lambda s, a=(): c.execute(s, a).fetchall()
 nm = {r["id"]: r["name"] for r in q("select id,name from projects")}
 
-zero = [r["project_id"] for r in q(
-    "select project_id from runs where goal_reached=0 group by project_id")]
-print(f"0-flag 题（goal_reached=0）{len(zero)} 个")
+zero = [r["project_id"] for r in q("""
+    select p.id as project_id from projects p
+    where exists(select 1 from runs r where r.project_id=p.id)
+      and not exists(select 1 from flags f where f.project_id=p.id and f.correct=1)
+""")]
+print(f"0-flag 题（无任何平台已接受 flag）{len(zero)} 个")
 
 print()
 print("=" * 80)

@@ -1,5 +1,6 @@
 """P69 kb_search 工具回归。"""
 from __future__ import annotations
+from backend.ctfagent._testdata import require_deskb, require_kb_writeups, require_vuln_kb, require_wordlists
 
 import sys
 from pathlib import Path
@@ -9,6 +10,7 @@ sys.path.insert(0, str(REPO))
 
 
 def test_kb_search_hits():
+    require_kb_writeups()
     from backend.ctfagent.kb import kb_search
 
     r = kb_search("ssti 模板注入", limit=3)

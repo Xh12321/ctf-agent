@@ -109,7 +109,6 @@ def main(argv: list[str]) -> int:
         if r["type"] == "tool_result" and "cached_http" in s:
             cached[pid] += 1
         for k, rx in ((k, v) for k, v in WASTE.items()):
-            import re
             if re.search(rx, s, re.I):
                 waste[pid][k] += 1
         if r["type"] == "tool" and "interactive_session" in s:

@@ -108,6 +108,10 @@ def _wire(monkeypatch, alive_ports: set[int], calls: dict):
     monkeypatch.setattr(L, "build_scope", lambda p: SimpleNamespace(targets=["10.0.179.139"]))
     monkeypatch.setattr(L, "_apply_bound_project", lambda *a, **k: None)
     monkeypatch.setattr(bmk_mod, "revive_challenge", _revive)
+    # 通道探针要隔离：这些用例断言的是「重绑决策」，不该依赖真实网络。
+    async def _path_ok(timeout: float = 3.0):
+        return True
+    monkeypatch.setattr(bmk_mod, "vpn_path_ok", _path_ok)
     monkeypatch.setattr(bmk_mod, "probe_environment", _probe_env)
     calls["probes"] = probes
 

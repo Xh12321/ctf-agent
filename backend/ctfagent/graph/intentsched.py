@@ -25,11 +25,12 @@ PentestGPT 的核心结构是 Pentesting Task Tree：任务树节点带状态，
 from __future__ import annotations
 
 import re
-from typing import Any
+
+from ..host_triage import intent_hosts, triage_hosts
 
 # 战术族（按描述关键词粗分；strategy_key 长于 120 字符时会被哈希，不能依赖它）
 _TACTIC_FAMILIES: list[tuple[str, re.Pattern]] = [
-    ("scan", re.compile(r"全端口|端口扫描|目录扫描|子域枚举|爆破|字典|fuzz|暴力", re.I)),
+    ("scan", re.compile(r"全端口|端口扫描|目录(?:扫描|枚举)|子域枚举|爆破|字典|fuzz|暴力", re.I)),
     ("inject", re.compile(r"注入|sqli|sqlmap|命令注入|模板|ssti|ldap注入|xpath", re.I)),
     ("file", re.compile(r"文件读取|任意文件|下载|上传|包含|include|path\s*traversal|目录穿越", re.I)),
     ("deser", re.compile(r"反序列化|pickle|unserialize|objectinputstream|yaml\.load", re.I)),
@@ -45,7 +46,7 @@ _SRC_RISK = (
     (re.compile(r"\b(vuln|foothold|credential|danger):", re.I), 1.0, "已确认漏洞/立足点/凭据"),
     (re.compile(r"\b(service|svc):", re.I), 0.6, "开放服务"),
 )
-_COST_RE = re.compile(r"全端口|目录扫描|爆破|字典|fuzz|暴力|大范围|1-65535", re.I)
+_COST_RE = re.compile(r"全端口|目录(?:扫描|枚举)|爆破|字典|fuzz|暴力|大范围|1-65535", re.I)
 _HIGH_COST = 0.0
 _LOW_COST = 1.0
 
@@ -126,9 +127,18 @@ def score_intent(
 
 def rank_intents(
     intents: list[dict], *, all_intents: list[dict] | None = None, now: float = 0.0,
+    graph: dict | None = None,
 ) -> list[dict]:
-    """按调度分排序，并把 `_blocked` 的排到最后（不丢，供 prompt 显示计数）。"""
+    """按调度分排序，并把 `_blocked` 的排到最后（不丢，供 prompt 显示计数）。
+
+    多主机图只额外施加 [-0.06, +0.12] 的小幅价值偏置；scope、依赖、
+    既有调度分与同族否证仍由原逻辑决定，单主机/无图完全保持旧行为。
+    """
     pool = all_intents if all_intents is not None else intents
+    triages = triage_hosts(graph) if isinstance(graph, dict) else []
+    if len(triages) < 2:
+        triages = []
+    triage_by_host = {str(t["host"]): t for t in triages}
     stats = tactic_stats(pool)
     disproved_by_family: dict[str, int] = {}
     for it in pool or []:
@@ -140,6 +150,17 @@ def rank_intents(
         score, why = score_intent(
             it, stats=stats, disproved_by_family=disproved_by_family, now=now or 0.0)
         row = dict(it)
+        host_bias = 0.0
+        hosts = intent_hosts(it, graph, triages=triages) if triages else []
+        if hosts:
+            values = [float(triage_by_host[h]["score"]) for h in hosts if h in triage_by_host]
+            if values:
+                value = sum(values) / len(values)
+                host_bias = max(-0.06, min(0.12, (value - 50.0) * 0.003))
+                score = round(score + host_bias, 3)
+                why += f" · 主机价值={value:.1f}(bias {host_bias:+.3f})"
+                row["_host_value_hosts"] = list(hosts)
+                row["_host_value_bias"] = round(host_bias, 3)
         row["_score"] = score
         row["_why"] = why
         ranked.append(row)

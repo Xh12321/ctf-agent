@@ -13,7 +13,7 @@ def q(sql, args=()):
 
 
 print("=" * 78)
-print("① 每题耗时 / 回合数（有 run 记录的子题）")
+print("① 每题累计耗时 / 回合数（所有 run 求和）")
 print("=" * 78)
 rows = q("""
 select p.id, p.name, p.parent_id, r.turns, r.started_at, r.ended_at, r.status
@@ -26,7 +26,12 @@ for r in rows:
     if d <= 0:
         continue
     per.setdefault(r["id"], []).append((d, int(r["turns"] or 0), r["status"]))
-per = {k: max(v) for k, v in per.items()}   # 一题多次 run 取最长那次
+# 重试/让槽都消耗真实时间，不能只取最长 run 而隐去其它尝试的成本。
+# 状态仅用于展示，取最长 run 的状态；时长与回合始终累计所有 run。
+per = {
+    k: (sum(x[0] for x in v), sum(x[1] for x in v), max(v)[2])
+    for k, v in per.items()
+}
 durs = [v[0] for v in per.values()]
 turns = [v[1] for v in per.values()]
 if durs:

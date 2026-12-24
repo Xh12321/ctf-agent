@@ -10,6 +10,7 @@ from collections.abc import MutableMapping
 from urllib.parse import urlparse, urlunparse
 
 GATEWAY_SUFFIX = ".tsecbench.gw"
+HOSTED_DEEPSEEK_URL = "http://api.deepseek.com.tsecbench.gw/v1"
 
 # 平台《大模型 API 白名单》主机。通配 *.maas.aliyuncs.com 另判。
 _EXACT_HOSTS = frozenset({
@@ -89,6 +90,20 @@ def rewrite_llm_url_for_gateway(url: str) -> str:
     port = f":{u.port}" if u.port else ""
     netloc = f"{auth}{new_host}{port}"
     return urlunparse(("http", netloc, u.path, u.params, u.query, u.fragment))
+
+
+def validate_hosted_gateway_url(url: str) -> str:
+    """托管模型出口只接受平台指定的 DeepSeek HTTP 网关。"""
+    u = urlparse(str(url or "").strip())
+    if (
+        u.scheme.lower() != "http"
+        or (u.hostname or "").lower().rstrip(".") != "api.deepseek.com.tsecbench.gw"
+        or u.username or u.password or u.query or u.fragment
+        or u.path.rstrip("/") != "/v1"
+        or u.port is not None
+    ):
+        raise ValueError(f"托管模型地址必须是 {HOSTED_DEEPSEEK_URL}")
+    return HOSTED_DEEPSEEK_URL
 
 
 def _should_rewrite_key(key: str) -> bool:
