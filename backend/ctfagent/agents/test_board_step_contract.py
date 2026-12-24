@@ -355,3 +355,64 @@ def test_delegate_supersedes_and_challenge_hint(tmp_path, monkeypatch):
     assert "已作废旧结论" in text
     assert "连续" in text and "没有新事实" in text
     assert board.stats(ws)["superseded"] == 1
+
+
+# ---------------------------------------------------------------- 串联：派工 → 工人收尾 → 下一回合
+
+
+def test_worker_projection_hides_challenger(tmp_path, monkeypatch):
+    """挑战者段落是 lead 专属指令，不能发给工人（工人调不了 delegate）。"""
+    from backend.ctfagent.config import settings
+
+    monkeypatch.setattr(settings, "board_challenge_after", 2, raising=False)
+    ws = str(tmp_path)
+    for i in range(2):
+        step = board.new_step(ws, role="web-exploit", goal=f"试 payload {i}")
+        board.record_result(ws, step, kind="deadend", text="waf 拦")
+    assert "挑战者" in board.project(ws)
+    assert "挑战者" not in board.project(ws, include_challenge=False)
+
+
+def test_delegate_then_worker_report_closes_the_loop(tmp_path, monkeypatch):
+    """一条完整链路：lead 派工 → 工人产出证据 + FACT → 下一回合投影与去重都生效。"""
+    async def fake_emit(*_a, **_kw):
+        return {}
+
+    monkeypatch.setattr(tools_mod, "emit", fake_emit)
+    ws = str(tmp_path)
+    ctx = _ctx(tmp_path)
+    delegate = _delegate(ctx)
+    result = asyncio.run(delegate({
+        "role": "web-exploit", "task": "在 upload.php 试 .phar 上传到 /uploads",
+        "coverage_key": "upload.php|phar",
+        "expected_observable": "/uploads/shell.phar 返回 200 且能执行 id",
+    }))
+    assert not result.get("is_error")
+    item = ctx.delegated_tasks[0]
+
+    # 工人真跑过：留下证据文件 + 一行 FACT
+    (tmp_path / "loot").mkdir()
+    (tmp_path / "loot" / "phar.txt").write_text(
+        "GET /uploads/shell.phar -> 200\nuid=33(www-data) gid=33(www-data)\n",
+        encoding="utf-8")
+    agent = object.__new__(ProjectAgent)
+    agent.workspace_dir = ws
+    agent._note_board_result(item, {
+        "text": "上传 .phar 成功，/uploads/shell.phar 200 且 id=www-data | 证据: loot/phar.txt",
+    })
+
+    text = board.project(ws)
+    assert "✅ 已核" in text            # 证据真实存在
+    assert "www-data" in text
+    status = board.coverage_status(ws, "upload.php|phar")
+    assert status["taken"] is True and status["kind"] == "fact"
+
+    # 同一覆盖键再派 → 拒派，且回放刚才的结论
+    again = asyncio.run(delegate({
+        "role": "web-exploit", "task": "再试一次 .phar 上传拿 shell",
+        "coverage_key": "upload.php|phar",
+    }))
+    assert again.get("is_error") is True
+    assert "已经测过" in again["content"][0]["text"]
+    # 且不会在台账里留下第二个 step（拒派发生在登记之前）
+    assert len([r for r in board.records(ws) if r["type"] == "step"]) == 1

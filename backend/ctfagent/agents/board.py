@@ -598,6 +598,7 @@ def project(
     max_facts: int = 12,
     max_deadends: int = 6,
     max_steps: int = 6,
+    include_challenge: bool = True,
 ) -> str:
     """把台账渲染成有界投影（给 lead / worker 的共享现场）。
 
@@ -669,9 +670,12 @@ def project(
         blocks.append("### 在途\n" + "\n".join(pending))
     if keys:
         blocks.append(f"### 覆盖键\n已测 {len(keys)} 条；新指派请换一个未测的维度。")
-    challenge = _challenge_block(workspace_dir)
-    if challenge:
-        blocks.append(challenge)
+    # 挑战者段落只给 lead：它是"换异构角色 / 作废旧结论"的行动指令，而这两个动作
+    # （delegate、supersedes）都是 lead 专属——发给工人只会让工人试一次被拒的工具。
+    if include_challenge:
+        challenge = _challenge_block(workspace_dir)
+        if challenge:
+            blocks.append(challenge)
 
     text = "\n\n".join(blocks)
     if len(text.encode("utf-8")) <= budget_bytes:

@@ -5504,7 +5504,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                          + (("\n" + _kin_text) if _kin_text else "")
                          + (("\n" + _excluded_text) if _excluded_text else "")
                          + (("\n" + _stopsig_text) if _stopsig_text else "")),
-                        board=_board_text(agent),
+                        board=_board_text(agent, for_worker=True),
                     )
                 except Exception:
                     worker_instruction = ""
@@ -7396,8 +7396,12 @@ async def _restore_flag_progress(agent, project_id: str) -> int:
         return 0
 
 
-def _board_text(agent) -> str:
-    """本回合的共享事实板投影（有界）。台账不可用时静默返回空串。"""
+def _board_text(agent, *, for_worker: bool = False) -> str:
+    """本回合的共享事实板投影（有界）。台账不可用时静默返回空串。
+
+    `for_worker=True` 不渲染「挑战者」段落：那段要求换角色 / 作废旧结论，而 `delegate`
+    与 `supersedes` 都是 lead 专属工具，发给工人只会让它试一次被拒的调用。
+    """
     try:
         from ..agents.board import project
         from ..config import settings
@@ -7405,7 +7409,11 @@ def _board_text(agent) -> str:
         if not bool(getattr(settings, "board_enabled", True)):
             return ""
         budget = int(getattr(settings, "board_budget_bytes", 8192) or 8192)
-        return project(getattr(agent, "workspace_dir", "") or "", budget_bytes=budget)
+        return project(
+            getattr(agent, "workspace_dir", "") or "",
+            budget_bytes=budget,
+            include_challenge=not for_worker,
+        )
     except Exception:
         return ""
 
