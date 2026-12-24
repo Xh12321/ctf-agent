@@ -325,6 +325,7 @@ export const messages: Record<string, Msg> = {
   "project.tabServices": { zh: "发现的服务 {n}", en: "Services {n}" },
   "project.tabMemory": { zh: "自进化", en: "Memory" },
   "project.tabSupervisor": { zh: "自监督 {n}", en: "Supervisor {n}" },
+  "project.tabBoard": { zh: "事实板", en: "Board" },
   "project.resume": { zh: "继续渗透", en: "Resume hunt" },
   "project.startAuto": { zh: "启动自动渗透", en: "Start auto hunt" },
 
@@ -837,4 +838,54 @@ export const messages: Record<string, Msg> = {
   "bench.colScore": { zh: "得分", en: "Score" },
   "bench.colPct": { zh: "完成度", en: "Progress" },
   "bench.colAttack": { zh: "攻击状态", en: "Attack" },
+
+  // 共享事实板（2026-12-24，Muteki 拆解 L1/L2）
+  "board.title": { zh: "共享事实板", en: "Shared board" },
+  "board.refresh": { zh: "刷新", en: "Refresh" },
+  "board.ablation": { zh: "扫描消融", en: "Scan ablation" },
+  "board.scanning": { zh: "扫描中…", en: "Scanning…" },
+  "board.hint": {
+    zh: "队友交出的结论都在这里；「已核」= 证据能对上，「未核」= 只是某个工人的自述。",
+    en: "Conclusions from teammates. Verified = evidence checks out; unverified = one worker's claim.",
+  },
+  "board.steps": { zh: "已登记步骤", en: "Steps" },
+  "board.verified": { zh: "已核事实", en: "Verified" },
+  "board.verifiedHint": {
+    zh: "证据文件真实存在、或两路独立报告一致才算已核",
+    en: "Counted only when the evidence exists, or two roles independently agree",
+  },
+  "board.blocked": { zh: "重复被拦", en: "Blocked repeats" },
+  "board.blockedHint": {
+    zh: "同一覆盖键已测过 / 同角色同任务重复派工，被拒的次数",
+    en: "Delegations rejected: coverage key already tested, or same role+task",
+  },
+  "board.repeatRate": { zh: "重复率", en: "Repeat rate" },
+  "board.repeatRateHint": {
+    zh: "被拦下的重复派工 / 全部派工尝试",
+    en: "Blocked repeats / all delegation attempts",
+  },
+  "board.challenges": { zh: "挑战者触发", en: "Challenger runs" },
+  "board.challengesHint": {
+    zh: "连续多步没有可核实的新事实时，用另一个模型重读事实板的次数",
+    en: "Times a different model re-read the board after a long stall",
+  },
+  "board.stall": { zh: "距上次新事实", en: "Since last fact" },
+  "board.stallHint": { zh: "连续多少步没有新事实", en: "Steps since the last new fact" },
+  "board.challengeNeeded": {
+    zh: "当前已判定为停滞：下一步会请异构挑战者重读事实板。",
+    en: "Stall detected: a heterogeneous challenger will re-read the board next turn.",
+  },
+  "board.ablationTitle": { zh: "消融：这些机制本来有活干吗", en: "Ablation: did these mechanisms have work to do" },
+  "board.colQuestion": { zh: "题目", en: "Question" },
+  "board.colSteps": { zh: "步", en: "Steps" },
+  "board.colCoverage": { zh: "覆盖键复用", en: "Reused keys" },
+  "board.colDup": { zh: "重复派工", en: "Dup delegations" },
+  "board.colUnverified": { zh: "未核事实", en: "Unverified" },
+  "board.colMissing": { zh: "证据缺失", en: "Missing evidence" },
+  "board.colStall": { zh: "停滞窗", en: "Stall windows" },
+  "board.total": { zh: "合计", en: "Total" },
+  "board.noLedger": {
+    zh: "这棵树里没有台账：题目还没开跑，或跑的时候事实板是关着的。",
+    en: "No ledger here: the hunt hasn't run yet, or the board was disabled.",
+  },
 };

@@ -387,4 +387,9 @@ export const api = {
 
   bmImport: (id: string) => req<any>(`/api/projects/${id}/benchmark/import`, { method: "POST" }),
   scoreboard: (id: string) => req<any>(`/api/projects/${id}/benchmark/scoreboard`),
+
+  // 共享事实板（2026-12-24，Muteki 拆解 L1/L2）：机制有没有在干活，跑的时候就要能看见。
+  boardMetrics: (id: string) => req<any>(`/api/projects/${id}/board`),
+  boardAblation: (id: string, threshold?: number) =>
+    req<any>(`/api/projects/${id}/board/ablation${threshold ? `?threshold=${threshold}` : ""}`),
 };

@@ -969,6 +969,42 @@ async def api_events(pid: str, after: int = Query(0)):
     ]
 
 
+@router.get("/projects/{pid}/board")
+async def api_project_board(pid: str):
+    """共享事实板指标（2026-12-24，Muteki 拆解 L2）。
+
+    只读工作区里的 board.jsonl：重复动作率、已核比例、挑战者是否需要。
+    台账不存在时返回全零，不报 404 —— "还没开跑"和"跑完没触发"要看同一份形状。
+    """
+    p = await get_project(pid)
+    if not p:
+        raise HTTPException(404, msg("project_missing"))
+    from ..agents.board import metrics as _metrics
+
+    try:
+        data = _metrics(str(workspace_path(pid)))
+    except Exception:
+        data = {}
+    return {"project_id": pid, **data}
+
+
+@router.get("/projects/{pid}/board/ablation")
+async def api_project_board_ablation(pid: str, threshold: int | None = Query(None)):
+    """离线消融报告（2026-12-24）：这棵树里每个机制本来有活干吗。
+
+    自动下钻一层子项目（评测父项目 → 各题工作区），返回逐题明细 + 汇总 + 一句结论。
+    """
+    p = await get_project(pid)
+    if not p:
+        raise HTTPException(404, msg("project_missing"))
+    from ..board_ablation import report as _report
+
+    try:
+        return _report([str(workspace_path(pid))], threshold=threshold)
+    except Exception as exc:
+        raise HTTPException(500, f"事实板消融失败：{exc}") from exc
+
+
 @router.get("/projects/{pid}/runs")
 async def api_runs(pid: str):
     return await db.fetchall("SELECT * FROM runs WHERE project_id=? ORDER BY started_at DESC", (pid,))

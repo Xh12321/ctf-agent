@@ -13,6 +13,7 @@ import { MemoryPanel } from "../features/memory/MemoryPanel";
 import { ChatDock } from "../features/chat/ChatDock";
 import { ClusterDashboard } from "../features/cluster/ClusterDashboard";
 import { BenchmarkDashboard } from "../features/benchmark/BenchmarkDashboard";
+import { BoardPanel } from "../features/board/BoardPanel";
 import { ReportExportControls } from "../features/report/ExportReport";
 import { colors, displayFindingSeverity } from "../theme";
 import { formatRunClock, listStatusOf, liveHuntElapsed } from "../projectStatus";
@@ -145,7 +146,7 @@ export function ProjectPage() {
   const [running, setRunning] = useState(false);
   const [queued, setQueued] = useState(false);
   const [selected, setSelected] = useState<GraphNode | null>(null);
-  const [tab, setTab] = useState<"timeline" | "findings" | "services" | "memory" | "supervisor">("timeline");
+  const [tab, setTab] = useState<"timeline" | "findings" | "services" | "memory" | "supervisor" | "board">("timeline");
   const [liveWs, setLiveWs] = useState(false);
   const [loadErr, setLoadErr] = useState("");
   const refetchTimer = useRef<any>();
@@ -502,7 +503,7 @@ export function ProjectPage() {
         </div>
         <div className="card-cream project-side-pane">
           <div className="tabs project-side-tabs">
-            {([["timeline", t("project.tabTimeline")], ["findings", t("project.tabFindings", { n: visibleFindings.length || "" })], ["services", t("project.tabServices", { n: serviceCount || "" })], ["memory", t("project.tabMemory")], ["supervisor", t("project.tabSupervisor", { n: supervisorCount || "" })]] as const).map(([k, label]) => (
+            {([["timeline", t("project.tabTimeline")], ["findings", t("project.tabFindings", { n: visibleFindings.length || "" })], ["services", t("project.tabServices", { n: serviceCount || "" })], ["memory", t("project.tabMemory")], ["supervisor", t("project.tabSupervisor", { n: supervisorCount || "" })], ["board", t("project.tabBoard")]] as const).map(([k, label]) => (
               <div key={k} className={`tab ${tab === k ? "active" : ""}`} onClick={() => setTab(k)}>{label}</div>
             ))}
           </div>
@@ -527,6 +528,7 @@ export function ProjectPage() {
             {tab === "services" && <ServicesPanel graph={graph} onSelect={onSelect} />}
             {tab === "memory" && <MemoryPanel projectId={id!} />}
             {tab === "supervisor" && <SupervisorPanel events={events} />}
+            {tab === "board" && id ? <BoardPanel projectId={id} /> : null}
           </div>
         </div>
       </div>
