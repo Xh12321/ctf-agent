@@ -7,10 +7,24 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from collections import defaultdict
 from typing import Any
 
 from .db import db, new_id, now, _dumps
+
+log = logging.getLogger("ctfagent.events")
+_throttle: dict[str, float] = {}
+
+
+def _throttled(key: str, interval: float = 30.0) -> bool:
+    """同一类告警 30s 内只打一次，避免坏掉的 DB/慢消费者刷满日志。"""
+    ts = time.monotonic()
+    if ts - float(_throttle.get(key) or 0.0) < interval:
+        return False
+    _throttle[key] = ts
+    return True
 
 
 class EventBus:
@@ -30,12 +44,18 @@ class EventBus:
             try:
                 q.put_nowait(event)
             except asyncio.QueueFull:
-                # 慢消费者：丢弃最旧一条再放入，保证实时性
+                # 慢消费者：丢弃最旧一条再放入，保证实时性。
+                # 丢事件必须留下痕迹，否则前端"少了一段攻击图"无从排查。
                 try:
                     q.get_nowait()
                     q.put_nowait(event)
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("事件队列替换失败 project=%s: %r", project_id, exc)
+                if _throttled(f"queue-full:{project_id}"):
+                    log.warning(
+                        "事件队列已满，丢弃最旧事件 project=%s（订阅端消费过慢）",
+                        project_id,
+                    )
 
 
 bus = EventBus()
@@ -63,9 +83,13 @@ async def emit(
                 "INSERT INTO events(project_id, run_id, ts, type, payload) VALUES(?,?,?,?,?)",
                 (project_id, run_id, ev["ts"], type, _dumps(payload or {})),
             )
-        except Exception:
-            # 事件持久化失败不应阻断主流程
-            pass
+        except Exception as exc:  # noqa: BLE001
+            # 事件持久化失败不应阻断主流程，但必须记日志（否则回放/报告缺段无解）。
+            if _throttled(f"persist:{project_id}"):
+                log.warning(
+                    "事件持久化失败（已跳过）project=%s type=%s: %r",
+                    project_id, type, exc,
+                )
     bus.publish(project_id, ev)
     return ev
 
@@ -87,7 +111,8 @@ async def prune_events(per_project: int = 20000, *, keep_roles: tuple = ("flag",
     total = 0
     try:
         projects = await db.fetchall("SELECT DISTINCT project_id FROM events WHERE project_id IS NOT NULL")
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        log.debug("prune_events 取项目列表失败: %r", exc)
         return 0
     for row in projects or []:
         pid = str(row.get("project_id") or "")
@@ -115,6 +140,7 @@ async def prune_events(per_project: int = 20000, *, keep_roles: tuple = ("flag",
             await db.execute(sql, tuple(params))
             n2 = await db.fetchone("SELECT COUNT(*) AS c FROM events WHERE project_id=?", (pid,))
             total += max(0, before - int((n2 or {}).get("c") or 0))
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            log.debug("prune_events 清理失败 pid=%s: %r", pid, exc)
             continue
     return total

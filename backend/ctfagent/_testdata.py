@@ -25,9 +25,15 @@ def _skip(what: str, where: str) -> None:
 
 
 def require_deskb() -> None:
-    """需要 tools/deskb_data（知识库 docs/wp）的测试。"""
-    if not (_DESK / "docs").is_dir() or not any((_DESK / "docs").iterdir()):
-        _skip("tools/deskb_data/docs", "tools/deskb_data")
+    """需要 tools/deskb_data 核心层（deskb.py `available()` 依赖的文件）的测试。
+
+    2026-12-24 审计：旧守卫只看 `docs/` 目录。源码包里可能只剩 docs（部分
+    导入/被裁剪），于是守卫放行、`deskb.py` 却因缺 techniques.json/atoms.json
+    直接退出 1，测试 fail 而不是 skip。
+    """
+    core = [(_DESK / "techniques.json"), (_DESK / "atoms.json")]
+    if not all(p.is_file() and p.stat().st_size > 0 for p in core):
+        _skip("tools/deskb_data 核心层（techniques.json / atoms.json）", "tools/deskb_data")
 
 
 def require_kb_writeups() -> None:

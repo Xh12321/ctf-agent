@@ -42,7 +42,9 @@ def _require_kb(*dirs: Path) -> None:
 
 def test_search_returns_limited_structured_items():
     """limit=3 时每类 ≤3 条，且条目结构含 name/title/path 等可追溯字段。"""
-    _require_kb()
+    # 本条断言 writeups 有命中，必须等 wp/ 全量数据在场；源码包常只带 docs/，
+    # 旧守卫只查 KB_ROOT 是否存在，于是缺数据时 fail 而不是 skip。
+    _require_kb(KB_ROOT / "wp")
     res = kb.kb_search("SQL 注入", limit=3)
     assert res.get("kind") == "all"
     assert res.get("ok") is True
@@ -86,7 +88,7 @@ def test_empty_query_does_not_crash():
 
 def test_fmt_kb_result_contains_source_path():
     """给模型看的文本必须带来源路径（可 read_file 读全文），否则无从追溯。"""
-    _require_kb()
+    _require_kb(KB_ROOT / "wp")
     res = kb.kb_search("SQL 注入", limit=3)
     text = kb.fmt_kb_result(res)
     assert "知识库检索" in text

@@ -987,7 +987,10 @@ async def api_report(pid: str, format: str = Query("html"), lang: str | None = Q
         return Response(html, media_type="text/html; charset=utf-8")
     if fmt == "pdf":
         try:
-            pdf = html_to_pdf(html)
+            # html_to_pdf 会同步起 chromium（timeout=120s）。直接在 async 路由里
+            # 调用会把整个事件循环（所有项目的 Pi RPC、心跳、WS 推送）冻住，
+            # 恢复后还会被 idle 看门狗判成"worker 无活动"而误收口。
+            pdf = await asyncio.to_thread(html_to_pdf, html)
         except RuntimeError as e:
             raise HTTPException(503, str(e))
         return Response(pdf, media_type="application/pdf",

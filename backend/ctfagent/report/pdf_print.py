@@ -65,7 +65,9 @@ def chromium_pdf(html: str) -> bytes | None:
             src.as_uri(),
         ]
         try:
-            subprocess.run(cmd, check=True, timeout=120, capture_output=True)
+            # 120s 单次渲染会把导出请求拖到用户放弃等待；报告几十页级别
+            # 30s 足够（实测 <5s），超时就退回 WeasyPrint/HTML 下载。
+            subprocess.run(cmd, check=True, timeout=30, capture_output=True)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
             return None
         if dest.exists() and dest.stat().st_size > 100:

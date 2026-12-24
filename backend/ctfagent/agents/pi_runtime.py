@@ -1625,6 +1625,9 @@ class PiSession:
         self.texts: list[str] = []
         self.tool_uses = 0
         self._reader_task: asyncio.Task | None = None
+        # stderr 排空任务必须留引用：裸 create_task 的返回值可能被 GC 回收，
+        # 任务被静默取消，stderr 堵满管道后子进程写日志即阻塞。
+        self._stderr_task: asyncio.Task | None = None
         self._settled = asyncio.Event()
         self._prompt_ok: asyncio.Future | None = None
         # 同一 RPC 进程同时只允许一个 prompt；abort/close 故意不拿这把锁。
@@ -1723,7 +1726,7 @@ class PiSession:
             note_spawn_failed(project_id=self.project_id, role=self.role)
         self._closed = False
         self._reader_task = asyncio.create_task(self._read_loop())
-        asyncio.create_task(self._drain_stderr())
+        self._stderr_task = asyncio.create_task(self._drain_stderr())
 
     async def _drain_stderr(self) -> None:
         if not self.proc or not self.proc.stderr:
@@ -2193,6 +2196,8 @@ class PiSession:
                     pass
         if self._reader_task and not self._reader_task.done():
             self._reader_task.cancel()
+        if self._stderr_task and not self._stderr_task.done():
+            self._stderr_task.cancel()
         if pid and _pid_alive(pid):
             _kill_tree(pid, sig=signal.SIGKILL)
             await asyncio.sleep(0.08)

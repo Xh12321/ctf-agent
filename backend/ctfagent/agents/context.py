@@ -21,6 +21,7 @@ from ..scope import (
     unauthorized_peer_endpoint,
     unauthorized_private_host,
     unauthorized_public_host,
+    unauthorized_public_ip,
     on_local_docker_bridge,
 )
 
@@ -192,6 +193,17 @@ class AgentContext:
         why = unauthorized_public_host(host, self.scope, primary=primary)
         if why:
             return f"越界：{why}。只打作业对象注册域，不要改打同品牌其它域。"
+        # P0-2：裸公网 IP 闸。命令侧（exec/guard.py）早已拦裸公网 IP，但 HTTP
+        # 工具此前只过 `unauthorized_public_host`，而它对 IP 直接放行（"IP 交给
+        # 私网闸"），私网闸又只覆盖 RFC1918 —— 于是 `http_request('http://1.2.3.4/')`
+        # 能直达任意公网主机，而 `curl http://1.2.3.4/` 被拦。这里与命令侧对齐。
+        if bool(getattr(settings, "guard_block_public_ip", True)):
+            why = unauthorized_public_ip(
+                host, self.scope, primary=primary,
+                peers=getattr(self, "peer_hosts", None),
+            )
+            if why:
+                return f"越界：{why}。裸公网 IP 不是作业对象；先核对目标地址。"
         return None
 
     async def _host_is_ssrf_gateway(self, host: str) -> bool:
@@ -437,6 +449,9 @@ class AgentContext:
             try:
                 async with httpx.AsyncClient(
                     follow_redirects=True, timeout=_HTTP_TIMEOUT, verify=False, proxy=px,
+                    # C-02：代理链路同样要逐跳过范围校验。此前只有直连客户端挂了
+                    # `_redirect_guard`，走代理时 3xx 可以把请求带到 loopback/未授权主机。
+                    event_hooks={"request": [self._redirect_guard]},
                 ) as cli:
                     return await cli.request(method, url, headers=headers, content=content)
             except (httpx.ConnectError, httpx.ProxyError, httpx.ConnectTimeout) as e:

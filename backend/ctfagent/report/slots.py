@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .htmlsafe import safe_html
 from .writeup import real_poc_text
 from ..graph.model import display_finding_severity, node_is_landed_shell
 from ..i18n.locale import get_report_lang, normalize_locale, set_report_lang
@@ -447,7 +448,9 @@ def _paras(val: str) -> str:
     if not s:
         return lab("missing_p")
     if s.lstrip().startswith("<"):
-        return sanitize_visible(s)
+        # 富文本来自 Agent/LLM（受题面与目标内容影响），必须过白名单清洗，
+        # 否则 <img onerror> 会以同源 text/html 在运维浏览器里执行。
+        return safe_html(sanitize_visible(s)) or lab("missing_p")
     parts = [p.strip() for p in re.split(r"\n{2,}", s) if p.strip()]
     if not parts:
         parts = [s]
@@ -753,7 +756,7 @@ def _rich_or_block(val: str) -> str:
     if not s:
         return lab("missing_p")
     if "<" in s:
-        return sanitize_visible(s)
+        return safe_html(sanitize_visible(s)) or lab("missing_p")
     return f"<p>{_esc(sanitize_visible(s))}</p>"
 
 
@@ -765,13 +768,22 @@ def _summary_html(data: dict, counts: dict[str, int], enrich: dict | None) -> st
     )
     right = (enrich or {}).get("summary_conclusions") or _default_conclusions(data, counts)
     note = (enrich or {}).get("verify_note") or lab("sum.note")
-    left_html = left if str(left).lstrip().startswith("<") else _rich_or_block(left)
-    right_html = right if str(right).lstrip().startswith("<") else _rich_or_block(right)
+    left_html = (
+        safe_html(sanitize_visible(str(left)))
+        if str(left).lstrip().startswith("<") else _rich_or_block(left)
+    )
+    right_html = (
+        safe_html(sanitize_visible(str(right)))
+        if str(right).lstrip().startswith("<") else _rich_or_block(right)
+    )
     accesses = obtained_access_labels(data)
     if accesses:
         items = "".join(f"<li>{_esc(label)}</li>" for label in accesses)
         left_html += f'<p><b>{_esc(lab("kpi.got_access"))}</b></p><ul>{items}</ul>'
-    note_html = note if "<" in str(note) else _esc(sanitize_visible(note))
+    note_html = (
+        safe_html(sanitize_visible(str(note))) if "<" in str(note)
+        else _esc(sanitize_visible(note))
+    )
     return (
         '<div class="sum-grid">'
         f'<div class="sum-card"><h3><span class="dot"></span>{_esc(lab("sum.left"))}</h3>'

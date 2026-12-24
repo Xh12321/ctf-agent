@@ -482,7 +482,14 @@ def _main() -> int:
     import sys
 
     if not available():
-        print("deskb 数据未就绪：请先运行 tools/deskb_build/import_full.py 生成 data/")
+        # 数据（tools/deskb_data 的 techniques/atoms/traps）不随源码分发，
+        # 提示必须指向真实存在的导入器，并说清"先有原始知识库"这一步；
+        # 旧提示指向不存在的 import_full.py，等于把人带进死胡同。
+        print("deskb 数据未就绪：tools/deskb_data 下缺少 techniques.json / atoms.json。")
+        print("  导入方式（需本机已有 Des-CTF-Knowledge 原始数据）：")
+        print("    python3 tools/deskb_build/import_all.py <原始知识库目录>")
+        print("  仅缺失部分数据时，也可只跑 `deskb.py --help` 查看其它可用子命令；")
+        print("  没有该知识库时改用 cve.py / CAPABILITIES.md / capability_index 兜底。")
         return 1
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):

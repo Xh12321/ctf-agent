@@ -446,7 +446,10 @@ async def run_export_job(job: dict) -> None:
         if fmt == "pdf":
             _set_job(job, 90, msg("job_pdf", lang=loc))
             pdf_path = out_dir / f"{stem}.pdf"
-            pdf_path.write_bytes(html_to_pdf(html_path.read_text(encoding="utf-8")))
+            # 同 routes.api_report：chromium 是同步子进程，必须挪到线程里，
+            # 否则导出期间整台机器的事件循环停摆。
+            _html_text = html_path.read_text(encoding="utf-8")
+            pdf_path.write_bytes(await asyncio.to_thread(html_to_pdf, _html_text))
             job["pdf_path"] = str(pdf_path)
             job["filename"] = f"{fname_base}.pdf"
         else:

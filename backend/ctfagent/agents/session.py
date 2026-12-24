@@ -188,6 +188,16 @@ class ProjectAgent:
         self._prompt_locks: dict[str, asyncio.Lock] = {}
         # 当前 hunt 回合创建的全部任务；超时保护必须确认它们全部终结。
         self._hunt_tasks: set[asyncio.Task] = set()
+        # 已拿到模型结果、正在收尾（落事件/关会话）的 worker 任务：收尾期间没有
+        # RPC delta，不能按"无活动"收口，否则刚产出的结果会被丢掉。
+        self._finishing_tasks: set[asyncio.Task] = set()
+        # 每个角色当前真正持有该 Pi 会话（拿到 prompt 锁）的任务。
+        # 同角色其它任务此时在排队等锁：排队等待不是"worker 卡死"。
+        self._prompt_owner: dict[str, asyncio.Task] = {}
+        # 任务真正拿到会话的时刻：排队时间不算"无活动"。
+        self._prompt_started: dict[asyncio.Task, float] = {}
+        # 每个任务上一轮观测到的"最后活动时间"，用于双次观测判定 idle。
+        self._idle_seen: dict[asyncio.Task, float] = {}
         # 进程闸抢槽超时：本回合尽早收口（收掉剩余 hunt），下一回合重新派工。
         self._force_turn_close = False
         self._force_turn_close_reason = ""
@@ -1051,7 +1061,11 @@ class ProjectAgent:
     async def recover_dead_cli(self) -> None:
         await self.restart_hunt_sessions(connect=False)
         try:
-            kill_live_for_project(self.project_id, keep_roles={FINDING_REVIEW_ROLE})
+            # 扫描/杀进程是同步阻塞调用（遍历 /proc、发信号、等待退出），
+            # 直接在事件循环里跑会卡住整个项目的所有 worker。
+            await asyncio.to_thread(
+                kill_live_for_project, self.project_id, keep_roles={FINDING_REVIEW_ROLE},
+            )
         except Exception:
             pass
         try:
@@ -1503,6 +1517,58 @@ class ProjectAgent:
                     _beat(-1, http=False)
             ctx.run_command = tracked_command
 
+    def _note_worker_finishing(self) -> None:
+        """标记当前 worker 任务「已拿到结果，正在收尾」。
+
+        收尾要落事件、关会话（`_drop_pi` 会等子进程退出），期间没有任何 RPC
+        delta。idle 判定若只看"无活动"就会把任务收掉，模型刚产出的结果被丢弃
+        （2026-12-24 审计：`test_continuing_activity_keeps_thinking_worker_alive`
+        复现：回合返回 lead-done，worker 的 thought-completed 消失）。
+        """
+        task = asyncio.current_task()
+        if task is not None:
+            self._finishing_tasks_view().add(task)
+
+    def _clear_worker_finishing(self) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._finishing_tasks_view().discard(task)
+
+    def _finishing_tasks_view(self) -> set:
+        """收尾标记集合；兼容不经 __init__ 构造的 agent（测试/反序列化）。"""
+        cur = getattr(self, "_finishing_tasks", None)
+        if not isinstance(cur, set):
+            cur = set()
+            self._finishing_tasks = cur
+        return cur
+
+    def _prompt_owner_view(self) -> dict:
+        cur = getattr(self, "_prompt_owner", None)
+        if not isinstance(cur, dict):
+            cur = {}
+            self._prompt_owner = cur
+        return cur
+
+    def _idle_seen_view(self) -> dict:
+        cur = getattr(self, "_idle_seen", None)
+        if not isinstance(cur, dict):
+            cur = {}
+            self._idle_seen = cur
+        return cur
+
+    def _prompt_started_view(self) -> dict:
+        cur = getattr(self, "_prompt_started", None)
+        if not isinstance(cur, dict):
+            cur = {}
+            self._prompt_started = cur
+        return cur
+
+    def _prune_task_marks(self) -> None:
+        """回收已结束任务在观测表里的残留（这两张表按任务建键，长跑会涨）。"""
+        for table in (self._prompt_started_view(), self._idle_seen_view()):
+            for dead in [t for t in table if t.done()]:
+                table.pop(dead, None)
+
     def _bind_session_activity(self, sess: PiSession) -> None:
         """把全局活动回调改成带角色时间戳的心跳，供 lead 后有限收口使用。"""
         def _beat() -> None:
@@ -1559,8 +1625,14 @@ class ProjectAgent:
                     role_mono = mono
         except Exception:
             pass
+        # 同一回合有多个 worker 角色，缓存必须合并而不是互相覆盖；
+        # 超过 64 个角色时退化为只留当前角色，避免长跑项目里无限增长。
+        roles_cache = dict((cache.get("roles") or {}))
+        roles_cache[str(role)] = role_mono
+        if len(roles_cache) > 64:
+            roles_cache = {str(role): role_mono}
         self._activity_probe_cache = {
-            "at": now_mono, "project": project_mono, "roles": {role: role_mono},
+            "at": now_mono, "project": project_mono, "roles": roles_cache,
         }
         return max(float(fallback or 0.0), role_mono or project_mono)
 
@@ -1852,6 +1924,10 @@ class ProjectAgent:
         # _pi_lock 只保护 acquire；这里必须把 prompt 也锁住，否则同回合多个
         # delegate 会在同一个池化 PiSession 上并发 prompt、清空彼此 texts/_settled。
         async with self._prompt_lock(role):
+            _cur = asyncio.current_task()
+            if _cur is not None:
+                self._prompt_owner_view()[str(role)] = _cur
+                self._prompt_started_view()[_cur] = time.monotonic()
             instruction = self._focused_instruction(role, instruction)
             explore = role.strip().lower() in explore_role_names()
             explore_timeout = 0.0
@@ -1900,6 +1976,7 @@ class ProjectAgent:
             before_tools = int(getattr(sess, "tool_uses", 0) or 0)
             try:
                 sess._ctf_cancel_requested = False
+                self._clear_worker_finishing()
                 self._bind_session_activity(sess)
                 pending_prompt = sess.prompt(instruction, timeout=0)
                 text = await (
@@ -1909,6 +1986,7 @@ class ProjectAgent:
                 if getattr(sess, "_ctf_cancel_requested", False):
                     raise asyncio.CancelledError()
                 after_tools = int(getattr(sess, "tool_uses", 0) or 0)
+                self._note_worker_finishing()
                 return {
                     "text": text,
                     # PiSession.tool_uses 是进程累计值；串行复用时只能收集本次增量。
@@ -1921,6 +1999,7 @@ class ProjectAgent:
                     # 已生成的文本/工具增量作为 partial 交回，绝不让 lead 一起失败。
                     partial = "".join(getattr(sess, "texts", []) or []).strip()
                     after_tools = int(getattr(sess, "tool_uses", 0) or 0)
+                    self._note_worker_finishing()
                     return {
                         "text": partial, "tool_uses": max(0, after_tools - before_tools),
                         "role": role, "partial": True, "error": "timeout",
@@ -2331,9 +2410,30 @@ class ProjectAgent:
 
                 if lead_done_at is not None:
                     due: dict[str, str] = {}
+                    self._prune_task_marks()
                     for task in pending:
                         role = task_roles.get(task, "")
                         if not role or role in ("lead", "research"):
+                            continue
+                        # 已完成、只是还没被 wait() 取回的任务不是"无活动 worker"。
+                        if task.done():
+                            self._finishing_tasks_view().discard(task)
+                            self._idle_seen_view().pop(task, None)
+                            continue
+                        # 已拿到模型结果、正在收尾的 worker 同样不是"卡死"。
+                        if task in self._finishing_tasks_view():
+                            continue
+                        # 任务挂在一个已完成的 future 上（典型：wait_for 的内层
+                        # prompt 任务刚结束）：下一步就会被唤醒。这中间没有任何
+                        # 心跳，但绝不是"无活动 worker"，收掉它就等于丢结果。
+                        _waiter = getattr(task, "_fut_waiter", None)
+                        if _waiter is not None and _waiter.done():
+                            continue
+                        # 同角色另一个任务正持有该会话（本任务在等 prompt 锁）：
+                        # 排队等待不是"worker 卡死"；按无活动收口它还会 abort 共享
+                        # 会话，连带丢掉正在跑的那个任务刚产出的结果。
+                        _owner = self._prompt_owner_view().get(str(role))
+                        if _owner is not None and _owner is not task:
                             continue
                         sess = self._pi_pool.get(role)
                         fallback = float(
@@ -2346,6 +2446,12 @@ class ProjectAgent:
                         # DB 事件是权威兜底：内存心跳失效时，持续 usage/thought/tool
                         # 仍应视为活跃，而不是按首次 prompt 时间误杀。
                         last = await self._activity_mono(role, fallback)
+                        # 刚拿到会话、还没发出第一条 prompt 的任务不算"无活动"：
+                        # 它继承的是上一个任务的会话时间戳。
+                        last = max(
+                            last,
+                            float(self._prompt_started_view().get(task, 0.0) or 0.0),
+                        )
                         try:
                             inflight = (
                                 int(getattr(self.ctx, "cmd_inflight", 0) or 0)
@@ -2365,7 +2471,17 @@ class ProjectAgent:
                         except Exception:
                             pass
                         # idle 只处理确实无进展的 worker；活跃任务没有 lead 后总宽限硬顶。
-                        if now - last >= idle_grace:
+                        # 双次观测才算 idle：worker 刚被唤醒（wait_for 内层任务已
+                        # 结束、外层还没恢复）时 last 不会推进，单次观测会误杀并
+                        # 丢掉刚产出的结果。连续两轮 last 不变才是真的没有进展。
+                        _seen = self._idle_seen_view()
+                        _prev = _seen.get(task)
+                        _seen[task] = last
+                        if (
+                            now - last >= idle_grace
+                            and _prev is not None
+                            and abs(_prev - last) < 1e-6
+                        ):
                             due.setdefault(role, f"worker 已无活动 {now - last:.1f}s")
                     if due:
                         for role, why in due.items():
