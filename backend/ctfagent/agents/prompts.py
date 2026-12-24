@@ -1372,8 +1372,7 @@ def _surface_turn_hints(entry_surface) -> str:
 
 TURN_TMPL = """[ctf-agent 编排器 · 第 {turn} 轮]
 {brief_line}
-{board_block}
-## 当前目标
+{board_block}## 当前目标
 {goal_line}
 {flag_progress}
 {flag_closure}
@@ -1617,9 +1616,10 @@ def build_turn_instruction(
         ).rstrip()
     # 共享事实板（Muteki 拆解 L1）：已有结论一进来就摆在最前面，避免"重新验证
     # 已确认的事实、重测已排除的方向"。内容由 board.project() 控制在上限内。
+    # 紧贴 `## 当前目标` 前置：空事实板时**一个字符都不多**，关掉开关即回到旧提示词。
     board_block = ""
     if str(board or "").strip():
-        board_block = str(board).strip() + "\n"
+        board_block = str(board).strip() + "\n\n"
     return TURN_TMPL.format(
         turn=turn, goal_line=goal_line, graph_summary=graph_summary or "（空，尚未开始）",
         board_block=board_block,
