@@ -86,6 +86,20 @@ WHERE type='log' AND payload LIKE '%事实板：%' ORDER BY ts;" > board-lines-A
 git rev-parse HEAD; git status --porcelain
 ```
 
+### 不想敲命令：控制台里看同一份数
+
+项目页新增 **「事实板」tab**（`f4ba7bb` 起），取数路径和上面①②等价：
+
+| 页面元素 | 打的接口 | 对应 CLI |
+| --- | --- | --- |
+| 已登记步骤 / 已核事实 / 重复被拦 / 重复率 / 挑战者触发 / 距上次新事实 | `GET /api/projects/{id}/board` | `board.metrics()` |
+| 「扫描消融」按钮 → 逐题表格 + 合计 | `GET /api/projects/{id}/board/ablation` | `board_ablation --json` |
+
+- **在评测父项目页打开**才看得到逐题明细：接口会自动下钻一层子项目（父项目 → 各题工作区）。
+- 「扫描消融」是**点一下才扫**，不跟轮询 —— 它会遍历子项目台账。
+- 页面上指标全零有两种意思，看消融表区分：全零 + 全 empty = 还没开跑（或这组关了事实板）；全零但有步数 = 机制开着但确实没拦住任何东西（这才是 D 组要找的信号）。
+- 需要换停滞阈值复算时手打接口即可：`curl -s "$BASE/api/projects/<id>/board/ablation?threshold=5" | jq .verdict`
+
 ---
 
 ## 4. 判读规则（避免自我安慰）
