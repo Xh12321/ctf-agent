@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -4681,6 +4682,15 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                                         "protocol-model / privesc / lateral / flag-hunt / src-hunt"},
                 "task": {"type": "string",
                          "description": "一句话说清要它做什么（带入口/参数/目标），越具体越好"},
+                "expected_observable": {"type": "string",
+                         "description": "可选·预期可观察：这一步产生什么结果才能判成功/失败"
+                                        "（例：'id=1' 的回显里出现 UNION 列数错误）"},
+                "stop_condition": {"type": "string",
+                         "description": "可选·停止条件：什么情况立即收尾"
+                                        "（例：三组编码都 403 就停，不再试变体）"},
+                "coverage_key": {"type": "string",
+                         "description": "可选·覆盖键：这条指派覆盖的稳定标识"
+                                        "（例：upload.php|文件包含）。同一键已测过会被拒"},
             },
             "required": ["role", "task"],
         },
@@ -4704,12 +4714,50 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         queue = list(getattr(ctx, "delegated_tasks", None) or [])
         if any(q.get("role") == role and q.get("task") == task for q in queue):
             return _text("这条指派已经在队列里了，本回合会尽快派出去。")
+        # 本步合约（Muteki 拆解 L1）：判据 / 停止条件 / 覆盖键。缺省时给可执行的
+        # 兜底而不是拒绝派工——拒派会浪费一整回合，而这三项的价值在"写进工人指令"。
+        expected = " ".join(str((args or {}).get("expected_observable") or "").split())[:200]
+        stop = " ".join(str((args or {}).get("stop_condition") or "").split())[:200]
+        cov = " ".join(str((args or {}).get("coverage_key") or "").split())[:120]
+        if not expected:
+            expected = f"{role} 的真实命令与回显，能据此判断该方向成立或排除"
+        if not stop:
+            stop = "拿到一条可核对结论，或确认该方向已被真实测试排除，立即收尾"
+        if not cov:
+            cov = f"{role}:" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:10]
+        from . import board as _board
+        _ws = str(getattr(ctx, "workspace_dir", "") or "")
+        try:
+            prior = _board.coverage_status(_ws, cov)
+        except Exception:
+            prior = {"taken": False}
+        if prior.get("taken"):
+            return _text(
+                f"覆盖键 `{cov}` 已经测过（{prior.get('kind') or '有结论'}）："
+                f"{prior.get('summary') or ''}；换一个未测维度再派，或直接用这条结论，"
+                "不要重复同一覆盖。", is_error=True,
+            )
+        step = None
+        try:
+            step = _board.new_step(
+                _ws, role=role, goal=task,
+                expected_observable=expected, stop_condition=stop,
+                coverage_key=cov,
+            )
+        except Exception:
+            step = None
         lane_error = await _delegate_lane_error(role, task, queue, known)
         if lane_error:
             return _text(lane_error, is_error=True)
         if len(queue) >= 5:
             return _text("待派指派已满 5 条，先等本回合调度消化。", is_error=True)
-        queue.append({"role": role, "task": task[:400]})
+        queue.append({
+            "role": role, "task": task[:400],
+            "step_id": (step or {}).get("id", ""),
+            "expected_observable": expected,
+            "stop_condition": stop,
+            "coverage_key": cov,
+        })
         ctx.delegated_tasks = queue
         # run_turn 的 wait loop 监听这个事件；工具本身不创建任务，所有 worker 仍由
         # ProjectAgent 统一登记、串行复用、收集结果并在回合末尾收口。
@@ -4726,7 +4774,11 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             }, run_id=ctx.run_id)
         except Exception:
             pass
-        return _text(f"已排给 {role}，本回合会尽快派工：{task[:160]}")
+        step_note = f"（步骤 {(step or {}).get('id')}）" if step else ""
+        return _text(
+            f"已排给 {role}，本回合会尽快派工{step_note}：{task[:160]}\n"
+            f"本步合约：预期可观察＝{expected[:80]}；停止条件＝{stop[:80]}；覆盖键＝{cov}"
+        )
 
     @tool(
         "submit_methods",

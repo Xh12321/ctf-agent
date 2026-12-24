@@ -197,10 +197,14 @@ def test_delegate_accepts_src_hunt_as_known_flag_role(tmp_path):
 
     result = asyncio.run(scenario())
     assert not result.get("is_error")
-    assert ctx.delegated_tasks == [{
-        "role": "src-hunt",
-        "task": "审计已泄露的 app.py 与 deploy 配置，定位 flag 路径和可利用凭证",
-    }]
+    assert len(ctx.delegated_tasks) == 1
+    item = ctx.delegated_tasks[0]
+    # 角色/任务不变；2026-12 起队列项额外携带本步合约（Muteki 拆解 L1）。
+    assert item["role"] == "src-hunt"
+    assert item["task"] == "审计已泄露的 app.py 与 deploy 配置，定位 flag 路径和可利用凭证"
+    assert item["step_id"].startswith("stp_")
+    assert item["expected_observable"] and item["stop_condition"]
+    assert item["coverage_key"].startswith("src-hunt:")
 
 
 def test_foothold_keeps_hot_roles_drops_recon_and_guarantees_flag_hunt():

@@ -5270,6 +5270,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                          + (("\n" + _kin_text) if _kin_text else "")
                          + (("\n" + _excluded_text) if _excluded_text else "")
                          + (("\n" + _stopsig_text) if _stopsig_text else "")),
+                board=_board_text(agent),
             )
             # P24-2：Critic 意见是**一次性**注入 —— 本轮没消化就丢弃，
             # 不允许它常驻（否则模型会把它当成永久禁令）。
@@ -5491,6 +5492,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                          + (("\n" + _kin_text) if _kin_text else "")
                          + (("\n" + _excluded_text) if _excluded_text else "")
                          + (("\n" + _stopsig_text) if _stopsig_text else "")),
+                        board=_board_text(agent),
                     )
                 except Exception:
                     worker_instruction = ""
@@ -7382,7 +7384,21 @@ async def _restore_flag_progress(agent, project_id: str) -> int:
         return 0
 
 
-def _build_instruction(turn, target, graph, open_intents, steering, objective="getshell", assigned=None, brief="", postex_phase="", evolution="", peer_entries=None, entry_kind="", entry_addrs=None, entry_surface=None, lock_intents=False, has_human=False, workspace_dir="", untested_brief="", critic_block="", worker_view="", flag_progress="", flag_closure="", coverage="") -> str:
+def _board_text(agent) -> str:
+    """本回合的共享事实板投影（有界）。台账不可用时静默返回空串。"""
+    try:
+        from ..agents.board import project
+        from ..config import settings
+
+        if not bool(getattr(settings, "board_enabled", True)):
+            return ""
+        budget = int(getattr(settings, "board_budget_bytes", 8192) or 8192)
+        return project(getattr(agent, "workspace_dir", "") or "", budget_bytes=budget)
+    except Exception:
+        return ""
+
+
+def _build_instruction(turn, target, graph, open_intents, steering, objective="getshell", assigned=None, brief="", postex_phase="", evolution="", peer_entries=None, entry_kind="", entry_addrs=None, entry_surface=None, lock_intents=False, has_human=False, workspace_dir="", untested_brief="", critic_block="", worker_view="", flag_progress="", flag_closure="", coverage="", board="") -> str:
     from ..agents.prompts import build_turn_instruction
     return build_turn_instruction(
         turn=turn, target=target,
@@ -7404,4 +7420,5 @@ def _build_instruction(turn, target, graph, open_intents, steering, objective="g
         flag_progress=flag_progress or "",
         flag_closure=flag_closure or "",
         coverage=coverage or "",
+        board=board or "",
     )

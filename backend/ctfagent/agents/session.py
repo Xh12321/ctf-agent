@@ -1517,6 +1517,86 @@ class ProjectAgent:
                     _beat(-1, http=False)
             ctx.run_command = tracked_command
 
+    # ------------------------------------------------------------------ 事实板
+    def _board_ws(self) -> str:
+        return str(getattr(self, "workspace_dir", "") or "")
+
+    def _board_new_step(
+        self, role: str, goal: str, *,
+        expected_observable: str = "", stop_condition: str = "", coverage_key: str = "",
+    ) -> dict | None:
+        """给一次指派登记 board step；台账不可用返回 None（不影响派工）。"""
+        try:
+            from . import board
+
+            return board.new_step(
+                self._board_ws(), role=role, goal=goal,
+                expected_observable=expected_observable,
+                stop_condition=stop_condition,
+                coverage_key=coverage_key,
+            )
+        except Exception:
+            return None
+
+    def _board_contract(self, step: dict | None, task: str = "") -> str:
+        """把本步合约写进工人指令（Muteki 拆解 L1 的核心：判据/停止/覆盖键）。"""
+        if not step:
+            return ""
+        role = str(step.get("role") or "")
+        goal = str(step.get("goal") or task or "")
+        expected = str(step.get("expected_observable") or "") or "真实命令与回显，能据此判断成立或排除"
+        stop = str(step.get("stop_condition") or "") or "拿到一条可核对结论或确认被排除，立即收尾"
+        cov = str(step.get("coverage_key") or "")
+        lines = [
+            f"【本步合约】步骤 {step.get('id')}"
+            + (f"（{role}）" if role else ""),
+            f"- 目标：{goal[:200]}",
+            f"- 预期可观察：{expected[:160]}",
+            f"- 停止条件：{stop[:160]}",
+        ]
+        if cov:
+            lines.append(f"- 覆盖键：{cov}")
+        lines.append(
+            "- 收尾：返回前必须留一行结论——`FACT: <一句可判读结论> | 证据: <文件路径>` "
+            "或 `DEADEND: <测试范围> / <实际结果>`；没跑出结论就写 `DEADEND: 未开展 / <原因>`。"
+            "没有这一行，这一步会被记成空跑。"
+        )
+        return "\n".join(lines)
+
+    def _note_board_result(self, step: dict | None, value, *, role: str = "") -> None:
+        """把一次指派的结果落板（fact / deadend / no-conclusion）。永不抛异常。"""
+        if not step:
+            return
+        try:
+            from . import board
+
+            text = ""
+            err = ""
+            if isinstance(value, dict):
+                text = str(value.get("text") or "")
+                err = str(value.get("error") or "")
+            elif isinstance(value, BaseException):
+                err = f"{type(value).__name__}: {value}"
+            else:
+                text = str(value or "")
+            parsed = board.parse_worker_report(text)
+            if parsed.get("kind"):
+                kind = str(parsed["kind"])
+                body = str(parsed.get("body") or "")
+                evidence = list(parsed.get("evidence") or [])
+            elif err:
+                kind, body, evidence = "no-conclusion", f"未产出结论（{err[:120]}）", []
+            elif text.strip():
+                kind, body, evidence = "fact", text.strip()[:600], board.extract_evidence(text)
+            else:
+                kind, body, evidence = "no-conclusion", "未产出结论", []
+            board.record_result(
+                self._board_ws(), step, kind=kind, text=body,
+                evidence=evidence, role=role or str(step.get("role") or ""), error=err,
+            )
+        except Exception:
+            pass
+
     def _note_worker_finishing(self) -> None:
         """标记当前 worker 任务「已拿到结果，正在收尾」。
 
@@ -2122,7 +2202,19 @@ class ProjectAgent:
             except Exception:
                 split = ""
             instr = worker_instr + ("\n\n" + split if split else "")
-            named.append((role, self._run_one(role, self._role_system(role), instr)))
+            # 覆盖键按"角色 + 本次分工"取，避免同角色多路工人共用一个键
+            # （共键会让 board 把不同方向的结果挤成一条）。
+            _auto_seed = (split or worker_note)[:400]
+            step = self._board_new_step(
+                role, split or worker_note[:200],
+                expected_observable="", stop_condition="",
+                coverage_key=f"{role}:auto:" + hashlib.sha1(
+                    _auto_seed.encode("utf-8", "replace")).hexdigest()[:8],
+            )
+            contract = self._board_contract(step)
+            if contract:
+                instr = instr + "\n\n" + contract
+            named.append((role, self._run_one(role, self._role_system(role), instr), step))
 
         self.ctx.wake_finding_review = self._kick_review
         self._ensure_review_loop()
@@ -2132,6 +2224,7 @@ class ProjectAgent:
         pending: set[asyncio.Task] = set()
         task_roles: dict[asyncio.Task, str] = {}
         task_labels: dict[asyncio.Task, str] = {}
+        task_steps: dict[asyncio.Task, dict] = {}
         initial_tasks: set[asyncio.Task] = set()
         delegated_results: list[object] = []
         by_role: dict[str, object] = {}
@@ -2165,10 +2258,13 @@ class ProjectAgent:
             # 不再使用 worker_after_lead_max_sec 对活跃 worker 做 180s 硬砍。
             # 活跃任务由自身进展、turn_must_close 和现有遍次/整场预算收口。
 
-            def _spawn(role: str, coro, *, delegated: bool = False, label: str = "") -> asyncio.Task:
+            def _spawn(role: str, coro, *, delegated: bool = False, label: str = "",
+                       step: dict | None = None) -> asyncio.Task:
                 task = asyncio.create_task(coro)
                 task_roles[task] = role
                 task_labels[task] = label
+                if step:
+                    task_steps[task] = step
                 task_created[task] = time.monotonic()
                 pending.add(task)
                 self._hunt_tasks.add(task)
@@ -2219,18 +2315,42 @@ class ProjectAgent:
                     if not _admit_delegate(role):
                         # 合法但本回合资源已满的保留；非法角色由 delegate 工具提前拒绝。
                         if role in self._roles and role not in ("lead", "research") and not is_review_role(role):
-                            deferred.append({"role": role, "task": task_text})
+                            deferred.append({
+                                "role": role, "task": task_text,
+                                "step_id": raw.get("step_id", ""),
+                                "expected_observable": raw.get("expected_observable", ""),
+                                "stop_condition": raw.get("stop_condition", ""),
+                                "coverage_key": raw.get("coverage_key", ""),
+                            })
                         continue
                     if role not in scheduled_roles:
                         scheduled_roles.append(role)
+                    step = {
+                        "id": str(raw.get("step_id") or ""),
+                        "role": role,
+                        "goal": task_text,
+                        "expected_observable": str(raw.get("expected_observable") or ""),
+                        "stop_condition": str(raw.get("stop_condition") or ""),
+                        "coverage_key": str(raw.get("coverage_key") or ""),
+                    }
+                    if not step["id"]:
+                        # 队列来自旧版本/其它入口时补登一次，保证结果有处可落。
+                        step = self._board_new_step(
+                            role, task_text,
+                            expected_observable=step["expected_observable"],
+                            stop_condition=step["stop_condition"],
+                            coverage_key=step["coverage_key"],
+                        ) or step
+                    contract = self._board_contract(step)
                     instr = (
                         worker_base + "\n\n" + worker_note
                         + f"\n\n【主手指派·本回合新增】{task_text}\n"
                         + "完成这条指派后返回结果；同角色其它指派会按顺序接续，不要并发调用本会话。"
+                        + (("\n\n" + contract) if contract else "")
                     )
                     _spawn(
                         role, self._run_one(role, self._role_system(role), instr),
-                        delegated=True, label=task_text,
+                        delegated=True, label=task_text, step=step,
                     )
                     started.append({"role": role, "task": task_text})
                     names = list(getattr(self.ctx, "task_subagents", None) or [])
@@ -2271,6 +2391,7 @@ class ProjectAgent:
                         by_role[name] = value
                     else:
                         delegated_results.append(value)
+                    self._note_board_result(task_steps.get(t), value, role=name)
                     if name == "lead" and lead_done_at is None:
                         lead_done_at = time.monotonic()
                     if t not in initial_tasks and not isinstance(value, asyncio.CancelledError):
@@ -2367,8 +2488,9 @@ class ProjectAgent:
 
             # 回合开始 / 初始 spawn 前：项目槽接近上限时先回收旧 worker 会话。
             await self._reclaim_stale_worker_slots(scheduled_roles)
-            for name, coro in named:
-                _spawn(name, coro)
+            for entry in named:
+                name, coro = entry[0], entry[1]
+                _spawn(name, coro, step=(entry[2] if len(entry) > 2 else None))
             if research_request:
                 r_reason, r_previous, r_stats = research_request
                 _spawn(

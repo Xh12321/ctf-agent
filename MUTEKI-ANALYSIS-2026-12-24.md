@@ -304,3 +304,29 @@
 | 知识模板回写 | `crates/server/src/runs/knowledge.rs:save` |
 | 提交 outbox / 重试 | `competition_api/submission_outbox.rs`、`submission_retry.rs` |
 | worker 镜像与知识仓 | `docker/worker/Dockerfile`、`curated-packages.txt`、`AGENTS.curated.md` |
+
+---
+
+## 11. L1 落地状态（2026-12-24 已提交代码）
+
+L1 = **共享事实板 + Step 合约**。目标不是复刻 muteki 的黑板服务，而是先消掉
+ctf-agent 最贵的两个浪费：**重复验证已确认的事实**、**重测已排除的方向**。
+
+| 机制 | 实现位置 | 行为 |
+| --- | --- | --- |
+| 事实板台账 | `backend/ctfagent/agents/board.py`（新） | `<workspace>/board.jsonl`，append-only；`step`（一次指派）+ `result`（fact / deadend / no-conclusion）；>512KB 自动压到最近 400 条；坏行跳过、写失败静默 |
+| Step 四要素 | `tools.py` `delegate` schema | `expected_observable` / `stop_condition` / `coverage_key`，缺省给可执行兜底（不拒派） |
+| 覆盖键去重 | `tools.py` 派工前 `coverage_status()` | 同一覆盖键已有结论 → 直接拒派并回放结论摘要，要求换维度 |
+| 工人指令带合约 | `session.py` `_board_contract()` | 派工时把"目标/预期可观察/停止条件/覆盖键 + 必须留 FACT/DEADEND 一行"写进工人 prompt |
+| 结论回填 | `session.py` `_note_board_result()` | 解析 `FACT: … | 证据: …` / `DEADEND: 范围 / 结果`；空手也记 `no-conclusion`（不再静默消失） |
+| 有界投影 | `board.project()` + `loop.py` | 每回合把事实板投影（默认 8KB，按字节截断）注入 lead 与 worker 指令 |
+| 凭据脱敏 | `board._SECRET_RE` | `password=…`、32+ 位 base64/hex 一律不落板，正文换成占位符 |
+| 开关 | `settings.board_enabled` / `board_budget_bytes` | 默认开；关掉即回到"只有对话 + FINDINGS.md"的旧行为，可 A/B 与秒级回滚 |
+
+**验证**：`agents/test_board_step_contract.py` 11 例（往返/截断/坏行/解析/脱敏/去重/合约/会话回填/开关），
+全量回归 **2487 passed / 1 failed（本机环境侧 `test_real_repo_smoke_has_no_fail`）/ 22 skipped**，ruff 全绿。
+唯一行为变化：`ctx.delegated_tasks` 的队列项多了 `step_id`/`expected_observable`/`stop_condition`/`coverage_key`
+四个字段（两处旧断言已同步）。
+
+**未做（留到 L2）**：事实的引擎侧 `verified` 升级（现在 worker 自述一律 `verified=False`）、
+Challenger 的 `supersede_fact` / `peek_step`、near_solve 与 campaign 多旗续跑。

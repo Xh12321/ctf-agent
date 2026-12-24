@@ -410,6 +410,11 @@ class Settings(BaseSettings):
     # 用于 A/B：隔离"机制"与"时间预算"各自的贡献。off 不影响正确性修复
     # （重复提交去重、坏值形状闸、Guard 出口等）。
     mechanisms_profile: str = "all"
+    # 共享事实板（2026-12-24，Muteki 拆解 L1）：每次指派登记一个 step，worker 收尾
+    # 的 FACT/DEADEND 落 board.jsonl；回合与指派注入有界投影。关掉即回到
+    # "只有对话 + FINDINGS.md" 的旧行为（保留开关便于 A/B 与回滚）。
+    board_enabled: bool = True
+    board_budget_bytes: int = 8192
     # 先易后难（2026-12-12 审计 §11）：8h 任务的总旗数取决于先啃简单题，
     # hard 题在有限预算里大概率打不完，先占槽就是白占。默认开。
     benchmark_difficulty_first: bool = True

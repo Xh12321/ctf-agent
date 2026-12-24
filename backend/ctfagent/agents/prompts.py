@@ -1372,6 +1372,7 @@ def _surface_turn_hints(entry_surface) -> str:
 
 TURN_TMPL = """[ctf-agent 编排器 · 第 {turn} 轮]
 {brief_line}
+{board_block}
 ## 当前目标
 {goal_line}
 {flag_progress}
@@ -1419,6 +1420,7 @@ def build_turn_instruction(
     flag_progress: str = "",
     flag_closure: str = "",
     coverage: str = "",
+    board: str = "",
 ) -> str:
     steer_block = ""
     blob = (steering or "").strip()
@@ -1613,8 +1615,14 @@ def build_turn_instruction(
             "你是从者：规划 → 调度并发角色工人；lead 本回合派工与自己动手短验证并行 → 收齐回传 → 先交旗、后补图 → 决策下一步。\n"
             + task_hint + "\n" + open_line
         ).rstrip()
+    # 共享事实板（Muteki 拆解 L1）：已有结论一进来就摆在最前面，避免"重新验证
+    # 已确认的事实、重测已排除的方向"。内容由 board.project() 控制在上限内。
+    board_block = ""
+    if str(board or "").strip():
+        board_block = str(board).strip() + "\n"
     return TURN_TMPL.format(
         turn=turn, goal_line=goal_line, graph_summary=graph_summary or "（空，尚未开始）",
+        board_block=board_block,
         flag_progress=(flag_progress or ""), flag_closure=(flag_closure or ""),
         coverage=(coverage or ""),
         intents=intents or empty_intents,

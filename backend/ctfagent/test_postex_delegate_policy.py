@@ -160,10 +160,12 @@ def test_delegate_network_discovery_needs_no_internal_target(tmp_path, monkeypat
         })
         assert result.get("is_error") is not True
         assert "已排给 lateral" in _text(result)
-        assert ctx.delegated_tasks == [{
-            "role": "lateral",
-            "task": "仅经现有 shell 采集 interfaces routes hosts neighbours，不访问任何新 IP",
-        }]
+        assert len(ctx.delegated_tasks) == 1
+        item = ctx.delegated_tasks[0]
+        # 队列项 2026-12 起携带本步合约（Muteki 拆解 L1）：只钉角色与任务。
+        assert item["role"] == "lateral"
+        assert item["task"] == "仅经现有 shell 采集 interfaces routes hosts neighbours，不访问任何新 IP"
+        assert item["step_id"].startswith("stp_")
         assert ctx.task_subagents == ["web-exploit"]
 
     asyncio.run(scenario())
