@@ -500,3 +500,69 @@ python -m backend.ctfagent.board_replay --json          # 机器可读
 未知场景 + CLI JSON + emit 还原 + `unproven_streak` 单元）；全量 **2542 passed / 1 failed
 （本机环境侧 smoke）/ 22 skipped**，ruff 全绿。
 
+## 17. 选题准入打分：8 小时该把 40 分钟给谁（2026-12-24 已提交代码）
+
+### 17.1 原来缺的是什么
+
+`benchmark.schedule_fill_ids` 是**字典序**，不是分数：覆盖期先开没跑过的 → 覆盖完
+先续啃 → 同档内多旗优先 → 先易后难。每级只能比较一个维度，没地方权衡。
+
+而 8h / 3 车道 / 50 题的真实决策是「空槽出现了，这 40 分钟给哪道题」。muteki
+（v2 榜首满分）写成准入打分：`near_solve +500`、`difficulty_priority = 90 − 45·d`、
+`recent_failure −50`、`dry_defer_waves = 4`。
+
+### 17.2 我们怎么接的
+
+新模块 `engine/admission.py`（纯函数，不读 settings、不碰库）：
+
+```
+分数 = [90 − 45·d]            # difficulty_first 关掉时不计
+     + 500 · progress/flags    # 接近拿下；旗总数未知时按 0.5
+     + 12 · (flags − 1)        # 多旗
+     − 50 · min(dry, 2)        # 干跑（有 attempts、没旗）
+```
+
+**桶结构一个字没动**：`schedule_fill_ids` 仍然先决定"覆盖期只开没跑过的"，打分只
+重排桶内顺序（`scored=True`）。所以 fresh 题不可能被 at-near-solve 的题饿死 ——
+这是 2026-12-12 审计 §11 的硬结论，不能让新机制推翻。
+
+三个诚实说明：
+- `dry_defer_waves=4` 的**波次**我们做不到：调度器没有波次计数器，只有 `attempts` /
+  `progress`，所以用"每次干跑扣一档、最多两档"近似，并在模块头写清不是等价物。
+- 默认**关**（`CTF_AGENT_ADMISSION_SCORED=false`）：开着会改变选题顺序，而干净基线
+  还没跑过。这与 `eval_profile` 的自律同一条 —— 先有可比基线，再换旋钮。
+- 旗数未知时按 0.5：既不当"没进展"，也不当"马上拿下"。
+
+### 17.3 顺手挖出一个真 bug（比新功能更重要）
+
+实盘调用点（`benchmark.py` 约 3005 行）构造 `cand_meta` 时**只带 `id` /
+`unique_code` / `focus_rank` / `total_score`，没有 `config`**。而
+`schedule_fill_ids._difficulty_rank` 读的正是 `s["config"]["difficulty"]` —— 于是：
+
+> **`benchmark_difficulty_first=True`（默认开）在实盘里从来没生效过**，
+> 只有直接传完整题目 dict 的单元测试能看见它。
+
+这就是"机制看着开着、其实空转"的典型样本：消融报告能看出"没拦住"，但看不出
+"键读错了"。已修（`cand_meta` 带 `config`），并加了一条回归用例：同一批候选题，
+带 `config` 时 easy 在前，剥掉 `config` 时退回题号顺序（旧 bug 的样子）。
+
+同时把覆盖桶的准入条件从"attempts ≤ 0"收紧成"attempts ≤ 0 **且** progress ≤ 0"：
+有进展的题被算成没跑过，本身就不自洽，打分一开就会挤掉真正的 fresh 题。
+
+### 17.4 验证
+
+- 新增 `engine/test_admission.py` 16 例：分数本体 7（难度/接近拿下压过难度差/未知
+  旗数 0.5/干跑封顶/拿到旗不罚/多旗只算额外）、排序渲染 CLI 4、调度器接线 5
+  （关掉时逐项等于旧行为、覆盖期不参与竞争、续啃桶内 near-2of3 第一、`cand_meta`
+  回归、默认关）。
+- 全量 **2570 passed / 2 failed（均为本机环境侧已知项）/ 22 skipped**，ruff 全绿。
+  （注：`pytest --tb=no` 才能跑完 —— 9.2 带源码回溯时报 `AST constructor recursion
+  depth mismatch` 的 INTERNALERROR，与代码无关。）
+
+### 17.5 还差的
+
+- **`near_solve` 现在还只看"已交旗数"**，看不到"链子推进到第几跳"（muteki 的 deepchain）。
+  真正的准入应该知道"这道题已经打到第二跳、主机已拿下"，我们现在只有旗数这一个粗信号。
+- **干跑判据也只有"本轮有没有涨旗"**，区分不出"换了方向再试"和"原地重复"（那属于事实板
+  `coverage_key` 的地盘，两个信号还没打通）。
+- **apt 静默缺件**仍未动：容器里 `apt-get install` 失败时工具链缺件，跑完才发现。

@@ -2294,6 +2294,7 @@ def schedule_fill_ids(
     real_attempts: dict[str, int] | None = None,
     scores: dict[str, int] | None = None,
     difficulty_first: bool = False,
+    scored: bool | None = None,
 ) -> list[str]:
     """空槽填充顺序：覆盖期只开未真正跑过的题号；覆盖完先续啃再 0 flag 回头。
 
@@ -2339,26 +2340,69 @@ def schedule_fill_ids(
         except (TypeError, ValueError):
             return 0
 
+    # 准入打分（2026-12-24，Muteki 拆解）：桶**结构**不变（覆盖期仍只开没跑过的），
+    # 只在桶内换成"分数"排序。关掉时逐字节等于旧行为。
+    if scored is None:
+        try:
+            from .config import settings as _settings
+
+            scored = bool(getattr(_settings, "admission_scored", False))
+        except Exception:
+            scored = False
+
+    def _admit(s: dict) -> float:
+        from .engine.admission import score as _score_admit
+
+        value, _why = _score_admit(
+            s,
+            progress=int(progress.get(s["id"], 0) or 0),
+            attempts=int(att.get(s["id"], 0) or 0),
+            difficulty_first=bool(difficulty_first),
+        )
+        return value
+
+    def _bucket_key(s: dict) -> tuple:
+        if not scored:
+            return _difficulty_key(s)
+        return (-_admit(s),) + _difficulty_key(s)
+
+    def _no_progress(s: dict) -> bool:
+        """覆盖桶的准入条件：没有已交的旗。
+
+        2026-12-24：原来只看 attempts，于是"有进展但 attempts 没采到"的题会被当成
+        没跑过 —— 打分一开它就会挤到真正没跑过的题前面。有进展的题一律归 continues，
+        这是数据自洽性问题，与打分开不开无关。
+        """
+        return int(progress.get(s["id"], 0) or 0) <= 0
+
     if any_fresh:
         # 从未 launch 的题优先占槽：短会话幽灵（attempts>0 但 real==0）不得挤掉未开过的题。
-        never = [s for s in items if int(attempts.get(s["id"], 0) or 0) <= 0]
+        never = [s for s in items if int(attempts.get(s["id"], 0) or 0) <= 0 and _no_progress(s)]
         if never:
-            never.sort(key=_difficulty_key)
+            never.sort(key=_bucket_key)
             return [s["id"] for s in never]
-        fresh = [s for s in items if int(att.get(s["id"], 0) or 0) <= 0]
-        fresh.sort(key=_difficulty_key)
+        fresh = [s for s in items if int(att.get(s["id"], 0) or 0) <= 0 and _no_progress(s)]
+        fresh.sort(key=_bucket_key)
         return [s["id"] for s in fresh]
     continues = [s for s in items if int(progress.get(s["id"], 0) or 0) > 0]
     zeros = [s for s in items if int(progress.get(s["id"], 0) or 0) <= 0]
-    continues.sort(key=_difficulty_key)
-    zeros.sort(key=lambda s: (
-        0 if int(att.get(s["id"], 0) or 0) <= 0 else 1,
-        # P87-2（借 rui rank_key）：同档内多旗题优先——一面旗顶一道小题，
-        # 但只有 max_multiflag_concurrent 这一道闸，所以先排进来不会挤爆并发。
-        -_flag_count(s),
-        -_score(s),
-        _difficulty_key(s),
-    ))
+    continues.sort(key=_bucket_key)
+
+    def _zeros_key(s: dict) -> tuple:
+        first = 0 if int(att.get(s["id"], 0) or 0) <= 0 else 1
+        if scored:
+            # 分数里已经含难度/多旗/干跑，不再另外排 —— 否则多旗又会盖过"接近拿下"。
+            return (first, -_admit(s)) + _difficulty_key(s)
+        return (
+            first,
+            # P87-2（借 rui rank_key）：同档内多旗题优先——一面旗顶一道小题，
+            # 但只有 max_multiflag_concurrent 这一道闸，所以先排进来不会挤爆并发。
+            -_flag_count(s),
+            -_score(s),
+            _difficulty_key(s),
+        )
+
+    zeros.sort(key=_zeros_key)
     return [s["id"] for s in continues + zeros]
 
 
@@ -3009,6 +3053,10 @@ async def autopilot_tick(parent_id: str) -> dict:
         "focus_rank": (0 if not _cfg(s).get("no_scene") else 1) * 10_000
                       + focus_index.get(focus_code_key(_uc(s)), 10_000),
         "total_score": _score_of(s),
+        # 2026-12-24 修复：这里原来不带 config，而 schedule_fill_ids 的难度档位
+        # 读的正是 s["config"]["difficulty"] —— 于是"先易后难"在实盘恒等于"未知档"，
+        # 只有在直接传完整题目 dict 的测试里才生效。难度/旗数都从这里进去。
+        "config": _cfg(s),
     } for s in candidates]
     by_id = {s["id"]: s for s in candidates}
     running_mf = sum(1 for s in running if _is_mf(s))

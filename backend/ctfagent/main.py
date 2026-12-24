@@ -97,6 +97,15 @@ async def lifespan(app: FastAPI):
         print(f"[startup] 机制{_mech_desc()}")
     except Exception as e:
         print(f"[startup] 机制档案读取失败：{e}")
+    # 选题准入打分（2026-12-24，Muteki 拆解）：默认关，改了选题顺序的那一组必须能从日志认出来 ——
+    # "别信配置文件，信日志"。
+    try:
+        from .config import settings as _st
+
+        _adm = "开（接近拿下优先）" if bool(getattr(_st, "admission_scored", False)) else "关（稳序：先易后难/多旗优先）"
+        print(f"[startup] 准入打分={_adm}")
+    except Exception as e:
+        print(f"[startup] 准入打分读取失败：{e}")
     # 评测参数对照（2026-12-24）：跑之前就知道自己的预算离 TSecBench v2 参照值差多远。
     try:
         from .engine.eval_profile import render as _eval_render
