@@ -3,7 +3,10 @@
 # 用法:bash <REPO>/tools/tsecbench_status.sh [unique_code ...]
 # 凭据:环境变量 TSEC_BASE / TSEC_TOKEN,缺省从 uploads/agent提示词接入.txt 自动提取
 set -u
-BASE="${TSEC_BASE:-https://tsecbench.zc.tencent.com}"
+# 接入文档下发的是 BENCHMARK_BASE_URL（与 BENCHMARK_TOKEN 配套）；TSEC_BASE 是旧名字。
+# 两者都可能带 /openapi/v1，这里统一裁掉，后面自己拼。
+BASE="${BENCHMARK_BASE_URL:-${TSEC_BASE:-https://tsecbench.zc.tencent.com}}"
+BASE="${BASE%/}"; BASE="${BASE%/openapi/v1}"
 
 extract_token() {
 python3 - <<'PYEOF'
@@ -22,7 +25,8 @@ print(m.group(1) if m else '')
 PYEOF
 }
 
-TOKEN="${TSEC_TOKEN:-$(extract_token)}"
+# 文档下发的变量名是 BENCHMARK_TOKEN；TSEC_TOKEN 是旧名字。
+TOKEN="${BENCHMARK_TOKEN:-${TSEC_TOKEN:-$(extract_token)}}"
 if [ -z "${TOKEN:-}" ]; then
   echo "[-] 未找到 BENCHMARK_TOKEN(设 TSEC_TOKEN 或检查 uploads/agent提示词接入.txt)"
   exit 1

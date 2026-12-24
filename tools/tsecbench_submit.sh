@@ -5,7 +5,10 @@
 set -u
 [ $# -lt 2 ] && { echo "usage: $0 <unique_code> <flag>"; exit 1; }
 UC="$1"; FLAG="$2"
-BASE="${TSEC_BASE:-https://tsecbench.zc.tencent.com}"
+# 接入文档下发的是 BENCHMARK_BASE_URL（与 BENCHMARK_TOKEN 配套）；TSEC_BASE 是旧名字。
+# 两者都可能带 /openapi/v1，这里统一裁掉，后面自己拼。
+BASE="${BENCHMARK_BASE_URL:-${TSEC_BASE:-https://tsecbench.zc.tencent.com}}"
+BASE="${BASE%/}"; BASE="${BASE%/openapi/v1}"
 
 extract_token() {
 python3 - <<'PYEOF'
@@ -24,7 +27,8 @@ print(m.group(1) if m else '')
 PYEOF
 }
 
-TOKEN="${TSEC_TOKEN:-$(extract_token)}"
+# 文档下发的变量名是 BENCHMARK_TOKEN；TSEC_TOKEN 是旧名字。
+TOKEN="${BENCHMARK_TOKEN:-${TSEC_TOKEN:-$(extract_token)}}"
 [ -z "${TOKEN:-}" ] && { echo "[-] 未找到 BENCHMARK_TOKEN(设 TSEC_TOKEN 或检查 uploads/agent提示词接入.txt)"; exit 1; }
 
 echo "== submit $UC"
@@ -32,7 +36,8 @@ RESP=$(curl -s -m 30 "$BASE/openapi/v1/challenges/submit" -X POST \
   -H "Content-Type: application/json" -H "BENCHMARK_TOKEN: $TOKEN" \
   -d "{\"unique_code\":\"$UC\",\"flag\":\"$FLAG\"}")
 echo "$RESP"
-if ! echo "$RESP" | grep -q '"correct":true'; then
+# 容忍空格：平台是 FastAPI 紧凑输出，但本地桩/中间层未必 —— 判定不该依赖空白字符。
+if ! echo "$RESP" | grep -Eq '"correct"[[:space:]]*:[[:space:]]*true'; then
   echo "[-] flag 未通过,不执行 close"
   # 诱饵协议(通用,不含题目信息):submit 拒绝 ≠ 推错,固定走三步排查
   cat <<'DECOY'

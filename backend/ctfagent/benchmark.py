@@ -323,7 +323,13 @@ class BenchmarkClient:
     """Challenges API 薄封装（BENCHMARK_TOKEN 头鉴权）。"""
 
     def __init__(self, base_url: str, token: str, timeout: int = 30) -> None:
-        self.base = (base_url or "").rstrip("/")
+        base = (base_url or "").strip().rstrip("/")
+        # 平台下发的 BASE_URL 到底带不带 `/openapi/v1` 没有写死（文档只说"跑分API的BASE_URL"，
+        # 而路径都带 `/openapi/v1`）。两种写法都接受，否则照文档填错一个后缀就是
+        # `[not_found] 未知路径` 这种最难查的错。
+        if base.endswith("/openapi/v1"):
+            base = base[: -len("/openapi/v1")]
+        self.base = base
         self.token = token or ""
         self.timeout = timeout
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .llm_gateway import (
@@ -289,8 +289,17 @@ class Settings(BaseSettings):
     github_repo: str = "ctf-agent"
     github_token: str = ""
 
-    benchmark_base_url: str = ""
-    benchmark_token: str = ""
+    # 平台下发用的就是 BENCHMARK_BASE_URL / BENCHMARK_TOKEN（接入文档 §1 的鉴权头同名）。
+    # 只认 CTF_AGENT_ 前缀会让照文档操作的人卡在"未配置 BENCHMARK_BASE_URL"上 ——
+    # 而报错信息里写的正是这个名字，最难联想到"其实是前缀不对"。
+    benchmark_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("CTF_AGENT_BENCHMARK_BASE_URL", "BENCHMARK_BASE_URL"),
+    )
+    benchmark_token: str = Field(
+        default="",
+        validation_alias=AliasChoices("CTF_AGENT_BENCHMARK_TOKEN", "BENCHMARK_TOKEN"),
+    )
     # 短 Explore：每个明确任务只完成一个 Intent，并在片尾关闭该角色 Pi。
     # 角色名逗号分隔；普通 worker 不在此列表中，仍按原逻辑池化。
     explore_roles: str = "recon"
