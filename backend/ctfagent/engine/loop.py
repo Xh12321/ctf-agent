@@ -1971,9 +1971,14 @@ def _completion_state(agent, *, goal: bool, exhausted: bool, pause_reason: str |
 
 
 def _ultimate_goal_met(graph: dict, agent, objective: str | None) -> bool:
-    """已有至少一个赛道终极目标（须已验证）。红队达一即等于可停机。"""
+    """已有至少一个赛道终极目标（须已验证）。红队达一即等于可停机。
+
+    flag 场景按 campaign 规则（2026-12-24）：总旗数已知且没拿满时继续，不因为
+    "第一面旗到手"就关题——tsecbench v2 平均每题两面旗。
+    """
     if getattr(agent.ctx, "goal_reached", False):
         return True
+    from ..config import settings
     from ..objective import hard_stop_exempt, normalize_objective, objective_allows_flag
     from ..memory.achievements import detect_achievements
 
@@ -1981,12 +1986,19 @@ def _ultimate_goal_met(graph: dict, agent, objective: str | None) -> bool:
     allows = objective_allows_flag(obj)
     ach = detect_achievements(graph, allows_flag=allows)
     _, high, critical = _verified_findings_snapshot(graph)
+    cfg = ((getattr(agent.ctx, "project", None) or {}).get("config") or {})
+    if not isinstance(cfg, dict):
+        cfg = {}
     return hard_stop_exempt(
         obj,
         flags_correct=int(getattr(agent.ctx, "flags_correct", 0) or 0),
         achievements=ach,
         verified_high=high,
         verified_critical=critical,
+        flags_needed=int(getattr(agent.ctx, "flags_needed", 0) or 0),
+        flags_needed_known=bool(getattr(agent.ctx, "flags_needed_known", False)),
+        flag_count=cfg.get("flag_count"),
+        campaign=bool(getattr(settings, "campaign_multi_flag", True)),
     )
 
 

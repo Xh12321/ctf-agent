@@ -579,10 +579,32 @@ def hard_stop_exempt(
     verified_high: int = 0,
     verified_critical: int = 0,
     untested_types: int | None = None,
+    flags_needed: int | None = None,
+    flags_needed_known: bool = False,
+    flag_count: int | None = None,
+    campaign: bool = True,
 ) -> bool:
+    """是否已达成"可以停机"的终极目标。
+
+    FLAG 场景（2026-12-24，muteki campaign 模式）：拿到**一面**旗不等于收工。TSecBench v2
+    是 50 题 / 100 flag，平均每题多旗——muteki 在 campaign 模式下会一直在同一个会话里跑到
+    平台确认全部 flag 为止。这里同规则，但只在"总旗数**确实已知**"时才续跑
+    （`flags_needed_known` / 显式 `flag_count`），估出来的数字永不据此收工。
+    `campaign=False` 恢复旧行为（第一面旗就停），便于回滚与 A/B。
+    """
     o = normalize_objective(obj)
     if o == FLAG:
-        return int(flags_correct or 0) > 0
+        correct = int(flags_correct or 0)
+        if correct <= 0:
+            return False
+        if campaign:
+            needed = ctf_needed_flags(
+                flags_needed=flags_needed if flags_needed_known else None,
+                flag_count=flag_count,
+            )
+            if needed > correct:
+                return False
+        return True
     if untested_types is not None and int(untested_types) > 0:
         return False
     return (int(verified_high or 0) + int(verified_critical or 0)) > 0

@@ -23,9 +23,13 @@ Fact–Goal–Step 图上，每一步只给 worker 一个有界投影——所�
 1. **永不抛异常**：台账坏了不能让主流程失败（与 `findings_ledger` 同源约定）。
 2. append-only + `O_APPEND` 原子写；文件超 512KB 时压到最近 400 条记录。
 3. 不落疑似凭据原文（复用 `findings_ledger` 的判定）。
-4. L1 阶段 `fact` 一律 `verified=False`：worker 的自我陈述是"主张"，不是"证据"。
-   引擎侧已确认的结论（`report_finding` / 图上的 finding）后续可以把对应条目升级，
-   在那之前不要把 claimed fact 当成已验事实渲染给模型。
+4. `fact` 写进来时一律 `verified=False`：worker 的自我陈述是"主张"，不是"证据"。
+   引擎侧做**确定性复核**（L2）：证据文件真实存在且非空 / 事实里的关键串在证据里
+   命中 / 两个不同角色独立报告一致 → 追加一条 `verify` 行把这条升级成已核。
+   复核结果单独成行，不覆写原记录（append-only 不变）。
+5. 连续 `board_challenge_after` 步没有新事实时，投影里追加**挑战者**段落：让 lead
+   要么作废一条过时结论（`supersede`），要么换异构角色 + 全新覆盖键——这是 muteki
+   Challenger 的最小版本（它用 ≥6 步 + `peek_step` + `supersede_fact`）。
 """
 from __future__ import annotations
 
@@ -36,6 +40,10 @@ import time
 from pathlib import Path
 
 BOARD_NAME = "board.jsonl"
+# 复核时只读证据文件的前若干字节：足够判断"引文命中"，又不至于把大 pcap 读进内存。
+EVIDENCE_HEAD_BYTES = 4096
+# 一次投影最多复核多少条历史结论（新点进来的为 0，历史积压分批消化）。
+VERIFY_BATCH = 8
 MAX_BYTES = 512 * 1024
 KEEP_RECORDS = 400
 DEFAULT_BUDGET = 8192
@@ -323,6 +331,222 @@ def coverage_status(workspace_dir: str | None, key: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------- 复核（L2）
+
+# "引文命中"用词覆盖率判定：事实里 ≥4 字符的词有多少能在证据文件开头找到。
+# 比"某个长 token 命中"稳：真实日志里事实往往是多词短语，而不是一个 32 位 hash。
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]{4,}")
+QUOTE_HIT_RATIO = 0.6
+
+
+def _verify_enabled() -> bool:
+    try:
+        from ..config import settings
+
+        return bool(getattr(settings, "board_verify_enabled", True))
+    except Exception:
+        return True
+
+
+def _workspace_file(workspace_dir: str | None, rel: str) -> Path | None:
+    """把台账里的证据路径解析成工作区内的真实文件（越界的一律不认）。"""
+    ws = str(workspace_dir or "").strip()
+    if not ws:
+        return None
+    try:
+        root = Path(ws).resolve()
+        target = (root / str(rel)).resolve()
+        target.relative_to(root)  # 拒绝 ../ 与绝对路径逃逸
+    except Exception:
+        return None
+    try:
+        return target if target.is_file() and target.stat().st_size > 0 else None
+    except Exception:
+        return None
+
+
+def _quote_hit(paths: list[Path], text: str) -> str:
+    """事实里的词是否真有出处。返回命中的文件名（未命中返回空串）。
+
+    覆盖率 ≥ `QUOTE_HIT_RATIO` 才算命中：证据文件是 worker 自己产出的日志，
+    它把结论里的关键短语写进去，说明这条结论确实来自那次观测，而不是凭空总结。
+    """
+    tokens: list[str] = []
+    for word in _TOKEN_RE.findall(str(text or "")):
+        low = word.lower()
+        if low not in tokens:
+            tokens.append(low)
+    tokens = tokens[:12]
+    if len(tokens) < 2:
+        return ""
+    for path in paths:
+        try:
+            head = path.read_bytes()[:EVIDENCE_HEAD_BYTES].decode("utf-8", "replace").lower()
+        except Exception:
+            continue
+        matched = sum(1 for token in tokens if token in head)
+        if matched / len(tokens) >= QUOTE_HIT_RATIO:
+            return path.name
+    return ""
+
+
+def _norm_fact(text: str) -> str:
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(text or "").lower())[:60]
+
+
+def _verify_reason(
+    workspace_dir: str | None, row: dict, results: list[dict],
+) -> tuple[bool, str]:
+    """对一条 fact 做确定性复核，返回 (verified, reason)。
+
+    判据（任一条成立即算已核）：
+    1. 证据在工作区里真实存在且非空 —— worker 必须真产出过文件；
+    2. 同一结论被**另一个角色**独立报告过（两路一致）。
+    "关键串命中证据开头"只用来加强(1)的说明，不单独成立。
+    """
+    paths = [p for p in (
+        _workspace_file(workspace_dir, ev) for ev in (row.get("evidence") or [])
+    ) if p is not None]
+    if paths:
+        hit = _quote_hit(paths, str(row.get("text") or ""))
+        names = "、".join(p.name for p in paths[:2])
+        return True, f"证据存在（{names}{'，引文命中' if hit else ''}）"
+    norm = _norm_fact(row.get("text"))
+    role = str(row.get("role") or "")
+    if norm:
+        for other in results:
+            if other is row or str(other.get("kind")) != "fact":
+                continue
+            if str(other.get("role") or "") == role:
+                continue
+            if _norm_fact(other.get("text")) == norm:
+                return True, f"两路独立报告一致（{role or '?'} / {other.get('role') or '?'}）"
+    return False, "仅 worker 自述，未核对"
+
+
+def verify_results(workspace_dir: str | None, *, limit: int = VERIFY_BATCH) -> int:
+    """给还没复核过的 fact 追加 `verify` 行。返回本次复核条数。永不抛异常。"""
+    if not enabled() or not _verify_enabled():
+        return 0
+    try:
+        rows = records(workspace_dir)
+        if not rows:
+            return 0
+        done = {str(r.get("step") or "") for r in rows if r.get("type") == "verify"}
+        results = [r for r in rows if r.get("type") == "result"]
+        todo = [
+            r for r in results
+            if str(r.get("kind")) == "fact" and str(r.get("step") or "") not in done
+        ][: max(0, int(limit))]
+        count = 0
+        for row in todo:
+            ok, reason = _verify_reason(workspace_dir, row, results)
+            if append(workspace_dir, {
+                "type": "verify",
+                "step": str(row.get("step") or ""),
+                "verified": bool(ok),
+                "reason": _clip(reason, 160),
+            }) is not None:
+                count += 1
+        return count
+    except Exception:
+        return 0
+
+
+def _verify_map(rows: list[dict]) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for row in rows:
+        if row.get("type") != "verify":
+            continue
+        out[str(row.get("step") or "")] = {
+            "verified": bool(row.get("verified")),
+            "reason": str(row.get("reason") or ""),
+        }
+    return out
+
+
+# ---------------------------------------------------------------- 作废 / 挑战者
+
+
+def supersede(workspace_dir: str | None, ref: str, *, reason: str = "", role: str = "") -> dict | None:
+    """退役一条过时结论（muteki 的 `submit-fact --supersedes`）。
+
+    不删原记录：追加一条 `supersede` 行，投影里把被作废的事实挪进「已作废」。
+    """
+    if not enabled():
+        return None
+    ref = str(ref or "").strip()
+    if not ref:
+        return None
+    return append(workspace_dir, {
+        "type": "supersede",
+        "ref": ref,
+        "role": str(role or ""),
+        "reason": _clip(reason, 200),
+    })
+
+
+def _superseded_map(rows: list[dict]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for row in rows:
+        if row.get("type") != "supersede":
+            continue
+        out[str(row.get("ref") or "")] = str(row.get("reason") or "")
+    return out
+
+
+def challenge_threshold() -> int:
+    try:
+        from ..config import settings
+
+        return max(2, int(getattr(settings, "board_challenge_after", 6) or 6))
+    except Exception:
+        return 6
+
+
+def challenge_state(
+    workspace_dir: str | None, *, after: int | None = None, limit: int = 6,
+) -> dict:
+    """连续多少步没有新事实（muteki Challenger 的触发条件）。"""
+    threshold = int(after or challenge_threshold())
+    empty = {"needed": False, "since_fact": 0, "threshold": threshold, "roles": [], "steps": []}
+    try:
+        rows = records(workspace_dir)
+    except Exception:
+        return empty
+    steps = {str(r.get("id")): r for r in rows if r.get("type") == "step"}
+    results = [r for r in rows if r.get("type") == "result"]
+    if not results:
+        return empty
+    last_fact = -1
+    for idx, row in enumerate(results):
+        if str(row.get("kind")) == "fact":
+            last_fact = idx
+    since = len(results) - 1 - last_fact
+    stale: list[dict] = []
+    roles: list[str] = []
+    for row in results[last_fact + 1:][-max(1, limit):]:
+        sid = str(row.get("step") or "")
+        step = steps.get(sid) or {}
+        role = str(row.get("role") or step.get("role") or "")
+        if role and role not in roles:
+            roles.append(role)
+        stale.append({
+            "id": sid,
+            "role": role,
+            "goal": str(step.get("goal") or "")[:120],
+            "kind": str(row.get("kind") or ""),
+            "text": _clip(str(row.get("text") or ""), 120),
+        })
+    return {
+        "needed": since >= threshold,
+        "since_fact": since,
+        "threshold": threshold,
+        "roles": roles,
+        "steps": stale,
+    }
+
+
 # ---------------------------------------------------------------- 投影
 
 
@@ -340,6 +564,33 @@ def _dedupe(items: list[str], *, limit: int) -> list[str]:
     return out
 
 
+def _challenge_block(workspace_dir: str | None) -> str:
+    """连续无新事实时追加的挑战者段落（muteki Challenger 的最小版本）。"""
+    try:
+        state = challenge_state(workspace_dir)
+    except Exception:
+        return ""
+    if not state.get("needed"):
+        return ""
+    roles = "、".join(state.get("roles") or []) or "未知角色"
+    lines = [
+        f"### 挑战者：连续 {state['since_fact']} 步没有新事实",
+        f"最近这 {len(state.get('steps') or [])} 步都落在 {roles} 上，且没有产出新结论——"
+        "继续在同一角色上加注大概率只是换 payload 重试。",
+    ]
+    for step in (state.get("steps") or [])[-4:]:
+        lines.append(
+            f"- [{step.get('id') or '?'}] {step.get('role') or '?'}"
+            f"（{step.get('kind') or '?'}）：{_clip(str(step.get('text') or step.get('goal') or ''), 90)}"
+        )
+    lines.append(
+        "下一步至少做一件：① 如果上面某条事实已被证伪，用 `delegate(supersedes=\"<步骤id>\", "
+        "supersede_reason=\"<为什么作废>\")` 退掉它；② 换一个**不在上面这些角色里**的角色，"
+        "并给一个全新的 coverage_key；③ 若判定该方向整体不可行，落一条 `DEADEND: <范围> / <观测>` 收口。"
+    )
+    return "\n".join(lines)
+
+
 def project(
     workspace_dir: str | None,
     *,
@@ -354,20 +605,42 @@ def project(
     """
     if not enabled():
         return ""
+    # 每次投影顺手复核一小批历史结论（新增的为 0 成本；历史积压分批消化）。
+    try:
+        verify_results(workspace_dir)
+    except Exception:
+        pass
     rows = records(workspace_dir)
     if not rows:
         return ""
     steps = {str(r.get("id")): r for r in rows if r.get("type") == "step"}
     results = [r for r in rows if r.get("type") == "result"]
+    vmap = _verify_map(rows)
+    dead = _superseded_map(rows)
 
-    facts = _dedupe(
+    def _fact_line(row: dict) -> str:
+        sid = str(row.get("step") or "")
+        state = vmap.get(sid) or {}
+        mark = "✅ 已核" if state.get("verified") else "⚠️ 未核"
+        note = str(state.get("reason") or "")
+        line = f"- {mark}：" + _clip(str(row.get("text") or ""), 220)
+        if row.get("evidence"):
+            line += f"（证据: {', '.join(row.get('evidence') or [])}）"
+        if note:
+            line += f"［{note}］"
+        return line
+
+    live_facts = [r for r in results if r.get("kind") == "fact" and str(r.get("step") or "") not in dead]
+    facts = _dedupe([_fact_line(r) for r in live_facts], limit=max_facts)
+    retired = _dedupe(
         [
-            "- " + _clip(str(r.get("text") or ""), 220)
-            + (f"（证据: {', '.join(r.get('evidence') or [])}）" if r.get("evidence") else "")
+            "- " + _clip(str(r.get("text") or ""), 160)
+            + (f"（作废原因: {_clip(dead.get(str(r.get('step') or '')), 80)}）"
+               if dead.get(str(r.get("step") or "")) else "")
             for r in results
-            if r.get("kind") == "fact"
+            if r.get("kind") == "fact" and str(r.get("step") or "") in dead
         ],
-        limit=max_facts,
+        limit=3,
     )
     deadends = _dedupe(
         ["- " + _clip(str(r.get("text") or ""), 200) for r in results if r.get("kind") == "deadend"],
@@ -383,17 +656,22 @@ def project(
 
     blocks: list[str] = [
         "## 共享事实板（本局结论，不是对话摘要）",
-        "这是队友已经交出的结论；**不要重新验证已确认的事实，也不要重测已排除的方向**。"
-        "要细节就用工具读证据文件或问图上对应的步骤。",
+        "这是队友已经交出的结论；**不要重新验证已核的事实，也不要重测已排除的方向**。"
+        "标「未核」的只是某个工人的自述：可以直接用，但动手前用一次真实命令/请求确认。",
     ]
     if facts:
-        blocks.append("### 已确认（claimed，未经引擎复核）\n" + "\n".join(facts))
+        blocks.append("### 已确认\n" + "\n".join(facts))
+    if retired:
+        blocks.append("### 已作废（被后续证据推翻，不要再当依据）\n" + "\n".join(retired))
     if deadends:
         blocks.append("### 已排除（有界否定：只覆盖括号里的测试范围）\n" + "\n".join(deadends))
     if pending:
         blocks.append("### 在途\n" + "\n".join(pending))
     if keys:
         blocks.append(f"### 覆盖键\n已测 {len(keys)} 条；新指派请换一个未测的维度。")
+    challenge = _challenge_block(workspace_dir)
+    if challenge:
+        blocks.append(challenge)
 
     text = "\n\n".join(blocks)
     if len(text.encode("utf-8")) <= budget_bytes:
@@ -420,9 +698,16 @@ def stats(workspace_dir: str | None) -> dict:
     for row in results:
         key = str(row.get("kind") or "unknown")
         kinds[key] = kinds.get(key, 0) + 1
+    vmap = _verify_map(rows)
+    dead = _superseded_map(rows)
+    challenge = challenge_state(workspace_dir)
     return {
         "steps": len(steps),
         "results": len(results),
         "kinds": kinds,
         "with_evidence": sum(1 for r in results if r.get("evidence")),
+        "verified": sum(1 for v in vmap.values() if v.get("verified")),
+        "superseded": len(dead),
+        "since_fact": challenge.get("since_fact", 0),
+        "challenge_needed": bool(challenge.get("needed")),
     }

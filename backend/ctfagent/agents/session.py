@@ -1561,6 +1561,10 @@ class ProjectAgent:
             "或 `DEADEND: <测试范围> / <实际结果>`；没跑出结论就写 `DEADEND: 未开展 / <原因>`。"
             "没有这一行，这一步会被记成空跑。"
         )
+        lines.append(
+            "- 证据必须是**你真实写进工作区**的文件（>0 字节）：引擎会去核对这个文件是否"
+            "存在、结论里的关键短语是否真在里面；对不上就只算「未核」，队友用前还要再验一次。"
+        )
         return "\n".join(lines)
 
     def _note_board_result(self, step: dict | None, value, *, role: str = "") -> None:

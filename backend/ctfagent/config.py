@@ -415,6 +415,16 @@ class Settings(BaseSettings):
     # "只有对话 + FINDINGS.md" 的旧行为（保留开关便于 A/B 与回滚）。
     board_enabled: bool = True
     board_budget_bytes: int = 8192
+    # L2：引擎侧确定性复核（证据文件真实存在/两路一致）把 claimed fact 升级成已核，
+    # 投影里用 ✅/⚠️ 区分"可直接用"和"用前先自己确认一次"。
+    board_verify_enabled: bool = True
+    # L2：连续这么多步没有新事实 → 投影追加"挑战者"段落，逼 lead 换异构角色或
+    # 作废旧结论（muteki 的 Challenger 用 ≥6 步）。
+    board_challenge_after: int = 6
+    # L2：campaign 续跑（muteki 同名机制）。总旗数**已知**且未拿满时，拿到第一面旗
+    # 不算收工——tsecbench v2 是 50 题 / 100 flag，提前关题等于白丢半面旗。关掉恢复
+    # "第一面旗就停"的旧行为。
+    campaign_multi_flag: bool = True
     # 先易后难（2026-12-12 审计 §11）：8h 任务的总旗数取决于先啃简单题，
     # hard 题在有限预算里大概率打不完，先占槽就是白占。默认开。
     benchmark_difficulty_first: bool = True

@@ -43,7 +43,10 @@ def test_step_and_result_roundtrip(tmp_path):
     text = board.project(ws)
     assert "共享事实板" in text
     assert "80/tcp open http nginx" in text
-    assert "不要重新验证已确认的事实" in text
+    assert "不要重新验证" in text
+    # 证据文件不存在 → 只是"worker 自述"，不得渲染成已核
+    assert "⚠️ 未核" in text
+    assert "✅ 已核" not in text
 
 
 def test_projection_is_bounded(tmp_path):
@@ -221,3 +224,134 @@ def test_board_disabled_is_noop(tmp_path, monkeypatch):
     assert board.new_step(str(tmp_path), role="recon", goal="x") is None
     assert board.project(str(tmp_path)) == ""
     assert not (tmp_path / "board.jsonl").exists()
+
+
+# ---------------------------------------------------------------- L2：引擎侧复核
+
+
+def test_evidence_file_upgrades_fact_to_verified(tmp_path):
+    ws = str(tmp_path)
+    (tmp_path / "loot").mkdir()
+    (tmp_path / "loot" / "nmap.txt").write_text(
+        "PORT   STATE SERVICE\n80/tcp open  http    nginx 1.18.0\n", encoding="utf-8")
+    step = board.new_step(ws, role="recon", goal="nmap top-100")
+    board.record_result(
+        ws, step, kind="fact",
+        text="80/tcp open http nginx 1.18.0", evidence=["loot/nmap.txt"],
+    )
+    board.verify_results(ws)
+    text = board.project(ws)
+    assert "✅ 已核" in text
+    assert "引文命中" in text
+    assert board.stats(ws)["verified"] == 1
+
+
+def test_evidence_outside_workspace_is_not_evidence(tmp_path):
+    ws = str(tmp_path)
+    for ev in ("/etc/passwd", "../escape.txt"):
+        (tmp_path.parent / "escape.txt").write_text("flag{outside}", encoding="utf-8")
+        step = board.new_step(ws, role="rce-hunt", goal="读文件")
+        board.record_result(ws, step, kind="fact", text="拿到 /etc/shadow", evidence=[ev])
+    board.verify_results(ws)
+    text = board.project(ws)
+    assert "✅ 已核" not in text
+    assert board.stats(ws)["verified"] == 0
+
+
+def test_two_roles_agreeing_counts_as_verified(tmp_path):
+    ws = str(tmp_path)
+    body = "入口 10.0.0.5:8080 是 tomcat，/manager 可访问"
+    for role in ("recon", "web-exploit"):
+        step = board.new_step(ws, role=role, goal="确认入口")
+        board.record_result(ws, step, kind="fact", text=body)
+    board.verify_results(ws)
+    text = board.project(ws)
+    assert "✅ 已核" in text
+    assert "两路独立报告一致" in text
+
+
+def test_same_role_repeating_itself_is_not_verified(tmp_path):
+    ws = str(tmp_path)
+    for _ in range(3):
+        step = board.new_step(ws, role="web-exploit", goal="重复确认")
+        board.record_result(ws, step, kind="fact", text="存在 SQL 注入")
+    board.verify_results(ws)
+    assert board.stats(ws)["verified"] == 0
+
+
+def test_verify_only_runs_once_per_fact(tmp_path):
+    ws = str(tmp_path)
+    step = board.new_step(ws, role="recon", goal="扫")
+    board.record_result(ws, step, kind="fact", text="结论", evidence=["loot/x.txt"])
+    assert board.verify_results(ws) == 1
+    assert board.verify_results(ws) == 0
+    assert len([r for r in board.records(ws) if r["type"] == "verify"]) == 1
+
+
+def test_supersede_retires_fact(tmp_path):
+    ws = str(tmp_path)
+    (tmp_path / "loot").mkdir()
+    (tmp_path / "loot" / "a.txt").write_text("首轮观测：可用", encoding="utf-8")
+    step = board.new_step(ws, role="web-exploit", goal="试 upload")
+    board.record_result(ws, step, kind="fact", text="upload 可写", evidence=["loot/a.txt"])
+    board.verify_results(ws)
+    assert "✅ 已核" in board.project(ws)
+
+    assert board.supersede(ws, step["id"], reason="第二轮发现是只读挂载") is not None
+    text = board.project(ws)
+    assert "### 已作废" in text
+    assert "第二轮发现是只读挂载" in text
+    assert "✅ 已核" not in text
+    assert board.stats(ws)["superseded"] == 1
+
+
+# ---------------------------------------------------------------- L2：挑战者
+
+
+def test_challenger_appears_after_n_steps_without_fact(tmp_path, monkeypatch):
+    from backend.ctfagent.config import settings
+
+    monkeypatch.setattr(settings, "board_challenge_after", 3, raising=False)
+    ws = str(tmp_path)
+    for i in range(3):
+        step = board.new_step(ws, role="web-exploit", goal=f"换 payload {i}")
+        board.record_result(ws, step, kind="deadend", text=f"waf 拦了 payload-{i}")
+    state = board.challenge_state(ws)
+    assert state["needed"] is True
+    assert state["since_fact"] == 3
+    assert state["roles"] == ["web-exploit"]
+    text = board.project(ws)
+    assert "挑战者：连续 3 步没有新事实" in text
+    assert "supersedes=" in text
+    assert "不在上面这些角色里" in text
+
+    # 新事实一来，挑战者立刻消失
+    step = board.new_step(ws, role="recon", goal="gd 目录爆破")
+    board.record_result(ws, step, kind="fact", text="找到 /backup.zip")
+    assert board.challenge_state(ws)["needed"] is False
+    assert "挑战者" not in board.project(ws)
+
+
+def test_delegate_supersedes_and_challenge_hint(tmp_path, monkeypatch):
+    async def fake_emit(*_a, **_kw):
+        return {}
+
+    monkeypatch.setattr(tools_mod, "emit", fake_emit)
+    from backend.ctfagent.config import settings
+
+    monkeypatch.setattr(settings, "board_challenge_after", 2, raising=False)
+    ctx = _ctx(tmp_path)
+    ws = str(tmp_path)
+    stale = board.new_step(ws, role="recon", goal="扫入口")
+    board.record_result(ws, stale, kind="deadend", text="全端口过滤")
+    stale2 = board.new_step(ws, role="recon", goal="再扫入口")
+    board.record_result(ws, stale2, kind="deadend", text="还是过滤")
+
+    result = asyncio.run(_delegate(ctx)({
+        "role": "recon", "task": "换 udp 再扫一次入口",
+        "supersedes": stale["id"], "supersede_reason": "已有更完整的端口结论",
+    }))
+    text = result["content"][0]["text"]
+    assert "已作废旧结论" in text
+    assert "连续" in text and "没有新事实" in text
+    assert board.stats(ws)["superseded"] == 1

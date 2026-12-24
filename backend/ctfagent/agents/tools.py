@@ -4691,6 +4691,11 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                 "coverage_key": {"type": "string",
                          "description": "可选·覆盖键：这条指派覆盖的稳定标识"
                                         "（例：upload.php|文件包含）。同一键已测过会被拒"},
+                "supersedes": {"type": "string",
+                               "description": "可选·作废哪一步的旧结论（步骤 id，如 stp_0003）："
+                                              "被推翻的事实会退出事实板，不再是行动依据"},
+                "supersede_reason": {"type": "string",
+                                     "description": "可选·作废原因（一句话：新证据/新观测）"},
             },
             "required": ["role", "task"],
         },
@@ -4727,6 +4732,19 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             cov = f"{role}:" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:10]
         from . import board as _board
         _ws = str(getattr(ctx, "workspace_dir", "") or "")
+        # 作废旧结论（muteki `submit-fact --supersedes`）：证据推翻了某条事实时，
+        # 必须显式退掉它，否则后续回合还会拿它当依据。
+        sup = str((args or {}).get("supersedes") or "").strip()[:24]
+        superseded = False
+        if sup:
+            try:
+                superseded = _board.supersede(
+                    _ws, sup,
+                    reason=str((args or {}).get("supersede_reason") or ""),
+                    role=role,
+                ) is not None
+            except Exception:
+                superseded = False
         try:
             prior = _board.coverage_status(_ws, cov)
         except Exception:
@@ -4775,9 +4793,20 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         except Exception:
             pass
         step_note = f"（步骤 {(step or {}).get('id')}）" if step else ""
+        extra = f"\n已作废旧结论 {sup}（后续回合不再把它当依据）。" if superseded else ""
+        # 卡住时点一句：同一角色连续 N 步没新事实，再派它多半只是换 payload 重试。
+        try:
+            chal = _board.challenge_state(_ws)
+        except Exception:
+            chal = {}
+        if chal.get("needed") and role in (chal.get("roles") or []):
+            extra += (
+                f"\n⚠️ 这个角色已连续 {chal.get('since_fact')} 步没有新事实（事实板里有挑战者段落）："
+                "除非你给了全新维度，否则下一次请换一个不在这些角色里的人。"
+            )
         return _text(
             f"已排给 {role}，本回合会尽快派工{step_note}：{task[:160]}\n"
-            f"本步合约：预期可观察＝{expected[:80]}；停止条件＝{stop[:80]}；覆盖键＝{cov}"
+            f"本步合约：预期可观察＝{expected[:80]}；停止条件＝{stop[:80]}；覆盖键＝{cov}" + extra
         )
 
     @tool(

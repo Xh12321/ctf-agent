@@ -330,3 +330,32 @@ ctf-agent 最贵的两个浪费：**重复验证已确认的事实**、**重测�
 
 **未做（留到 L2）**：事实的引擎侧 `verified` 升级（现在 worker 自述一律 `verified=False`）、
 Challenger 的 `supersede_fact` / `peek_step`、near_solve 与 campaign 多旗续跑。
+
+---
+
+## 12. L2 落地状态（2026-12-24 已提交代码）
+
+L2 = **引擎侧复核 + 挑战者 + campaign 续跑**。三件事分别对应 muteki 的
+`verified fact`、`Challenger(supersede_fact / peek_step)`、`campaign 模式`。
+
+| 机制 | 实现位置 | 行为 |
+| --- | --- | --- |
+| 确定性复核 | `board.verify_results()` | 每条 fact 追加一条 `verify` 行（append-only 不变）。判据：① 证据文件在工作区内真实存在且 >0 字节（越界的 `/etc/passwd`、`../x` 一律不认）；② 同一结论被**另一个角色**独立报告；"关键串命中证据开头"只用来加强①的说明 |
+| 复核可见化 | `board.project()` | 事实按 `✅ 已核 / ⚠️ 未核` 渲染，并写清"未核＝某个工人的自述，用前先自己确认一次" |
+| 作废旧结论 | `board.supersede()` + `delegate(supersedes=, supersede_reason=)` | 被推翻的事实进「已作废」段，不再是行动依据；不删原记录 |
+| 挑战者 | `board.challenge_state()` + 投影段落 | 连续 `board_challenge_after`(6) 步无新事实 → 投影列出最近停滞步骤 + 三个出口（作废旧结论 / 换异构角色+新覆盖键 / 落 DEADEND 收口）；`delegate` 返回文本同步提示 |
+| campaign 续跑 | `objective.hard_stop_exempt(campaign=)` + `loop._ultimate_goal_met` | 总旗数**已知**且没拿满时，拿到第一面旗不再关题；旗数未知保持旧行为（估出来的数字永不据此收工） |
+| 开关 | `board_verify_enabled` / `board_challenge_after` / `campaign_multi_flag` | 三个都可以单独关掉回滚 |
+
+**为什么 campaign 是真 bug**：调度层 `benchmark._completed_sub_ids` 一直按 `ctf_full_score`
+判 complete（多旗题 1/2 不算完成），但回合层的 `hard_stop_exempt` 只要 `flags_correct>0`
+就放行 → run 关掉、调度层过一会儿再开一次、**新环境新上下文**，前面拿下的立足点、
+已测覆盖、事实板全废。tsecbench v2 是 50 题 / 100 flag，平均每题两面旗。
+
+**验证**：`test_board_step_contract.py` 扩到 19 例（含证据越界不认、同角色自我复述不算已核、
+复核只跑一次、作废后不再渲染为已核、挑战者出现/消失、delegate 作废与提示）+
+`test_campaign_multi_flag.py` 7 例；全量 **2502 passed / 1 failed（本机环境侧 smoke）/ 22 skipped**，ruff 全绿。
+
+**仍未做（L3）**：near_solve 准入打分（ctf-agent 的 `continues` 已优先于 0 flag 题，差距不大）、
+apt 静默缺件探测、异构模型 Challenger 的具体实现（现在只是提示层面）。
+
