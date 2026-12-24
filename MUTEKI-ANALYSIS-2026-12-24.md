@@ -457,3 +457,46 @@ q3-liar                   1    1    0   0      0      0      0
 证据缺失识别 / 结论措辞两态 / 目录下钻 / 表格与 JSON / CLI 默认根目录）；
 全量 **2531 passed / 1 failed（本机环境侧 smoke）/ 22 skipped**，ruff 全绿。
 
+---
+
+## 16. 合成回放：长序列下会不会自激 / 误拦 / 越权 / 不收敛（2026-12-24 已提交代码）
+
+单元测试证明"每一步逻辑对"，证明不了"连跑几十步之后还对"。这类系统翻车都在长序列效应上：
+挑战者每回合都触发（模型调用翻倍 + 打断 lead）、覆盖键判定太紧把该重试的也拦掉、
+挑战者退掉已核事实、campaign 永远不收工。
+
+`backend/ctfagent/board_replay.py` 用**脚本化 worker 报告**驱动真实模块
+（`tools.delegate` / `session._note_board_result` / `board.*` / `challenger.*` /
+`objective.hard_stop_exempt`），把四个场景跑成时间线，并把这些坏形态做成 `invariants()`：
+
+```bash
+python -m backend.ctfagent.board_replay                 # 全部场景
+python -m backend.ctfagent.board_replay stall --turns 30
+python -m backend.ctfagent.board_replay --json          # 机器可读
+```
+
+| 场景 | 长什么样 | 期望 |
+| --- | --- | --- |
+| `healthy` | 每回合一个新维度、真写证据 | 0 拦截 / 0 挑战 / 拿满就停 |
+| `stall` | 同一覆盖键反复重试 | 拦截生效、重复率 ~46%、挑战者每 6 步一次（不是每回合） |
+| `liar` | 每回合都交 `FACT … 证据: loot/x.txt`，文件根本没写 | 挑战者必须发现并退掉未核结论 |
+| `multiflag` | 2 面旗分两次到手 | 第 3 回合拿到第一面**不能**收工，第 8 回合拿满才停 |
+
+实测（`--turns 12`）：`healthy` 5 步 / 已核 5 / 拦截 0 / 挑战 0；`stall` 拦截 11、重复率 46%、
+挑战间隔 `[6, 6]`；`liar` 挑战 2 次、每次退掉 2 条未核结论；`multiflag` 停在回合 8（2/2）。
+五条不变量全 PASS。
+
+**回放当场发现并修掉的两个真问题**：
+
+1. **`liar` 场景挑战者永远不触发**：worker 每回合都交 FACT，`since_fact` 恒为 0 —— 我们就这样
+   攒了一串没人核过的结论。修法不是简单改成"距上次已核事实的步数"（那会让正常但懒得写证据的
+   运行每 6 步被插话一次），而是新增 `unproven_streak`：**只有"声称有证据、证据却对不上"的
+   事实才计数**，没写证据的普通结论不惩罚。
+2. **回放污染全局**：`simulate()` 临时替换 `tools.emit` 却没还原，把同进程里 flag 相关的一批
+   用例打红（14 个）。已改为 `try/finally` 还原，并加了一条"回放后 `tools.emit` 必须是原对象"
+   的回归用例。
+
+**验证**：新增 `test_board_replay.py` 10 例（四场景不变量 + campaign 开关回滚 + 长跑台账有界 +
+未知场景 + CLI JSON + emit 还原 + `unproven_streak` 单元）；全量 **2542 passed / 1 failed
+（本机环境侧 smoke）/ 22 skipped**，ruff 全绿。
+

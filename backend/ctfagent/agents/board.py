@@ -533,9 +533,25 @@ def challenge_threshold() -> int:
 def challenge_state(
     workspace_dir: str | None, *, after: int | None = None, limit: int = 6,
 ) -> dict:
-    """连续多少步没有新事实（muteki Challenger 的触发条件）。"""
+    """连续多少步没有新事实（muteki Challenger 的触发条件）。
+
+    两个维度都算停滞：
+
+    - `since_fact`：距上一条 fact 的步数（传统的"没新结论"）；
+    - `unproven_streak`：连续多少条 fact **声称有证据、但证据在工作区对不上**。
+
+    第二个维度是 2026-12-24 合成回放（`liar` 场景）里发现的缺口：worker 每回合都交一条
+    `FACT: ... | 证据: loot/x.txt`、文件却根本没写，`since_fact` 永远是 0 —— 挑战者一辈子
+    不触发，我们就这样攒了一串没人核过的结论。
+
+    注意它**不**惩罚"没写证据的普通结论"（`evidence` 为空）：那种情况 worker 没有声称
+    任何证据，属于信息不全而不是说谎；把它也算停滞会让挑战者在正常推进时每 N 步乱插话。
+    """
     threshold = int(after or challenge_threshold())
-    empty = {"needed": False, "since_fact": 0, "threshold": threshold, "roles": [], "steps": []}
+    empty = {
+        "needed": False, "since_fact": 0, "unproven_streak": 0,
+        "threshold": threshold, "roles": [], "steps": [],
+    }
     try:
         rows = records(workspace_dir)
     except Exception:
@@ -544,14 +560,30 @@ def challenge_state(
     results = [r for r in rows if r.get("type") == "result"]
     if not results:
         return empty
+    vmap = _verify_map(rows)
+
     last_fact = -1
+    streak = 0
+    unproven_rows: list[dict] = []
     for idx, row in enumerate(results):
-        if str(row.get("kind")) == "fact":
-            last_fact = idx
+        if str(row.get("kind")) != "fact":
+            continue
+        last_fact = idx
+        sid = str(row.get("step") or "")
+        verified = bool((vmap.get(sid) or {}).get("verified"))
+        claims = bool(row.get("evidence"))
+        if verified or not claims:
+            streak = 0
+            unproven_rows = []
+        else:
+            streak += 1
+            unproven_rows.append(row)
     since = len(results) - 1 - last_fact
+
+    stale_rows = unproven_rows[-max(1, limit):] if streak >= threshold else results[last_fact + 1:]
     stale: list[dict] = []
     roles: list[str] = []
-    for row in results[last_fact + 1:][-max(1, limit):]:
+    for row in list(stale_rows)[-max(1, limit):]:
         sid = str(row.get("step") or "")
         step = steps.get(sid) or {}
         role = str(row.get("role") or step.get("role") or "")
@@ -565,8 +597,9 @@ def challenge_state(
             "text": _clip(str(row.get("text") or ""), 120),
         })
     return {
-        "needed": since >= threshold,
+        "needed": since >= threshold or streak >= threshold,
         "since_fact": since,
+        "unproven_streak": streak,
         "threshold": threshold,
         "roles": roles,
         "steps": stale,
@@ -599,9 +632,16 @@ def _challenge_block(workspace_dir: str | None) -> str:
     if not state.get("needed"):
         return ""
     roles = "、".join(state.get("roles") or []) or "未知角色"
+    if int(state.get("unproven_streak") or 0) >= int(state.get("threshold") or 6):
+        why = (
+            f"连续 {state['unproven_streak']} 条结论**声称有证据但证据对不上**"
+            "（退掉它们，或让工人重做并真的落证据）"
+        )
+    else:
+        why = f"连续 {state['since_fact']} 步没有新事实"
     lines = [
-        f"### 挑战者：连续 {state['since_fact']} 步没有新事实",
-        f"最近这 {len(state.get('steps') or [])} 步都落在 {roles} 上，且没有产出新结论——"
+        f"### 挑战者：{why}",
+        f"最近这 {len(state.get('steps') or [])} 步都落在 {roles} 上，且没有产出可核实的结论——"
         "继续在同一角色上加注大概率只是换 payload 重试。",
     ]
     for step in (state.get("steps") or [])[-4:]:
@@ -835,6 +875,7 @@ def metrics(workspace_dir: str | None) -> dict:
         # 重复动作率：被拦下的重复派工 / 全部派工尝试（含被拦下的）
         "repeat_rate": round(len(blocked) / attempts, 3) if attempts else 0.0,
         "since_fact": int(challenge.get("since_fact") or 0),
+        "unproven_streak": int(challenge.get("unproven_streak") or 0),
         "challenge_needed": bool(challenge.get("needed")),
         "challenges": len([r for r in rows if r.get("type") == "challenge"]),
         "challenge_pivots": len([
