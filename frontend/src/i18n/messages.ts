@@ -884,6 +884,15 @@ export const messages: Record<string, Msg> = {
   "board.colMissing": { zh: "证据缺失", en: "Missing evidence" },
   "board.colStall": { zh: "停滞窗", en: "Stall windows" },
   "board.total": { zh: "合计", en: "Total" },
+  "board.envTitle": { zh: "本机缺件", en: "Missing tools" },
+  "board.envRecheck": { zh: "重探", en: "Re-probe" },
+  "board.envAllOk": { zh: "工具链齐备：所有探针都能找到。", en: "Toolchain complete: every probe resolved." },
+  "board.envBuildSkipped": { zh: "构建期就被源跳过（重装没用）", en: "Skipped at build time (source had no package)" },
+  "board.envMissing": { zh: "运行时探不到", en: "Not found at runtime" },
+  "board.envHint": {
+    zh: "缺件在开跑前就知道，别等 command not found 打断利用链。点「重探」可在装完包后立刻复核。",
+    en: "Known before the run, so `command not found` never breaks a chain. Re-probe after installing.",
+  },
   "board.noLedger": {
     zh: "这棵树里没有台账：题目还没开跑，或跑的时候事实板是关着的。",
     en: "No ledger here: the hunt hasn't run yet, or the board was disabled.",

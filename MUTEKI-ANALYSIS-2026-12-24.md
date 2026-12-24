@@ -566,3 +566,66 @@ python -m backend.ctfagent.board_replay --json          # 机器可读
 - **干跑判据也只有"本轮有没有涨旗"**，区分不出"换了方向再试"和"原地重复"（那属于事实板
   `coverage_key` 的地盘，两个信号还没打通）。
 - **apt 静默缺件**仍未动：容器里 `apt-get install` 失败时工具链缺件，跑完才发现。
+## 18. apt 静默缺件：缺件要在开跑前就是"事实"（2026-12-24 已提交代码）
+
+### 18.1 问题的形状
+
+`Dockerfile` 里六十来个包都是这么装的：
+
+```sh
+apt-get install -y --no-install-recommends "$p" || echo "[docker] skip $p"
+```
+
+这是**对的**（源里没有某个包不该让镜像构建失败），但它把缺件留在了构建日志里。
+跑起来之后没人知道，于是缺件在最坏的时机被"发现"：
+
+- 打到一半 `gdb: command not found`，利用链断在调试环节；
+- 更贵的一种：写了一发依赖 `checksec`/`patchelf` 的 payload，跑到远端才发现本地没有；
+- 最隐蔽的一种：`command not found` 被当成**题目线索**（`env_integrity` 就是为此存在的），
+  于是一道 `objdump` 就能解决的题，被记成"这环境有问题"。
+
+`tools/preflight.sh` 早就有清单，但它是**一个工具** —— 模型得先想起去跑它。
+机制要生效，不能靠"记得用"。
+
+### 18.2 落地的三处
+
+1. **`engine/toolchain.py`**：115 条探针（二进制 + python 模块），分三类结果 ——
+   `ok` / `missing`（探不到）/ `build_skipped`（构建期就被源跳过）。
+   后者与前者的区别很重要：**重装没意义**，模型不该在上面浪费时间。
+   探测有 TTL 缓存（默认 300s），`refresh()` 对付"刚装完"。
+2. **构建期落盘**：Dockerfile 的 `|| echo skip` 改成
+   `|| { echo "$p" >> /opt/ctf-agent/toolchain_skips.txt; echo skip; }`。
+   运行时读这个文件 —— 构建日志里的"静默"变成运行时的可读事实。
+3. **三处可见**：启动日志一行（`工具链缺件 95/115：…`）、系统提示最后一段
+   （缺件名 + "别把 command not found 当线索"的纪律）、控制台事实板底部（含「重探」）。
+
+### 18.3 两个刻意的设计
+
+- **包名 ≠ 命令名**是这里最容易踩的坑，也正是"静默"的来源，表里逐条写死：
+  `netcat-traditional`→`nc`、`radare2`→`r2`、`openjdk-17-jdk-headless`→`java`、
+  `zbar-tools`→`zbarimg`、`libimage-exiftool-perl`→`exiftool`、`snmp`→`snmpwalk`、
+  `openssh-client`→`ssh`、`krb5-user`→`kinit`、`nfs-common`→`mount.nfs`……
+  **并由测试对着 Dockerfile 的包清单做漂移检查**：Dockerfile 加了包而表里没跟上，测试直接红。
+- **提示词只在缺件时才追加**：全齐时 `brief()` 返回空串，系统提示一个字符都不多；
+  A/B 比对时差异只在这一段的有没有。缺件段是最小事实（名字 + 纪律），不塞安装命令
+  —— 那属于 CLI 的 `--hint` 与控制台。
+
+### 18.4 验证
+
+- 新增 `engine/test_toolchain.py` 15 例：三分类、分组、`brief` 空/截断/纪律句、
+  `install_hint` 按包名而非命令名、跳过文件解析、缓存与 `refresh`、启动行文案、
+  CLI JSON + rc、**Dockerfile 漂移闸**、**Dockerfile 落盘闸**、系统提示注入三态
+  （缺件有 / 齐备无 / 开关关）。
+- `api/test_board_routes.py` 增 2 例：`/api/env/toolchain` 的字段与 `?refresh=1`。
+- 全量 **2587 passed / 2 failed（本机环境侧已知项）/ 22 skipped**，ruff 全绿，前端构建通过。
+- 本机实跑：`工具链缺件 95/115`（这个沙箱只有 git/gcc/python 一类基础件，
+  正好演示了"缺件是常态，静默才是问题"）。
+
+### 18.5 还差的
+
+- **只探"在不在"，不探"能不能用"**：`nmap` 在 PATH 里但动态库坏了，这里判 ok。
+  真正的体检要跑一次 `--version` 并看退出码 —— 但那会让启动慢下来，得异步做。
+- **`bash tools/preflight.sh --fix` 的自动安装没接进来**：现在是"告诉你缺什么"，
+  还不是"缺什么补什么"。无 root 的环境里这一步要用户决策，所以刻意留给人。
+- 缺件清单目前**不进 A/B 数据**：应该作为协变量落进每题的事件里，否则两轮分数差异
+  可能只是"这轮刚好缺件少"。

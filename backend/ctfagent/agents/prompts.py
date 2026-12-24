@@ -994,7 +994,22 @@ def build_system_prompt(
             **frags,
         )
     from ..i18n.prompts import with_output_lang
-    return with_output_lang(text, output_lang)
+    text = with_output_lang(text, output_lang)
+    # 工具链缺件（2026-12-24）：把「apt 静默缺件」变成系统提示最后一段事实。
+    # 全齐时 brief() 返回空串，提示词一个字符都不多；缺件时才追加（≤ ~500 字）。
+    # 刻意放在语言段之后：base 模板一个字不动，A/B 比对时差异只在这一段的有没有。
+    try:
+        from ..config import settings as _st
+
+        if bool(getattr(_st, "toolchain_brief_enabled", True)):
+            from ..engine.toolchain import brief as _toolchain_brief
+
+            _missing = _toolchain_brief()
+            if _missing:
+                text = text.rstrip("\n") + "\n\n" + _missing
+    except Exception:
+        pass
+    return text
 
 
 def builtin_fs_tools(objective: str = "getshell") -> list[str]:

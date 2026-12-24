@@ -392,4 +392,7 @@ export const api = {
   boardMetrics: (id: string) => req<any>(`/api/projects/${id}/board`),
   boardAblation: (id: string, threshold?: number) =>
     req<any>(`/api/projects/${id}/board/ablation${threshold ? `?threshold=${threshold}` : ""}`),
+
+  // 本机工具链体检（2026-12-24）：apt 静默缺件 → 开跑前可查。
+  toolchain: (refresh?: boolean) => req<any>(`/api/env/toolchain${refresh ? "?refresh=1" : ""}`),
 };

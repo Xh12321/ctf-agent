@@ -68,6 +68,69 @@ function Metric({ label, value, hint, tone }: { label: string; value: string; hi
   );
 }
 
+type Toolchain = {
+  total?: number;
+  ok_count?: number;
+  missing?: string[];
+  build_skipped?: string[];
+  install_hint?: string;
+  line?: string;
+};
+
+/** 本机缺件：apt 静默缺件的可见面（2026-12-24）。全局信息，放在事实板底下。 */
+function EnvHealth() {
+  const { t } = useT();
+  const [env, setEnv] = useState<Toolchain | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async (refresh: boolean) => {
+    setBusy(true);
+    try {
+      setEnv(await api.toolchain(refresh));
+    } catch {
+      setEnv({ missing: [], build_skipped: [] });
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load(false);
+  }, [load]);
+
+  const missing = env?.missing || [];
+  const skipped = env?.build_skipped || [];
+  const clean = !!env && missing.length === 0 && skipped.length === 0;
+
+  return (
+    <div className="stack" style={{ gap: 6, borderTop: "1px solid rgba(0,0,0,.08)", paddingTop: 10 }}>
+      <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+        <b style={{ fontSize: 13 }}>{t("board.envTitle")}</b>
+        <button className="btn btn-ghost" style={{ fontSize: 12 }} onClick={() => load(true)} disabled={busy}>
+          {busy ? t("board.scanning") : t("board.envRecheck")}
+        </button>
+      </div>
+      {clean ? (
+        <p className="muted" style={{ fontSize: 12, margin: 0 }}>{t("board.envAllOk")}</p>
+      ) : null}
+      {skipped.length ? (
+        <p style={{ fontSize: 12, margin: 0 }}>
+          <span className="muted">{t("board.envBuildSkipped")}：</span>
+          {skipped.join("、")}
+        </p>
+      ) : null}
+      {missing.length ? (
+        <p style={{ fontSize: 12, margin: 0 }}>
+          <span className="muted">{t("board.envMissing")}（{missing.length}/{env?.total || 0}）：</span>
+          {missing.slice(0, 16).join("、")}
+          {missing.length > 16 ? ` …+${missing.length - 16}` : ""}
+        </p>
+      ) : null}
+      <p className="muted" style={{ fontSize: 11, margin: 0 }}>{t("board.envHint")}</p>
+    </div>
+  );
+}
+
 export function BoardPanel({ projectId }: { projectId: string }) {
   const { t } = useT();
   const [metrics, setMetrics] = useState<BoardMetrics | null>(null);
@@ -205,6 +268,8 @@ export function BoardPanel({ projectId }: { projectId: string }) {
           ) : null}
         </div>
       ) : null}
+
+      <EnvHealth />
     </div>
   );
 }

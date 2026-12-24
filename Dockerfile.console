@@ -88,7 +88,8 @@ RUN set -eux; \
       smbmap exploitdb theharvester cewl onesixtyone \
       tesseract-ocr wordlists seclists dirbuster dnsmap \
     ; do \
-      apt-get install -y --no-install-recommends "$p" || echo "[docker] skip $p"; \
+      apt-get install -y --no-install-recommends "$p" \
+        || { echo "$p" >> /opt/ctf-agent/toolchain_skips.txt; echo "[docker] skip $p"; }; \
     done; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*

@@ -969,6 +969,31 @@ async def api_events(pid: str, after: int = Query(0)):
     ]
 
 
+@router.get("/env/toolchain")
+async def api_env_toolchain(refresh: int = Query(0)):
+    """本机工具链体检（2026-12-24）：apt 静默缺件在这里变成可查事实。
+
+    默认读缓存（`toolchain_probe_ttl_sec`），`?refresh=1` 立刻重探 —— 装完包在控制台
+    点一下就能确认，不用重启服务。只读，不写库。
+    """
+    from ..engine import toolchain as _tc
+
+    try:
+        inv = _tc.refresh() if refresh else _tc.cached_inventory()
+    except Exception as exc:
+        raise HTTPException(500, f"工具链体检失败：{exc}") from exc
+    return {
+        "total": inv.get("total"),
+        "ok_count": len(inv.get("ok") or []),
+        "missing": inv.get("missing") or [],
+        "build_skipped": inv.get("build_skipped") or [],
+        "by_group": inv.get("by_group") or {},
+        "line": _tc.log_line(),
+        "install_hint": _tc.install_hint(inv),
+        "skips_file": inv.get("skips_file"),
+    }
+
+
 @router.get("/projects/{pid}/board")
 async def api_project_board(pid: str):
     """共享事实板指标（2026-12-24，Muteki 拆解 L2）。

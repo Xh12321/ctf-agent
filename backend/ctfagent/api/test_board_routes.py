@@ -91,3 +91,40 @@ def test_ablation_endpoint_honours_threshold(tmp_path, monkeypatch):
     high = asyncio.run(routes.api_project_board_ablation("p1", threshold=99))
     assert low["aggregate"]["would_challenge"] >= 2
     assert high["aggregate"]["would_challenge"] == 0
+
+
+# ---------------------------------------------------------------- 工具链体检接口
+
+
+def test_env_toolchain_reports_missing_and_hint(monkeypatch):
+    """`/api/env/toolchain`：控制台要能确认"缺件"而不是靠猜。"""
+    from backend.ctfagent.engine import toolchain as tc
+
+    which, find_spec = (lambda n: f"/usr/bin/{n}" if n in {"gdb"} else None,
+                        lambda n: object() if n == "pwn" else None)
+    inv = tc.inventory(which=which, find_spec=find_spec, skips={"sqlmap"})
+    monkeypatch.setattr(tc, "cached_inventory", lambda: inv)
+
+    data = asyncio.run(routes.api_env_toolchain(refresh=0))
+    assert data["ok_count"] == 2
+    assert "sqlmap" in data["build_skipped"]
+    assert "gdb" not in data["missing"]
+    assert data["total"] == len(tc.EXPECTED)
+    assert "工具链缺件" in data["line"]
+    assert "apt-get install" in data["install_hint"]
+
+
+def test_env_toolchain_refresh_reprobes(monkeypatch):
+    from backend.ctfagent.engine import toolchain as tc
+
+    called: list[int] = []
+
+    def fake_refresh(*_a, **_kw):
+        called.append(1)
+        return {"total": 1, "ok": [], "missing": [], "build_skipped": [],
+                "by_group": {}, "skips_file": ""}
+
+    monkeypatch.setattr(tc, "refresh", fake_refresh)
+    data = asyncio.run(routes.api_env_toolchain(refresh=1))
+    assert called == [1]
+    assert data["missing"] == []

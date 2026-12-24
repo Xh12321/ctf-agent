@@ -69,7 +69,10 @@ RUN set -eux; \
     node --version; \
     npm --version
 
-# 渗透工具：仓库没有的跳过，避免整层失败
+# 渗透工具：仓库里没有的包跳过，避免整层失败。
+# 但"跳过"必须落盘：/opt/ctf-agent/toolchain_skips.txt 由 backend/ctfagent/engine/toolchain.py
+# 在运行时读取，用来区分"源里没有（重装没意义）"和"装了但探不到"。以前只 echo 到构建日志，
+# 跑起来以后没人知道 —— 这就是 apt 静默缺件。
 RUN set -eux; \
     apt-get update; \
     for p in \
@@ -78,7 +81,8 @@ RUN set -eux; \
       python3-pycryptodome python3-sympy python3-bs4 python3-pil \
       ffuf feroxbuster masscan whatweb wafw00f hashid enum4linux tshark checksec \
     ; do \
-      apt-get install -y --no-install-recommends "$p" || echo "[docker] skip $p"; \
+      apt-get install -y --no-install-recommends "$p" \
+        || { echo "$p" >> /opt/ctf-agent/toolchain_skips.txt; echo "[docker] skip $p"; }; \
     done; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*
@@ -98,7 +102,8 @@ RUN set -eux; \
     /opt/ctf-agent/venv/bin/pip install --no-cache-dir pwntools pycryptodome gmpy2 z3-solver ropper capstone pyelftools fpylll numpy cysignals; \
     /opt/ctf-agent/venv/bin/pip install --no-cache-dir sympy asn1crypto dnfile dncil; \
     for p in PyJWT pymysql psycopg2-binary redis ldap3 ecdsa Pillow impacket volatility3; do \
-      /opt/ctf-agent/venv/bin/pip install --no-cache-dir "$p" || echo "[pip] skip $p"; \
+      /opt/ctf-agent/venv/bin/pip install --no-cache-dir "$p" \
+        || { echo "$p" >> /opt/ctf-agent/toolchain_skips.txt; echo "[pip] skip $p"; }; \
     done; \
     /opt/ctf-agent/venv/bin/python -c "import sympy, asn1crypto, dnfile, dncil, fpylll, pwn, z3, gmpy2, jwt, pymysql, psycopg2, redis, ldap3, ecdsa, PIL, impacket; print('[build] 解题库自检通过')"; \
     npm install -g @earendil-works/pi-coding-agent@1.6.0; \
@@ -133,7 +138,8 @@ RUN set -eux; \
              krb5-user nfs-common inetutils-telnet smbmap arp-scan \
              gdb-multiarch hashcat fcrackzip pdfcrack crunch cewl afflib-tools \
              imagemagick poppler-utils qpdf unrar-free ripgrep; do \
-      apt-get install -y --no-install-recommends "$p" || echo "[docker] skip $p"; \
+      apt-get install -y --no-install-recommends "$p" \
+        || { echo "$p" >> /opt/ctf-agent/toolchain_skips.txt; echo "[docker] skip $p"; }; \
     done; \
     apt-get clean; rm -rf /var/lib/apt/lists/*; \
     ! command -v patchelf >/dev/null || patchelf --version; \
@@ -190,7 +196,10 @@ RUN set -eux; \
 #   netexec / certipy-ad —— AD 横向 / ADCS 滥用
 RUN set -eux; \
     apt-get update; \
-    for p in openvpn adb afl++; do apt-get install -y --no-install-recommends "$p" || echo "[cmp] skip $p"; done; \
+    for p in openvpn adb afl++; do \
+      apt-get install -y --no-install-recommends "$p" \
+        || { echo "$p" >> /opt/ctf-agent/toolchain_skips.txt; echo "[cmp] skip $p"; }; \
+    done; \
     apt-get clean; rm -rf /var/lib/apt/lists/*; \
     /opt/ctf-agent/venv/bin/pip install --no-cache-dir mitmproxy pymodbus pyshark boofuzz python-snap7 \
       || echo "[cmp] pip proto skip"; \

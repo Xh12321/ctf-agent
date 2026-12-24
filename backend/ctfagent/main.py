@@ -106,6 +106,23 @@ async def lifespan(app: FastAPI):
         print(f"[startup] 准入打分={_adm}")
     except Exception as e:
         print(f"[startup] 准入打分读取失败：{e}")
+    # 工具链体检（2026-12-24）：apt 静默缺件在这里变成可见事实 —— 构建期跳过、运行时探不到，
+    # 开跑前就知道，而不是等 `gdb: command not found` 打断利用链。
+    try:
+        from .engine import toolchain as _tc
+        from .config import settings as _st2
+
+        _tc._CACHE["ttl"] = float(getattr(_st2, "toolchain_probe_ttl_sec", 300) or 300)
+        print(f"[startup] {_tc.log_line()}")
+        _hint = _tc.install_hint()
+        if _hint:
+            first = _hint.splitlines()[0]
+            pkgs = [t for t in first.split() if not t.startswith("-")]
+            head = " ".join(pkgs[:8])
+            tail = f" …共 {max(0, len(pkgs) - 8)} 个包" if len(pkgs) > 8 else ""
+            print(f"[startup] 缺件安装提示：{head}{tail}（完整命令见 python -m backend.ctfagent.engine.toolchain --hint）")
+    except Exception as e:
+        print(f"[startup] 工具链体检失败：{e}")
     # 评测参数对照（2026-12-24）：跑之前就知道自己的预算离 TSecBench v2 参照值差多远。
     try:
         from .engine.eval_profile import render as _eval_render

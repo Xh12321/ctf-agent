@@ -441,6 +441,13 @@ class Settings(BaseSettings):
     # "这 40 分钟给哪道题" —— 接近拿下的 +500、难度 90−45d、干跑 −50。
     # **默认关**：开着会改变选题顺序，而 A/B 还没跑过干净基线；打开即手册里的 E 组。
     admission_scored: bool = False
+    # 工具链体检（2026-12-24）：启动时探一遍本机二进制/py 模块，把「apt 静默缺件」
+    # 写进启动日志 + 系统提示（缺件只列名字，不列安装步骤，避免提示膨胀）。
+    # 探针按 PATH / importlib 走，有缓存（`toolchain_probe_ttl_sec`）。
+    toolchain_brief_enabled: bool = True
+    toolchain_probe_ttl_sec: int = 300
+    # 构建期跳过清单（Dockerfile 写、运行时读）。留空 = /opt/ctf-agent/toolchain_skips.txt。
+    toolchain_skips_file: str = ""
     # 规则前置闸：最近这么多条工具结果才值得请一次模型（省钱：多数回合直接跳过）。
     observer_min_tool_results: int = 6
     # 打转苗头：最近窗口里同类失败次数 / 同一签名重复次数的门槛。
