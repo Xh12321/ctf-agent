@@ -468,6 +468,32 @@ def _verify_map(rows: list[dict]) -> dict[str, dict]:
 # ---------------------------------------------------------------- 作废 / 挑战者
 
 
+def fact_state(workspace_dir: str | None, ref: str) -> dict:
+    """某一步的结论状态：{"kind", "verified", "text"}（找不到返回空 kind）。
+
+    给"能不能自动作废"这类决策用：已核事实不允许被模型一句话退掉。
+    """
+    ref = str(ref or "").strip()
+    if not ref:
+        return {"kind": "", "verified": False, "text": ""}
+    try:
+        rows = records(workspace_dir)
+    except Exception:
+        return {"kind": "", "verified": False, "text": ""}
+    hit = None
+    for row in rows:
+        if row.get("type") == "result" and str(row.get("step") or "") == ref:
+            hit = row
+    if hit is None:
+        return {"kind": "", "verified": False, "text": ""}
+    state = _verify_map(rows).get(ref) or {}
+    return {
+        "kind": str(hit.get("kind") or ""),
+        "verified": bool(state.get("verified")),
+        "text": str(hit.get("text") or ""),
+    }
+
+
 def supersede(workspace_dir: str | None, ref: str, *, reason: str = "", role: str = "") -> dict | None:
     """退役一条过时结论（muteki 的 `submit-fact --supersedes`）。
 
@@ -583,6 +609,27 @@ def _challenge_block(workspace_dir: str | None) -> str:
             f"- [{step.get('id') or '?'}] {step.get('role') or '?'}"
             f"（{step.get('kind') or '?'}）：{_clip(str(step.get('text') or step.get('goal') or ''), 90)}"
         )
+    # 异构挑战者的结论（如果有）：它比这段通用提示具体得多，必须带上。
+    try:
+        rows = records(workspace_dir)
+        last_fact = -1
+        for idx, row in enumerate([r for r in rows if r.get("type") == "result"]):
+            if str(row.get("kind")) == "fact":
+                last_fact = idx
+        chals = [r for r in rows if r.get("type") == "challenge"]
+        if chals:
+            last = chals[-1]
+            lines.append(
+                f"异构挑战者（{last.get('model') or '另一模型'}）判定={last.get('verdict') or '?'}："
+                f"{_clip(str(last.get('reason') or ''), 100)}"
+                + (f"；建议下一手：角色={last.get('next_role')}，覆盖键={last.get('next_coverage_key')}"
+                   if last.get("next_role") or last.get("next_coverage_key") else "")
+                + (f"；已退掉未核结论 {'、'.join(str(x) for x in (last.get('superseded') or [])[:3])}"
+                   if last.get("superseded") else "")
+            )
+        _ = last_fact
+    except Exception:
+        pass
     lines.append(
         "下一步至少做一件：① 如果上面某条事实已被证伪，用 `delegate(supersedes=\"<步骤id>\", "
         "supersede_reason=\"<为什么作废>\")` 退掉它；② 换一个**不在上面这些角色里**的角色，"
@@ -727,6 +774,7 @@ def metrics(workspace_dir: str | None) -> dict:
         "repeated_facts": 0, "superseded": 0, "coverage_keys": 0,
         "reused_coverage_keys": 0, "blocked": 0, "blocked_by": {},
         "repeat_rate": 0.0, "since_fact": 0, "challenge_needed": False,
+        "challenges": 0, "challenge_pivots": 0,
     }
     # 指标要能反映"复核后"的真相：像投影一样顺手复核一批（幂等，已复核的跳过）。
     try:
@@ -788,6 +836,11 @@ def metrics(workspace_dir: str | None) -> dict:
         "repeat_rate": round(len(blocked) / attempts, 3) if attempts else 0.0,
         "since_fact": int(challenge.get("since_fact") or 0),
         "challenge_needed": bool(challenge.get("needed")),
+        "challenges": len([r for r in rows if r.get("type") == "challenge"]),
+        "challenge_pivots": len([
+            r for r in rows if r.get("type") == "challenge"
+            and str(r.get("verdict") or "") != "continue"
+        ]),
     }
 
 

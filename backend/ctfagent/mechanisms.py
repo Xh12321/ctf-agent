@@ -35,6 +35,7 @@
 | `kin` | M9 同族派卡 | 否 |
 | `observer` | M4 观察者 | **是** |
 | `refuter` | M10 反驳者 | **是** |
+| `challenger` | 挑战者（Muteki 拆解 L2） | **是** |
 """
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ PROFILES = (PROFILE_ALL, PROFILE_OFF, PROFILE_CORE)
 # 纯代码块（不请模型）
 CODE_ONLY = ("ckpt", "excluded", "stoploss", "frame", "seed", "kin")
 # 会请模型的块
-MODEL_BACKED = ("observer", "refuter")
+MODEL_BACKED = ("observer", "refuter", "challenger")
 ALL_MECHANISMS = CODE_ONLY + MODEL_BACKED
 
 
@@ -78,6 +79,13 @@ def enabled(name: str) -> bool:
         try:
             from .config import settings
             if not bool(getattr(settings, "refuter_enabled", True)):
+                return False
+        except Exception:
+            pass
+    if name == "challenger":
+        try:
+            from .config import settings
+            if not bool(getattr(settings, "challenger_enabled", True)):
                 return False
         except Exception:
             pass

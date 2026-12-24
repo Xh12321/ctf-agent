@@ -93,11 +93,15 @@ def test_502_still_infra():
 
 def test_gather_has_cancel_fallback():
     src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
-    i = src.index("_pending = [x for x in (_obs_task, _rf_task)")
+    i = src.index("_pending = [x for x in (")
     seg = src[i:i + 1200]
     assert "try:" in seg and "finally:" in seg
-    assert "_t.cancel()" in seg, "gather 中断时没 cancel 观察者/反驳者任务"
+    assert "_t.cancel()" in seg, "gather 中断时没 cancel 观察者/反驳者/挑战者任务"
     assert "except BaseException:" in seg
+    # 挂到 gather 上的每个模型任务都必须进 _pending（漏一个就会白烧 20s 配额）
+    head = src[i:i + 200]
+    assert "_obs_task" in head and "_rf_task" in head
+    assert "_chal_task" in head, "挑战者任务没进 gather 的 _pending"
 
 
 # ---------------------------------------------------------------- D-5

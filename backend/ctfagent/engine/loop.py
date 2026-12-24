@@ -4943,6 +4943,8 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             # 下面的 gather 块读到的是未绑定局部变量（同样的 P0 形态，不重犯）。
             _obs_task = None
             _rf_task = None
+            _chal_task = None
+            _challenger_text = ""
             try:
                 from ..agents.observer import (
                     format_note as _obs_note,
@@ -5059,11 +5061,32 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             except Exception:
                 _refute_text = ""
 
+            # 挑战者（2026-12-24，Muteki 拆解 L2）：连续 N 步没有新事实时，用**另一颗
+            # 脑子**重读事实板，指出该换的角色/覆盖键，并退掉未核的过时结论。
+            # 与观察者的分工：观察者看动作轨迹（是不是在打转），挑战者看结论台账
+            # （手上哪条结论错了、下一步该换谁）。规则先筛，同一段停滞只跑一次。
+            try:
+                from ..agents.challenger import (
+                    challenge as _chal,
+                    should_challenge as _chal_should,
+                )
+                from ..mechanisms import enabled as _mech_on9
+
+                if _mech_on9("challenger") and _chal_should(
+                        str(getattr(agent, "workspace_dir", "") or "")):
+                    _chal_task = asyncio.ensure_future(_chal(
+                        str(getattr(agent, "workspace_dir", "") or ""),
+                        project_id=project_id,
+                        context_line=f"{target or ''} 第 {pass_n} 遍 第 {turn} 回合",
+                    ))
+            except Exception:
+                _chal_task = None
+
             # 2026-12-15 审计 §9.3-⑥：观察者与反驳者的模型调用**并行**执行。
             # 原来是一串 await（各 20s 上限）→ 最坏 40s，占回合 9.5%。
             # 现在两个协程都已起好，这里一次性 gather：总耗时 = max 而非 sum。
-            if _obs_task is not None or _rf_task is not None:
-                _pending = [x for x in (_obs_task, _rf_task) if x is not None]
+            if _obs_task is not None or _rf_task is not None or _chal_task is not None:
+                _pending = [x for x in (_obs_task, _rf_task, _chal_task) if x is not None]
                 try:
                     _done = await asyncio.gather(*_pending, return_exceptions=True)
                 except BaseException:
@@ -5082,6 +5105,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     _done = []
                 _obs_res = None
                 _rf_res = None
+                _chal_res = None
                 _i = 0
                 if _obs_task is not None:
                     _v = _done[_i] if _i < len(_done) else None
@@ -5089,7 +5113,12 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     _obs_res = None if isinstance(_v, BaseException) else _v
                 if _rf_task is not None:
                     _v = _done[_i] if _i < len(_done) else None
+                    _i += 1
                     _rf_res = None if isinstance(_v, BaseException) else _v
+                if _chal_task is not None:
+                    _v = _done[_i] if _i < len(_done) else None
+                    _i += 1
+                    _chal_res = None if isinstance(_v, BaseException) else _v
                 # —— 观察者结果处理（原来在 await 之后，现在在 gather 之后）——
                 try:
                     if _obs_res is None:
@@ -5161,6 +5190,25 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         _refute_text = _rf_note_text
                 except Exception:
                     _refute_text = ""
+                # —— 挑战者结果处理 ——
+                try:
+                    if _chal_res is not None:
+                        from ..agents.challenger import format_note as _chal_note
+
+                        _challenger_text = _chal_note(_chal_res)
+                        await emit(project_id, "log", {
+                            "level": "info",
+                            "message": (
+                                f"挑战者（{_chal_res.get('model') or '默认模型'}）："
+                                f"{_chal_res.get('verdict')}"
+                                + (f" — {str(_chal_res.get('advice') or '')[:80]}"
+                                   if _chal_res.get("advice") else "")
+                                + (f"；退掉 {len(_chal_res.get('superseded') or [])} 条未核结论"
+                                   if _chal_res.get("superseded") else "")
+                            ),
+                        }, run_id=rid)
+                except Exception:
+                    _challenger_text = ""
 
             # M11 候选意图（2026-12-12）：按图结构确定性给出结构性缺口提示。
             # 只进指令、不写 intents 表 —— 写了就等于代码替模型定方向，会污染 M3/M5 台账。
@@ -5277,6 +5325,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                          + (("\n" + _refute_text) if _refute_text else "")
                          + (("\n" + _seed_text) if _seed_text else "")
                          + (("\n" + _observer_text) if _observer_text else "")
+                         + (("\n" + _challenger_text) if _challenger_text else "")
                          + (("\n" + _ckpt_text) if _ckpt_text else "")
                          + (("\n" + _epoch_text) if _epoch_text else "")
                          + (("\n" + _kin_text) if _kin_text else "")

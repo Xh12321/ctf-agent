@@ -387,3 +387,29 @@ apt 静默缺件探测、异构模型 Challenger 的具体实现（现在只是�
 `test_board_step_contract.py` 共 24 例；全量 **2507 passed / 1 failed（本机环境侧 smoke）/ 22 skipped**。
 （另有一次全量里 `exec/test_output_limits.py` 因机器内存压力偶发失败，单独与重跑都是绿的——非产品问题。）
 
+---
+
+## 14. 异构挑战者落地（2026-12-24 已提交代码）
+
+muteki 的 Challenger 是**三个角色**之一：Decide（Pi 规划）/ Execute（每步新会话）/
+**Challenger（≥6 步无进展 → `peek_step` 重读现场 → `supersede_fact` + 换异构 step）**。
+L2 阶段我们只做到"提示层面"的挑战者；这一节把它做成真的模型调用。
+
+| 机制 | 实现位置 | 行为 |
+| --- | --- | --- |
+| 触发 | `challenger.should_challenge()` | 事实板判定"连续 N 步无新事实"（`board_challenge_after`，默认 6）**且**同一段停滞只挑战一次（挑战行之后要再积累 N 步）；`mechanisms_profile` 非 all 时不跑 |
+| 换脑子 | `challenger.pick_model()` | 优先级：`challenger_model` 显式配置 → `pi_role_models.challenger` → **在 `DEFAULT_MODEL_CHAIN` 里挑一个与主手不同的模型**（deepseek-flash ↔ deepseek-reasoner）→ 兜底沿用默认 |
+| peek_step | `challenger.build_prompt()` | 只给台账：最近 N 步（角色/覆盖键/目标/结论 + 已核未核）、未作废事实、已排除死路、已用覆盖键。**不给对话历史** —— 这正是"没被前面的思路带偏"的来源 |
+| 结论 | `challenger.parse_reply()` / `format_note()` | JSON：`verdict`（pivot / unblock / deadend / continue）、`reason`、`supersede[]`、`next_role`、`next_coverage_key`、`advice`；非法值一律按 `continue`（别乱换） |
+| supersede_fact | `challenger.apply()` | **只退未核事实**（`board.fact_state()` 判 `verified`）。已核事实只能由 lead 显式 `delegate(supersedes=…)` 退——不许一次模型判断覆盖证据。结果落一条 `challenge` 行，投影里持续可见 |
+| 并发 | `loop.py` gather | 与观察者、反驳者同批 `asyncio.ensure_future` + 一次 `gather`（总耗时 = max 而非 sum），取消路径一并覆盖 |
+
+**顺手修掉的一个潜在错位**：`gather` 的结果分发里，反驳者分支缺 `_i += 1`——只有两个任务时
+碰巧正确（`_i` 已被观察者推到 1），挂上第三个任务后挑战者会读到反驳者的结果。已补，
+并在 `test_test9_defects_fixes.py` 里加了"每个模型任务都必须进 `_pending`"的断言。
+
+**验证**：新增 `test_challenger.py` 14 例（触发门槛 / 新事实到来即停 / 同段只挑战一次 /
+换模型选择 / peek 内容 / 解析容错 / 只退未核 / 开关 / 端到端落板 / 模型失败不抛 / 投影留存）；
+全量 **2522 passed / 1 failed（本机环境侧 smoke）/ 22 skipped**，ruff 全绿。
+（`exec/test_output_limits.py` 在整机 4GB/2 核满载时会偶发失败，单跑 47 例全绿——内存压力型用例，非产品问题。）
+

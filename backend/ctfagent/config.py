@@ -425,6 +425,15 @@ class Settings(BaseSettings):
     # 不算收工——tsecbench v2 是 50 题 / 100 flag，提前关题等于白丢半面旗。关掉恢复
     # "第一面旗就停"的旧行为。
     campaign_multi_flag: bool = True
+    # 挑战者（Muteki 拆解 L2）：连续 board_challenge_after 步没有新事实时，用**另一个
+    # 模型**重读事实板（peek），给出换向指令，并退掉未核的过时结论。同一段停滞只跑一次。
+    challenger_enabled: bool = True
+    # 留空 = 自动挑一个与主手不同的模型（DEFAULT_MODEL_CHAIN 里换一颗脑子）；
+    # 也可显式指定，或用 pi_role_models 里的 challenger 条目。
+    challenger_model: str = ""
+    challenger_timeout_sec: int = 30
+    # 只退"未核"事实；已核（证据存在/两路一致）必须由 lead 显式作废。
+    challenger_auto_supersede: bool = True
     # 先易后难（2026-12-12 审计 §11）：8h 任务的总旗数取决于先啃简单题，
     # hard 题在有限预算里大概率打不完，先占槽就是白占。默认开。
     benchmark_difficulty_first: bool = True
