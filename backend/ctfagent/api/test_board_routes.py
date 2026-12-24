@@ -128,3 +128,16 @@ def test_env_toolchain_refresh_reprobes(monkeypatch):
     data = asyncio.run(routes.api_env_toolchain(refresh=1))
     assert called == [1]
     assert data["missing"] == []
+
+
+def test_env_toolchain_reports_broken_separately(monkeypatch):
+    """「装了但跑不起来」必须与「没装」分开 —— 一个要修库，一个要装包。"""
+    from backend.ctfagent.engine import toolchain as tc
+
+    inv = {"total": 3, "ok": ["gdb"], "missing": ["sqlmap"], "build_skipped": [],
+           "broken": {"nmap": "启动失败：error while loading shared libraries"},
+           "by_group": {"Web": ["sqlmap"]}, "skips_file": ""}
+    monkeypatch.setattr(tc, "cached_inventory", lambda: inv)
+    data = asyncio.run(routes.api_env_toolchain(refresh=0))
+    assert data["broken"]["nmap"].startswith("启动失败")
+    assert data["missing"] == ["sqlmap"]

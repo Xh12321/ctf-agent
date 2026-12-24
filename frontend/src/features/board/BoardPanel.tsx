@@ -73,6 +73,7 @@ type Toolchain = {
   ok_count?: number;
   missing?: string[];
   build_skipped?: string[];
+  broken?: Record<string, string>;
   install_hint?: string;
   line?: string;
 };
@@ -100,7 +101,8 @@ function EnvHealth() {
 
   const missing = env?.missing || [];
   const skipped = env?.build_skipped || [];
-  const clean = !!env && missing.length === 0 && skipped.length === 0;
+  const broken = Object.entries(env?.broken || {});
+  const clean = !!env && missing.length === 0 && skipped.length === 0 && broken.length === 0;
 
   return (
     <div className="stack" style={{ gap: 6, borderTop: "1px solid rgba(0,0,0,.08)", paddingTop: 10 }}>
@@ -117,6 +119,12 @@ function EnvHealth() {
         <p style={{ fontSize: 12, margin: 0 }}>
           <span className="muted">{t("board.envBuildSkipped")}：</span>
           {skipped.join("、")}
+        </p>
+      ) : null}
+      {broken.length ? (
+        <p style={{ fontSize: 12, margin: 0, color: colors.error }}>
+          <span className="muted">{t("board.envBroken")}：</span>
+          {broken.slice(0, 8).map(([name, why]) => `${name}（${why}）`).join("、")}
         </p>
       ) : null}
       {missing.length ? (

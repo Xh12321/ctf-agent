@@ -221,6 +221,60 @@ def _dedupe(needs: tuple[Need, ...]) -> tuple[Need, ...]:
 
 EXPECTED: tuple[Need, ...] = _dedupe(_BASE + _PWN + _WEB + _CRYPTO + _AD)
 
+# 「在不在」之外的第二个问题：「能不能用」。`which` 找到文件、但动态库坏了/权限不对的
+# 那种缺件更阴 —— 报错长得不像缺件，看起来像"工具跑出错了"，于是被当成题目反馈。
+#
+# 只验**能安全、快速探版**的那批（`--version` 类，不联网、不初始化数据、不等 stdin）。
+# 没进这张表的探针只做存在性检查：宁可少说，也不要因为某个工具 --version 退出码非 0
+# 就误报"它坏了"。
+VERIFY_ARGS: dict[str, tuple[str, ...]] = {
+    "python3": ("--version",),
+    "gcc": ("--version",),
+    "make": ("--version",),
+    "curl": ("--version",),
+    "git": ("--version",),
+    "jq": ("--version",),
+    "openssl": ("version",),
+    "php": ("-v",),
+    "ruby": ("-v",),
+    "gdb": ("--version",),
+    "objdump": ("--version",),
+    "readelf": ("--version",),
+    "nmap": ("--version",),
+    "sqlmap": ("--version",),
+    "ffuf": ("-V",),
+    "gobuster": ("version",),
+    "whatweb": ("--version",),
+    "tshark": ("-v",),
+    "tcpdump": ("--version",),
+    "binwalk": ("--help",),
+    "hashcat": ("--version",),
+    "steghide": ("--version",),
+    "exiftool": ("-ver",),
+    "sqlite3": ("--version",),
+    "sshpass": ("-V",),
+    "mysql": ("--version",),
+    "psql": ("--version",),
+    "redis-cli": ("--version",),
+    "smbclient": ("--version",),
+    "r2": ("-v",),
+}
+
+# 这些串说明「文件在，但加载/启动就失败了」——与"没有这个命令"是两码事。
+_BROKEN_MARKERS: tuple[str, ...] = (
+    "error while loading shared libraries",
+    "cannot open shared object file",
+    "symbol lookup error",
+    "undefined symbol",
+    "cannot execute binary file",
+    "exec format error",
+    "permission denied",
+    "no such file or directory",
+)
+
+# 被验证过的坏件缓存（verify 是子进程级的重活，不能每轮做）
+_VERIFY: dict = {"at": 0.0, "data": {}, "checked": []}
+
 # 这些包在 Dockerfile 里出现过，但**没有值得探的命令**（术语包/字体/编译依赖），
 # 由漂移测试用来区分"我们漏了"和"本来就不该探"。
 PKG_NO_BINARY: frozenset[str] = frozenset({
@@ -310,6 +364,7 @@ def inventory(*, which=None, find_spec=None, skips: set[str] | None = None) -> d
 
     return {
         "total": len(EXPECTED),
+        "broken": dict(_VERIFY.get("data") or {}),
         "ok": ok,
         "missing": missing,
         "build_skipped": build_skipped,
@@ -332,6 +387,84 @@ def cached_inventory() -> dict:
     return data
 
 
+def _default_runner(argv: list[str], timeout: float):
+    import subprocess
+
+    return subprocess.run(
+        argv, capture_output=True, text=True, timeout=timeout,
+        stdin=subprocess.DEVNULL, check=False,
+    )
+
+
+def verify(
+    *, runner=None, which=None, timeout: float = 1.5, only: set[str] | None = None,
+) -> dict[str, str]:
+    """跑一遍探版命令，找出「文件在、但跑不起来」的那批。返回 {名字: 原因}。
+
+    这是子进程级的重活（最多 30 次 × 1.5s），**不要**在请求路径里同步调；
+    启动时用 `background_verify()` 丢到线程里，结果进缓存。
+    """
+    which = which or _default_which()
+    runner = runner or _default_runner
+    started_at = time.monotonic()
+    broken: dict[str, str] = {}
+    checked: list[str] = []
+    for name, args in VERIFY_ARGS.items():
+        if only is not None and name not in only:
+            continue
+        path = which(name)
+        if not path:
+            continue                      # 没装的由 inventory 报，不在这里重复
+        checked.append(name)
+        try:
+            result = runner([str(path), *args], timeout)
+        except Exception as exc:          # 超时 / 无法 spawn
+            broken[name] = f"探版失败（{type(exc).__name__}）"
+            continue
+        out = f"{getattr(result, 'stdout', '') or ''}{getattr(result, 'stderr', '') or ''}"
+        low = out.lower()
+        marker = next((m for m in _BROKEN_MARKERS if m in low), "")
+        if marker:
+            broken[name] = f"启动失败：{marker}"
+            continue
+        rc = int(getattr(result, "returncode", 0) or 0)
+        if rc != 0:
+            broken[name] = f"探版退出码 {rc}"
+    _VERIFY["data"] = broken
+    _VERIFY["checked"] = checked
+    _VERIFY["at"] = time.monotonic()
+    _VERIFY["sec"] = round(time.monotonic() - started_at, 2)
+    # 让下一次 cached_inventory 带上最新结果，但不丢"缺件"那部分
+    if _CACHE.get("data") is not None:
+        _CACHE["data"]["broken"] = dict(broken)
+    return broken
+
+
+async def background_verify(*, timeout: float = 1.5) -> dict[str, str]:
+    """启动时用：丢到线程里验，不阻塞服务起来。"""
+    import asyncio
+
+    return await asyncio.to_thread(verify, timeout=timeout)
+
+
+def verify_line(broken: dict[str, str] | None = None, *, limit: int = 6) -> str:
+    """验证完成后的一行日志。全好也明说 —— "验过且全好"和"没验"要能区分。"""
+    data = dict(_VERIFY.get("data") or {}) if broken is None else dict(broken)
+    checked = list(_VERIFY.get("checked") or [])
+    skipped = len(VERIFY_ARGS) - len(checked)
+    sec = _VERIFY.get("sec")
+    base = f"验过 {len(checked)} 项" + (f"（{skipped} 项没装，见缺件）" if skipped else "")
+    if sec:
+        base += f" 用时 {sec}s"
+    if not data:
+        return f"工具链验证：{base}，全部正常"
+    names = list(data.keys())
+    head = "、".join(names[:limit])
+    more = len(names) - min(len(names), limit)
+    tail = f" 等 {len(names)} 件" if more > 0 else ""
+    return f"工具链验证：{base}，其中装了但跑不起来 {len(names)} 件（{head}{tail}）"
+
+
 def refresh(ttl: float | None = None) -> dict:
     """装完包后立刻重探（不等 TTL）。"""
     if ttl is not None:
@@ -346,7 +479,7 @@ def brief(*, limit: int = 10, data: dict | None = None) -> str:
     inv = data if data is not None else cached_inventory()
     missing = list(inv.get("missing") or [])
     skipped = list(inv.get("build_skipped") or [])
-    if not missing and not skipped:
+    if not missing and not skipped and not (inv.get("broken") or {}):
         return ""
 
     def _fmt(names: list[str]) -> str:
@@ -355,7 +488,11 @@ def brief(*, limit: int = 10, data: dict | None = None) -> str:
         rest = len(names) - len(head)
         return body + (f" 等 {len(names)} 件" if rest > 0 else "")
 
+    broken = dict(inv.get("broken") or {})
+
     lines = ["## 本机缺件（启动时实测，别再试）"]
+    if broken:
+        lines.append(f"- 装了但跑不起来（动态库/权限，别当工具出错）：{_fmt(list(broken))}")
     if skipped:
         lines.append(f"- 构建期就被源跳过（重装也没用）：{_fmt(skipped)}")
     if missing:
@@ -397,16 +534,24 @@ def log_line(*, limit: int = 8) -> str:
     """启动日志用的一行。全齐时明确说齐 —— "缺 0 件"也是一种信息。"""
     inv = cached_inventory()
     missing = list(inv.get("missing") or []) + list(inv.get("build_skipped") or [])
+    broken = dict(inv.get("broken") or {})
     if not missing:
+        if broken:
+            names = list(broken.keys())
+            head = "、".join(names[:limit])
+            more = len(names) - min(len(names), limit)
+            tail = f" 等 {len(names)} 件" if more > 0 else ""
+            return f"工具链探针全齐，但 {len(names)} 件装了却跑不起来：{head}{tail}"
         return f"工具链体检：{inv.get('total')} 项探针全齐"
     head = "、".join(missing[:limit])
     more = len(missing) - min(len(missing), limit)
     tail = f" 等 {len(missing)} 件" if more > 0 else ""
-    return f"工具链缺件 {len(missing)}/{inv.get('total')}：{head}{tail}"
+    suffix = f"（另有 {len(broken)} 件装了但跑不起来）" if broken else ""
+    return f"工具链缺件 {len(missing)}/{inv.get('total')}：{head}{tail}{suffix}"
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI：`python3 -m backend.ctfagent.engine.toolchain [--json] [--hint]`。"""
+    """CLI：`python3 -m backend.ctfagent.engine.toolchain [--json] [--hint] [--verify]`。"""
     args = list(sys.argv[1:] if argv is None else argv)
     inv = inventory()
     if "--json" in args:
@@ -419,6 +564,10 @@ def main(argv: list[str] | None = None) -> int:
         mark = {"ok": "✓", "missing": "✗", "build_skipped": "⊘"}[row["state"]]
         why = f"  {row['why']}" if row["why"] else ""
         print(f"  {mark} {(row['name']).ljust(width)}  {row['group']}{why}")
+    if "--verify" in args:
+        verify()
+        print()
+        print(verify_line())
     if "--hint" in args:
         hint = install_hint(inv)
         if hint:

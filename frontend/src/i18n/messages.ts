@@ -889,6 +889,7 @@ export const messages: Record<string, Msg> = {
   "board.envAllOk": { zh: "工具链齐备：所有探针都能找到。", en: "Toolchain complete: every probe resolved." },
   "board.envBuildSkipped": { zh: "构建期就被源跳过（重装没用）", en: "Skipped at build time (source had no package)" },
   "board.envMissing": { zh: "运行时探不到", en: "Not found at runtime" },
+  "board.envBroken": { zh: "装了但跑不起来（重装没用，要修库/权限）", en: "Present but broken (fix libs/permissions)" },
   "board.envHint": {
     zh: "缺件在开跑前就知道，别等 command not found 打断利用链。点「重探」可在装完包后立刻复核。",
     en: "Known before the run, so `command not found` never breaks a chain. Re-probe after installing.",

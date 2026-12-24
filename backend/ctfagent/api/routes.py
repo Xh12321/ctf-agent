@@ -987,6 +987,8 @@ async def api_env_toolchain(refresh: int = Query(0)):
         "ok_count": len(inv.get("ok") or []),
         "missing": inv.get("missing") or [],
         "build_skipped": inv.get("build_skipped") or [],
+        # 装了但跑不起来（动态库/权限）：与"没装"分开报，处置方式完全不同
+        "broken": inv.get("broken") or {},
         "by_group": inv.get("by_group") or {},
         "line": _tc.log_line(),
         "install_hint": _tc.install_hint(inv),

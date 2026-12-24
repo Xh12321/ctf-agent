@@ -204,3 +204,92 @@ def test_system_prompt_brief_can_be_switched_off(monkeypatch):
 
     monkeypatch.setattr(settings, "toolchain_brief_enabled", False, raising=False)
     assert "## 本机缺件" not in _sys_prompt()
+
+
+# ---------------------------------------------------------------- 「能不能用」（探版）
+
+
+class _R:
+    def __init__(self, rc=0, out="", err=""):
+        self.returncode = rc
+        self.stdout = out
+        self.stderr = err
+
+
+def _runner(table):
+    """table: name → _R 或 Exception 实例。"""
+    def run(argv, _timeout):
+        name = pathlib.Path(argv[0]).name
+        value = table.get(name, _R())
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    return run
+
+
+def _which_all(names):
+    return lambda n: f"/usr/bin/{n}" if n in names else None
+
+
+def test_verify_flags_nonzero_exit_as_broken():
+    which = _which_all({"gdb", "nmap"})
+    broken = TC.verify(which=which, runner=_runner({"nmap": _R(rc=2, err="usage")}))
+    assert broken == {"nmap": "探版退出码 2"}
+    assert "gdb" not in broken
+
+
+def test_verify_flags_shared_library_failure_even_with_rc_zero():
+    """最阴的一种：命令存在、退出码 0，但实际是动态库缺失时打印的错误。"""
+    which = _which_all({"r2"})
+    broken = TC.verify(
+        which=which,
+        runner=_runner({"r2": _R(rc=0, err="r2: error while loading shared libraries: libr2.so")}),
+    )
+    assert "启动失败" in broken["r2"]
+    assert "shared libraries" in broken["r2"]
+
+
+def test_verify_skips_tools_that_are_not_installed():
+    which = _which_all(set())
+    broken = TC.verify(which=which, runner=_runner({}))
+    assert broken == {}            # 没装的由 inventory 报，这里不重复
+    assert TC._VERIFY["checked"] == []
+
+
+def test_verify_treats_timeout_as_broken():
+    which = _which_all({"gdb"})
+    broken = TC.verify(which=which, runner=_runner({"gdb": TimeoutError("slow")}))
+    assert "探版失败" in broken["gdb"]
+
+
+def test_verify_only_checks_the_curated_set():
+    """没进 VERIFY_ARGS 的探针只做存在性检查 —— 不因为某个工具 --version 非 0 就误报。"""
+    which = _which_all({"sqlmap", "this-is-not-in-verify-table"})
+    TC.verify(which=which, runner=_runner({"sqlmap": _R(rc=0, out="1.7")}))
+    assert "this-is-not-in-verify-table" not in TC.VERIFY_ARGS
+    assert TC._VERIFY["checked"] == ["sqlmap"]
+
+
+def test_broken_tools_show_up_in_brief_and_log_line(monkeypatch):
+    inv = {
+        "total": 10, "ok": [], "missing": [], "build_skipped": [],
+        "broken": {"nmap": "启动失败：error while loading shared libraries"},
+        "missing_count": 0, "by_group": {}, "detail": [],
+    }
+    text = TC.brief(data=inv)
+    assert "装了但跑不起来" in text and "`nmap`" in text
+    assert "别当工具出错" in text
+    monkeypatch.setattr(TC, "cached_inventory", lambda: inv)
+    line = TC.log_line()
+    assert "1 件装了却跑不起来" in line and "nmap" in line
+
+
+def test_verify_line_distinguishes_verified_clean_from_not_verified(monkeypatch):
+    monkeypatch.setattr(TC, "_VERIFY", {"at": 0.0, "data": {}, "checked": ["gdb"], "sec": 0.2})
+    line = TC.verify_line()
+    assert "验过 1 项" in line and "全部正常" in line
+    assert "没装" in line                      # 还有没验的，别谎报"全好"
+
+    monkeypatch.setattr(TC, "_VERIFY", {"at": 0.0, "data": {"nmap": "x"}, "checked": ["nmap"]})
+    assert "跑不起来 1 件" in TC.verify_line()

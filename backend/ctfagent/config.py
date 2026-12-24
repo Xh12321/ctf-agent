@@ -446,6 +446,10 @@ class Settings(BaseSettings):
     # 探针按 PATH / importlib 走，有缓存（`toolchain_probe_ttl_sec`）。
     toolchain_brief_enabled: bool = True
     toolchain_probe_ttl_sec: int = 300
+    # 「在不在」之外的第二步：跑一次 --version，抓「装了但动态库坏了」的阴险缺件。
+    # 子进程级、启动时丢后台（不拖慢服务起来），单条超时 toolchain_verify_timeout_sec。
+    toolchain_verify_enabled: bool = True
+    toolchain_verify_timeout_sec: float = 1.5
     # 构建期跳过清单（Dockerfile 写、运行时读）。留空 = /opt/ctf-agent/toolchain_skips.txt。
     toolchain_skips_file: str = ""
     # 规则前置闸：最近这么多条工具结果才值得请一次模型（省钱：多数回合直接跳过）。

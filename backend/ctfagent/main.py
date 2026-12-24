@@ -1,6 +1,9 @@
 """FastAPI 入口：装配数据库、路由、WebSocket、静态前端。"""
 from __future__ import annotations
 
+# 后台任务的强引用集合（防止 create_task 结果被 GC）
+_BG_TASKS: set = set()
+
 import asyncio
 import os
 from contextlib import asynccontextmanager
@@ -114,6 +117,22 @@ async def lifespan(app: FastAPI):
 
         _tc._CACHE["ttl"] = float(getattr(_st2, "toolchain_probe_ttl_sec", 300) or 300)
         print(f"[startup] {_tc.log_line()}")
+        async def _verify_toolchain() -> None:
+            """「在不在」升级成「能不能用」：子进程级探版丢后台，启动不等它。"""
+            try:
+                await _tc.background_verify(
+                    timeout=float(getattr(_st2, "toolchain_verify_timeout_sec", 1.5) or 1.5)
+                )
+                print(f"[startup] {_tc.verify_line()}", flush=True)
+            except Exception as exc:
+                print(f"[startup] 工具链验证跳过：{exc}", flush=True)
+
+        if bool(getattr(_st2, "toolchain_verify_enabled", True)):
+            # 必须保留强引用：create_task 的返回值只被事件循环弱引用，
+            # 不持有就会被 GC 掉，于是"后台验证"静默地一次都不跑（写完不验证就是这个下场）。
+            _bg = asyncio.create_task(_verify_toolchain())
+            _BG_TASKS.add(_bg)
+            _bg.add_done_callback(_BG_TASKS.discard)
         _hint = _tc.install_hint()
         if _hint:
             first = _hint.splitlines()[0]
