@@ -359,3 +359,31 @@ L2 = **引擎侧复核 + 挑战者 + campaign 续跑**。三件事分别对应 m
 **仍未做（L3）**：near_solve 准入打分（ctf-agent 的 `continues` 已优先于 0 flag 题，差距不大）、
 apt 静默缺件探测、异构模型 Challenger 的具体实现（现在只是提示层面）。
 
+---
+
+## 13. 度量：这套机制值不值得留（2026-12-24 已提交代码）
+
+没有度量就没法回答"事实板到底省了什么"。历史复盘（2026-11-09）给的数字是
+**多会话并发时同一动作重复执行 25%–70%**，现在把它做成可观测指标。
+
+| 指标 | 含义 | 取数 |
+| --- | --- | --- |
+| `repeat_rate` | 重复动作率 = 被拦下的重复派工 / 全部派工尝试 | `blocked / (steps + blocked)` |
+| `blocked_by` | 被拦原因分布：`coverage_taken`（覆盖键已测过）/ `duplicate_task`（同角色同任务） | 每次拒派追加一条 `blocked` 记录 |
+| `verified_ratio` | 已核事实占比（证据存在或两路一致） | `verify` 行 |
+| `repeated_facts` | 同一结论被不同步骤重复报告的条数 | 事实正文归一化后比对 |
+| `reused_coverage_keys` | 被两个以上步骤复用过的覆盖键数 | step 的 `coverage_key` |
+| `superseded` / `since_fact` / `challenge_needed` | 作废数 / 距上次新事实几步 / 是否需要挑战者 | `supersede` 行、`challenge_state()` |
+
+出口两处（都不写提示词，避免污染上下文）：
+- `GET /api/projects/{pid}` 多一个 `board` 字段（工作区里没有台账时返回全零）；
+- run 收口时向时间线写一条日志：`事实板：N 步 / 已核 x%（…）/ 重复动作被拦 M（重复率 y%）/ …`。
+
+**A/B 怎么用**：同一批题跑两遍，只切 `board_enabled`（L1）与 `campaign_multi_flag`（L2），
+比较 `repeat_rate`、单位时间产出的事实数、以及最终 flag 数。`repeat_rate` 显著下降但 flag
+数没变，说明拦的是无效重复；若 flag 数下降，说明拦过头了（把"该重试"也拦了）。
+
+**验证**：新增 3 例度量用例（空台账 / 拦截计数与重复率算式 / 事实重复与覆盖键复用），
+`test_board_step_contract.py` 共 24 例；全量 **2507 passed / 1 failed（本机环境侧 smoke）/ 22 skipped**。
+（另有一次全量里 `exec/test_output_limits.py` 因机器内存压力偶发失败，单独与重跑都是绿的——非产品问题。）
+

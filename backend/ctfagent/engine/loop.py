@@ -6422,6 +6422,32 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
         else:
             await _finish_run(rid, run_status, goal, turn, summary)
             await update_status(project_id, proj_status)
+        # 收口时把事实板指标写进运行日志：没有这份数据，就没法回答"共享事实板到底
+        # 省下了多少重复动作"（2026-11-09 复盘里这项是 25%–70%）。失败不影响收口。
+        try:
+            from ..agents.board import metrics as _board_metrics
+
+            _bm = _board_metrics(str(getattr(agent, "workspace_dir", "") or ""))
+            if _bm.get("steps") or _bm.get("blocked"):
+                await emit(project_id, "log", {
+                    "level": "info",
+                    "message": (
+                        "事实板：{steps} 步 / 已核 {verified}（{ratio:.0%}）/ "
+                        "重复动作被拦 {blocked}（重复率 {rate:.0%}）/ 事实重复 {repeated} / "
+                        "覆盖键复用 {reused} / 作废 {superseded}"
+                    ).format(
+                        steps=_bm.get("steps", 0),
+                        verified=_bm.get("verified", 0),
+                        ratio=float(_bm.get("verified_ratio") or 0),
+                        blocked=_bm.get("blocked", 0),
+                        rate=float(_bm.get("repeat_rate") or 0),
+                        repeated=_bm.get("repeated_facts", 0),
+                        reused=_bm.get("reused_coverage_keys", 0),
+                        superseded=_bm.get("superseded", 0),
+                    ),
+                }, run_id=rid)
+        except Exception:
+            pass
         try:
             proj_row = await get_project(project_id)
             if proj_row:

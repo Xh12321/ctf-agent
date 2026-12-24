@@ -694,6 +694,103 @@ def project(
     return raw.decode("utf-8", "ignore") + "…（截断）"
 
 
+def note_block(
+    workspace_dir: str | None,
+    *,
+    kind: str,
+    key: str = "",
+    role: str = "",
+    task: str = "",
+    reason: str = "",
+) -> dict | None:
+    """记一次"被拒/被去重"的派工尝试。
+
+    这是度量"动作重复率"的原始数据（2026-11-09 复盘：多会话并发时同一动作被重复
+    执行 25%–70%）。被拒本身是收益，但要能量化，否则没法判断这套机制值不值得留。
+    """
+    if not enabled():
+        return None
+    return append(workspace_dir, {
+        "type": "blocked",
+        "kind": str(kind or "")[:24],
+        "key": _clip(key, 120),
+        "role": str(role or "")[:32],
+        "task": _clip(task, 200),
+        "reason": _clip(reason, 160),
+    })
+
+
+def metrics(workspace_dir: str | None) -> dict:
+    """事实板的可观测指标（给控制台/复盘用，不写提示词）。"""
+    empty = {
+        "steps": 0, "results": 0, "kinds": {}, "verified": 0, "verified_ratio": 0.0,
+        "repeated_facts": 0, "superseded": 0, "coverage_keys": 0,
+        "reused_coverage_keys": 0, "blocked": 0, "blocked_by": {},
+        "repeat_rate": 0.0, "since_fact": 0, "challenge_needed": False,
+    }
+    # 指标要能反映"复核后"的真相：像投影一样顺手复核一批（幂等，已复核的跳过）。
+    try:
+        verify_results(workspace_dir)
+    except Exception:
+        pass
+    try:
+        rows = records(workspace_dir)
+    except Exception:
+        return empty
+    if not rows:
+        return empty
+    steps = [r for r in rows if r.get("type") == "step"]
+    results = [r for r in rows if r.get("type") == "result"]
+    blocked = [r for r in rows if r.get("type") == "blocked"]
+    kinds: dict[str, int] = {}
+    for row in results:
+        key = str(row.get("kind") or "unknown")
+        kinds[key] = kinds.get(key, 0) + 1
+    vmap = _verify_map(rows)
+    facts = [r for r in results if str(r.get("kind")) == "fact"]
+    verified = sum(
+        1 for r in facts if (vmap.get(str(r.get("step") or "")) or {}).get("verified")
+    )
+    # 同一条事实被不同步骤重复报告了几次（除首次以外都算重复）
+    seen: dict[str, int] = {}
+    repeated = 0
+    for row in facts:
+        norm = _norm_fact(row.get("text"))
+        if not norm:
+            continue
+        if norm in seen:
+            repeated += 1
+        seen[norm] = seen.get(norm, 0) + 1
+    keys: dict[str, int] = {}
+    for row in steps:
+        key = str(row.get("coverage_key") or "")
+        if key:
+            keys[key] = keys.get(key, 0) + 1
+    blocked_by: dict[str, int] = {}
+    for row in blocked:
+        kind = str(row.get("kind") or "unknown")
+        blocked_by[kind] = blocked_by.get(kind, 0) + 1
+    attempts = len(steps) + len(blocked)
+    challenge = challenge_state(workspace_dir)
+    return {
+        "steps": len(steps),
+        "results": len(results),
+        "kinds": kinds,
+        "verified": verified,
+        "verified_ratio": round(verified / len(facts), 3) if facts else 0.0,
+        "repeated_facts": repeated,
+        "superseded": len(_superseded_map(rows)),
+        "coverage_keys": len(keys),
+        "reused_coverage_keys": sum(1 for n in keys.values() if n > 1),
+        "blocked": len(blocked),
+        "blocked_by": blocked_by,
+        # 重复动作率：被拦下的重复派工 / 全部派工尝试（含被拦下的）
+        "repeat_rate": round(len(blocked) / attempts, 3) if attempts else 0.0,
+        "since_fact": int(challenge.get("since_fact") or 0),
+        "challenge_needed": bool(challenge.get("needed")),
+    }
+
+
 def stats(workspace_dir: str | None) -> dict:
     rows = records(workspace_dir)
     steps = [r for r in rows if r.get("type") == "step"]

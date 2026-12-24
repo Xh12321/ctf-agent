@@ -28,6 +28,7 @@ from ..projects import (
     list_child_ids,
     list_projects,
     rename_project,
+    workspace_path,
     update_config,
 )
 from ..report import generator as report_gen
@@ -757,12 +758,22 @@ async def api_get_project(pid: str):
         running=running,
         run_started_at=started_at,
     )
+    # 共享事实板指标（2026-12-24，Muteki 拆解 L2）：重复动作率、已核比例、挑战者是否需要。
+    # 只读工作区里的 board.jsonl，台账不存在时返回全零，不影响接口。
+    board_metrics: dict = {}
+    try:
+        from ..agents.board import metrics as _board_metrics
+
+        board_metrics = _board_metrics(str(workspace_path(pid)))
+    except Exception:
+        board_metrics = {}
     return {
         **p, "config": cfg, "graph": g,
         "status": displayed_status(p.get("status"), running=running, queued=queued),
         "running": running,
         "queued": queued,
         "run_id": (h.run_id if h else None),
+        "board": board_metrics,
     }
 
 

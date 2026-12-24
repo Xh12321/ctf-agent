@@ -4718,6 +4718,17 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             return _text("task 太短：写清打哪里、用什么参数、要什么结果。", is_error=True)
         queue = list(getattr(ctx, "delegated_tasks", None) or [])
         if any(q.get("role") == role and q.get("task") == task for q in queue):
+            # 同角色同任务的重复派工：记一条 blocked，供"动作重复率"度量使用。
+            try:
+                from . import board as _b
+
+                _b.note_block(
+                    str(getattr(ctx, "workspace_dir", "") or ""),
+                    kind="duplicate_task", role=role, task=task,
+                    reason="同角色同任务已在待派队列",
+                )
+            except Exception:
+                pass
             return _text("这条指派已经在队列里了，本回合会尽快派出去。")
         # 本步合约（Muteki 拆解 L1）：判据 / 停止条件 / 覆盖键。缺省时给可执行的
         # 兜底而不是拒绝派工——拒派会浪费一整回合，而这三项的价值在"写进工人指令"。
@@ -4750,6 +4761,13 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         except Exception:
             prior = {"taken": False}
         if prior.get("taken"):
+            try:
+                _board.note_block(
+                    _ws, kind="coverage_taken", key=cov, role=role, task=task,
+                    reason=f"{prior.get('kind') or '有结论'}: {prior.get('summary') or ''}",
+                )
+            except Exception:
+                pass
             return _text(
                 f"覆盖键 `{cov}` 已经测过（{prior.get('kind') or '有结论'}）："
                 f"{prior.get('summary') or ''}；换一个未测维度再派，或直接用这条结论，"

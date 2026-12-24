@@ -416,3 +416,62 @@ def test_delegate_then_worker_report_closes_the_loop(tmp_path, monkeypatch):
     assert "已经测过" in again["content"][0]["text"]
     # 且不会在台账里留下第二个 step（拒派发生在登记之前）
     assert len([r for r in board.records(ws) if r["type"] == "step"]) == 1
+
+
+# ---------------------------------------------------------------- 度量：重复动作率
+
+
+def test_metrics_empty_board(tmp_path):
+    m = board.metrics(str(tmp_path))
+    assert m["steps"] == 0 and m["repeat_rate"] == 0.0 and m["verified_ratio"] == 0.0
+    assert m["challenge_needed"] is False
+
+
+def test_metrics_counts_repeats_and_blocks(tmp_path, monkeypatch):
+    async def fake_emit(*_a, **_kw):
+        return {}
+
+    monkeypatch.setattr(tools_mod, "emit", fake_emit)
+    ws = str(tmp_path)
+    ctx = _ctx(tmp_path)
+    delegate = _delegate(ctx)
+
+    # 同角色同任务派两次 → 第二次被队列去重（记 duplicate_task）
+    args = {"role": "web-exploit", "task": "试 upload 的 .phar 上传"}
+    asyncio.run(delegate(args))
+    asyncio.run(delegate(args))
+    # 覆盖键已测过后再派 → coverage_taken
+    step = ctx.delegated_tasks[0]
+    (tmp_path / "loot").mkdir()
+    (tmp_path / "loot" / "a.txt").write_text("phar 上传成功", encoding="utf-8")
+    board.record_result(ws, step, kind="fact", text="phar 上传成功", evidence=["loot/a.txt"])
+    asyncio.run(delegate({
+        "role": "rce-hunt", "task": "再试 phar 上传拿 shell",
+        "coverage_key": step["coverage_key"],
+    }))
+
+    m = board.metrics(ws)
+    assert m["steps"] == 1
+    assert m["blocked_by"] == {"duplicate_task": 1, "coverage_taken": 1}
+    assert m["blocked"] == 2
+    # 重复动作率 = 被拦 2 / (1 步 + 2 拦)
+    assert m["repeat_rate"] == round(2 / 3, 3)
+    assert m["coverage_keys"] == 1 and m["reused_coverage_keys"] == 0
+    assert m["verified"] == 1 and m["verified_ratio"] == 1.0
+
+
+def test_metrics_flags_repeated_facts(tmp_path):
+    ws = str(tmp_path)
+    for role in ("recon", "web-exploit"):
+        step = board.new_step(ws, role=role, goal="确认入口")
+        board.record_result(ws, step, kind="fact", text="入口 8080 是 tomcat")
+    m = board.metrics(ws)
+    assert m["repeated_facts"] == 1
+    assert m["verified"] == 2          # 两路一致 → 已核
+    assert m["reused_coverage_keys"] == 0  # 没给覆盖键，不计
+
+    # 显式复用同一个覆盖键 → reused 计数 +1（这条正是"重复动作"的直接证据）
+    for _ in range(2):
+        board.new_step(ws, role="web-exploit", goal="试注入", coverage_key="login|sqli")
+    m2 = board.metrics(ws)
+    assert m2["coverage_keys"] == 1 and m2["reused_coverage_keys"] == 1
