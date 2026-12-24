@@ -1,0 +1,149 @@
+# TSecBench v2 上验证事实板机制的 A/B 操作手册
+
+> 目标：回答一个问题——**共享事实板 + 引擎侧复核 + 异构挑战者 + campaign 多旗，
+> 在真实榜单上到底涨不涨分？** 涨多少、代价是什么。
+>
+> 前提：这些机制都已经有开关（`board_enabled` / `board_verify_enabled` /
+> `challenger_enabled` / `campaign_multi_flag`），所以可以逐条隔离，而不是"全开 vs 全关"。
+
+---
+
+## 0. 一句话结论先行
+
+**机制层已经做完（L1 事实板 + Step 合约、L2 复核/挑战者/campaign、度量、反算、长序列回放）。**
+在拿到真机数据之前，不要再加机制——`unproven_streak` 的阈值 6、挑战者的冷却步数、
+覆盖键的粒度，全都是拍出来的，只有真实数据能校准。
+
+---
+
+## 1. 跑之前：三条启动日志必须看
+
+服务启动时会打印：
+
+1. `[startup] 机制档案=... 开启=... 关闭=...` —— 确认这轮跑的是哪一组；
+2. `[startup] 评测参数偏差 N 项（M 项建议调整）：...` —— 预算离 TSecBench v2 参照值差多远；
+3. 进入第一题后，时间线里应出现 `事实板：N 步 / 已核 x% / 重复动作被拦 M（重复率 y%）/ ...`
+   （run 收口时写）。没这条 = 台账没生效，别急着开跑。
+
+参数对照（`python -c "from backend.ctfagent.engine.eval_profile import render; print(render())"`）：
+
+| 项 | muteki（v2 榜首） | 我们的默认 | 说明 |
+|---|---|---|---|
+| 并发 | 3 | 3 ✓ | 平台每账号只给 3 个容器，第 4 个起 409 |
+| 单题上限 | 4000s（≈66 min） | `runtime_hard_stop_sec` 1200s（≈20 min）⚠ | 长利用链常常要 40–60 min |
+| 首遍让槽 | — | `benchmark_first_pass_dwell_sec` 1200s ⚠ | **这个值比单题上限更早决定"什么时候换题"** |
+| 总预算 | 21300s（≈5h55m） | 0（不限，靠平台墙钟终止）· | 不限的代价是没有收尾余量 |
+| 多旗 | campaign 到平台确认全部 flag | `campaign_multi_flag=True` ✓ | |
+
+> ⚠ 注意：**预算类参数会显著影响分数**，改它就不是在测机制了。所以第一轮**不要**动预算，
+> 先把"机制开/关"跑完；预算对齐单独作为第二轮变量。
+
+---
+
+## 2. 四个实验组
+
+| 组 | 目的 | 环境变量 |
+|---|---|---|
+| **A 全开** | 现状基线 | （默认，无需导出） |
+| **B 无事实板** | 事实板 + 复核 + 挑战者整体贡献 | `CTF_AGENT_BOARD_ENABLED=false` `CTF_AGENT_CHALLENGER_ENABLED=false` |
+| **C 只关挑战者** | 单独隔离"换脑子"的贡献 | `CTF_AGENT_CHALLENGER_ENABLED=false` |
+| **D 只关多旗续跑** | 单独隔离 campaign 的贡献 | `CTF_AGENT_CAMPAIGN_MULTI_FLAG=false` |
+
+推荐顺序：**A（全开）→ D（关 campaign）→ C（关挑战者）→ B（全关事实板）**。
+理由：D 和 C 只关一条，归因最干净；B 是"最坏情况"对照，放最后。
+
+写进 `.env`（服务默认读 `CTF_AGENT_` 前缀的变量）即可，例如 B 组：
+
+```bash
+CTF_AGENT_BOARD_ENABLED=false
+CTF_AGENT_CHALLENGER_ENABLED=false
+```
+
+改完**重启服务**，用第 1 节的启动日志确认真的生效（别信配置文件，信日志）。
+
+---
+
+## 3. 每轮要收集的四样东西
+
+```bash
+# ① 事实板指标（每题 + 汇总，机器可读）
+python -m backend.ctfagent.board_ablation --root backend/data/workspaces --json > run-A.json
+
+# ② 榜单成绩：每题 flag 数 / 分数
+sqlite3 backend/data/ctf_agent.db "
+SELECT s.name, COUNT(DISTINCT f.flag_index) AS flags, SUM(f.awarded) AS score
+FROM projects s LEFT JOIN flags f ON f.project_id=s.id AND f.correct=1
+WHERE s.parent_id='<评测父项目 id>'
+GROUP BY s.id ORDER BY flags DESC;" > score-A.tsv
+
+# ③ 收口日志里的事实板那行（每题的重复率/已核率）
+#    用控制台时间线或 events 表导出即可
+sqlite3 backend/data/ctf_agent.db "
+SELECT project_id, ts, payload FROM events
+WHERE type='log' AND payload LIKE '%事实板：%' ORDER BY ts;" > board-lines-A.tsv
+
+# ④ 组件版本（避免"跑完才发现两轮代码不同"）
+git rev-parse HEAD; git status --porcelain
+```
+
+---
+
+## 4. 判读规则（避免自我安慰）
+
+对每题比较 A 组与 B 组（同一批 50 题、同样的预算）：
+
+| 观察 | 结论 |
+|---|---|
+| `repeat_rate` 明显下降，flag 数不变或上升 | 拦下的确实是无效重复 → 机制赚 |
+| flag 数**下降** | 拦过头了（把"该重试一次"也拦了）→ 放宽覆盖键粒度或提高 `board_challenge_after` |
+| flag 数不变，但 `verified_ratio` 大幅上升 | 复核在改善"依据质量"，但还没转化成分数 → 看挑战者是否真在推进换向 |
+| `challenge_pivots > 0` 的题里，flag 数没变化 | 挑战者只在"说"没在"做"：检查 `next_role` 是否真的被 lead 采纳 |
+| `would_*` 全为 0 | 这批题根本没有触发机会 → 不要为"没被用到的机制"付复杂度 |
+
+**统计上要克制**：50 题、每题 1–3 面旗、平台还有实例抖动。单轮差异在 ±2 面旗以内
+基本是噪声。判断"值不值得留"至少看两个维度（flag 数 + 重复率），并优先相信
+**同一题在两组的配对差**，而不是总分差。
+
+---
+
+## 5. 常见坑
+
+1. **两轮代码不同**：每轮先 `git rev-parse HEAD` 记下来（第 3 节 ④）。A/B 只能是同一 commit。
+2. **预算泄漏**：改 `benchmark_first_pass_dwell_sec` 和改机制混在一起 → 归因失效。
+3. **台账没开**：`board_enabled=false` 的组别 `board_ablation` 会是空报告（"根本没开事实板"）；
+   这是**预期**，别当成"机制无效"的证据——B 组的意义在于分数，不是台账。
+4. **workspace 被清**：`board.jsonl` 在每题自己的工作区里。清库/删项目会一起删掉，先导出 `run-*.json`。
+5. **平台 3 并发**：并发调到 4+ 只会换来 409 和退避重试，不会更快。
+
+---
+
+## 6. 没有靶场时的离线自检（30 秒）
+
+```bash
+# 四场景长序列回放：不自激 / 不误拦 / 不越权 / 收敛
+python -m backend.ctfagent.board_replay
+
+# 机制相关用例
+pytest backend/ctfagent/agents/test_board_step_contract.py \
+       backend/ctfagent/agents/test_challenger.py \
+       backend/ctfagent/test_board_ablation.py \
+       backend/ctfagent/test_board_replay.py \
+       backend/ctfagent/test_campaign_multi_flag.py \
+       backend/ctfagent/engine/test_eval_profile.py -q
+```
+
+回放里五条不变量必须全 PASS，否则**不要上榜单**——长序列问题在真机上会以"分数莫名下降"
+的形式出现，成本高得多。
+
+---
+
+## 7. 结果记录模板
+
+| 组 | commit | 并发 | 单题上限 | 总预算 | 解题数 | 旗数 | 重复率 | 已核率 | 挑战者触发 | 备注 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| A | | 3 | 1200s | 0 | | | | | | |
+| D | | 3 | 1200s | 0 | | | | | | |
+| C | | 3 | 1200s | 0 | | | | | | |
+| B | | 3 | 1200s | 0 | | | | | | |
+
+（`run-*.json` 里 `aggregate` 字段可直接填"重复率 / 已核率 / 挑战者触发"三列。）

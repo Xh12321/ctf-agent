@@ -97,6 +97,12 @@ async def lifespan(app: FastAPI):
         print(f"[startup] 机制{_mech_desc()}")
     except Exception as e:
         print(f"[startup] 机制档案读取失败：{e}")
+    # 评测参数对照（2026-12-24）：跑之前就知道自己的预算离 TSecBench v2 参照值差多远。
+    try:
+        from .engine.eval_profile import render as _eval_render
+        print(f"[startup] {_eval_render()}")
+    except Exception as e:
+        print(f"[startup] 评测参数对照失败：{e}")
     # 崩溃/重启后：runs 表孤儿行无法继续，先收口。项目 status=running 先记下来再续跑，
     # 不要一上来全部改 idle，否则 systemd 重启会把进行中的猎丢掉。
     db_running = [
