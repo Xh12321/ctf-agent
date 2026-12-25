@@ -84,16 +84,14 @@ CTF_AGENT_CHALLENGER_ENABLED=false
 # ① 事实板指标（每题 + 汇总，机器可读）
 python -m backend.ctfagent.board_ablation --root backend/data/workspaces --json > run-A.json
 
-# ② 榜单成绩：每题 flag 数 / 分数
-sqlite3 backend/data/ctf_agent.db "
-SELECT s.name, COUNT(DISTINCT f.flag_index) AS flags, SUM(f.awarded) AS score
-FROM projects s LEFT JOIN flags f ON f.project_id=s.id AND f.correct=1
-WHERE s.parent_id='<评测父项目 id>'
-GROUP BY s.id ORDER BY flags DESC;" > score-A.tsv
+# ② 成绩 + 时间 + token + 调用，一条命令出表（口径写死，组组可比）
+python3 -m backend.ctfagent.bench_report \
+    --db backend/data/ctfagent.db --parent <评测父项目 id> > run-A.md
+#   └ 自动标出三类题：零分高消耗 / 疑似被让槽切断 / 缺件拖累，并给一句结论。
+#     加 --json 可进你自己的对比脚本；--dwell 留空默认取线上让槽线。
 
-# ③ 收口日志里的事实板那行（每题的重复率/已核率）
-#    用控制台时间线或 events 表导出即可
-sqlite3 backend/data/ctf_agent.db "
+# ③ 收口日志里的事实板那行（每题的重复率/已核率）—— 现在也能在控制台「事实板」tab 看
+sqlite3 backend/data/ctfagent.db "
 SELECT project_id, ts, payload FROM events
 WHERE type='log' AND payload LIKE '%事实板：%' ORDER BY ts;" > board-lines-A.tsv
 

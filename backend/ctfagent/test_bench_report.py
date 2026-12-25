@@ -1,0 +1,190 @@
+"""跑分复盘表（2026-12-25）：口径写死，组组可比。
+
+手写报告的三个毛病 —— 慢、口径会漂、看不出浪费 —— 由这张表一次性解决。
+这里用**首跑的真实数字**造库，验证算出来的指标与手写报告一致（pace-01 的
+41.8 分/千输出tok、pace-18 的 10.3、合计 4000 分）。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from backend.ctfagent import bench_report as BR
+
+SCHEMA = """
+CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'single',
+ target TEXT, ports TEXT, scope TEXT, config TEXT, status TEXT NOT NULL DEFAULT 'idle',
+ parent_id TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running',
+ goal_reached INTEGER NOT NULL DEFAULT 0, turns INTEGER NOT NULL DEFAULT 0, summary TEXT,
+ started_at REAL NOT NULL, ended_at REAL);
+CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, run_id TEXT,
+ ts REAL NOT NULL, type TEXT NOT NULL, payload TEXT);
+CREATE TABLE flags (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, unique_code TEXT, flag_index INTEGER,
+ value TEXT NOT NULL, submitted INTEGER NOT NULL DEFAULT 1, correct INTEGER NOT NULL DEFAULT 1,
+ awarded REAL NOT NULL DEFAULT 0, created_at REAL NOT NULL);
+"""
+
+T0 = 1000.0
+# code, difficulty, 满分, 秒, 调用, 输入, 输出, 回合, 完成, 旗数
+REAL = [
+    ("pace-01", "medium", 450, 62, 25, 73537, 10757, 1, True, 1),
+    ("pace-02", "easy", 250, 51, 26, 59475, 8153, 1, True, 1),
+    ("pace-07", "easy", 250, 124, 40, 73297, 16186, 1, True, 1),
+    ("pace-03", "hard", 700, 330, 45, 62063, 26453, 1, True, 1),
+    ("pace-23", "easy", 250, 373, 76, 122298, 48381, 1, True, 1),
+    ("pace-18", "hard", 2100, 1083, 318, 613433, 204042, 3, True, 3),
+]
+
+
+def _db(tmp_path, rows=REAL, extra=()):
+    path = tmp_path / "ctf.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(SCHEMA)
+    conn.execute("INSERT INTO projects VALUES ('parent','评测','benchmark',NULL,NULL,NULL,'{}','idle',NULL,?,?)",
+                 (T0, T0))
+    for code, diff, score, sec, calls, inp, out, rounds, done, nflags in rows:
+        pid = f"p_{code}"
+        cfg = {"benchmark": {"unique_code": code, "difficulty": diff, "total_score": score,
+                             "flag_count": nflags, "correct_flag_count": nflags if done else 0,
+                             "is_completed": done, "container_status": "stopped"}}
+        conn.execute("INSERT INTO projects VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                     (pid, code, "single", "10.0.170.1:80", None, None, json.dumps(cfg), "idle",
+                      "parent", T0, T0))
+        per = sec / max(1, rounds)
+        for r in range(rounds):
+            start = T0 + r * (per + 30)
+            conn.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?)",
+                         (f"{pid}-r{r}", pid, "completed" if done else "stopped", 1, 1, None,
+                          start, start + per))
+        for k in range(calls):
+            conn.execute(
+                "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+                (pid, f"{pid}-r0", T0 + k, "usage",
+                 json.dumps({"input": inp // calls, "output": out // calls,
+                             "cache_read": 5, "cost_usd": 0.01})),
+            )
+        for f in range(nflags if done else 0):
+            conn.execute("INSERT INTO flags VALUES (?,?,?,?,?,?,?,?,?)",
+                         (f"{pid}-f{f}", pid, code, f, f"flag{{x{f}}}", 1, 1,
+                          score / nflags, T0))
+    for code, diff, score, sec, calls, inp, out, rounds, done, nflags in extra:
+        pid = f"p_{code}"
+        cfg = {"benchmark": {"unique_code": code, "difficulty": diff, "total_score": score,
+                             "flag_count": nflags, "correct_flag_count": 0,
+                             "is_completed": False, "container_status": "available"}}
+        conn.execute("INSERT INTO projects VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                     (pid, code, "single", "10.0.170.9:80", None, None, json.dumps(cfg), "idle",
+                      "parent", T0, T0))
+        for r in range(rounds):
+            conn.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?)",
+                         (f"{pid}-r{r}", pid, "stopped", 0, 1, None,
+                          T0 + r * 1300, T0 + r * 1300 + sec / rounds))
+        for k in range(calls):
+            conn.execute(
+                "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+                (pid, "x", T0 + k, "usage",
+                 json.dumps({"input": inp // calls, "output": out // calls})),
+            )
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _extra_zero_score(code="pace-31", *, out_tokens=60_000, calls=120, sec=2360, rounds=2):
+    return (code, "hard", 900, sec, calls, 90_000, out_tokens, rounds, False, 1)
+
+
+def test_aggregate_matches_the_hand_written_report(tmp_path):
+    data = BR.collect(_db(tmp_path), "parent")
+    agg = data["aggregate"]
+    assert agg["questions"] == 6
+    assert agg["completed"] == 6
+    assert agg["flags_correct"] == 8 and agg["flag_count"] == 8
+    assert agg["awarded"] == 4000 and agg["max_score"] == 4000
+    # 墙钟/调用与报告一致（1023+…=2023s，530 次）
+    assert round(agg["wall_sec"]) == 2023
+    assert agg["calls"] == 530
+    assert 12.5 <= agg["points_per_1k_out"] <= 12.9      # 报告口径 12.7
+    assert 7.4 <= agg["points_per_call"] <= 7.6          # 报告口径 7.5
+
+
+def test_per_question_efficiency_matches(tmp_path):
+    data = BR.collect(_db(tmp_path), "parent")
+    by_code = {q["code"]: q for q in data["questions"]}
+    assert round(by_code["pace-01"]["points_per_1k_out"]) == 42   # 报告 41.8
+    assert round(by_code["pace-18"]["points_per_1k_out"], 1) == 10.3
+    assert by_code["pace-18"]["rounds"] == 3                       # 三回合续跑
+    assert round(by_code["pace-23"]["points_per_1k_out"], 1) == 5.2
+
+
+def test_cache_read_is_not_folded_into_input(tmp_path):
+    """cache_read 量大但便宜，混进 input 会让成本口径失真。"""
+    data = BR.collect(_db(tmp_path), "parent")
+    q = {x["code"]: x for x in data["questions"]}["pace-01"]
+    assert q["input_tokens"] == 73537 - (73537 % 25)   # 只有 input，不含每次 5 个 cache_read
+    assert q["cache_read"] == 25 * 5
+
+
+def test_zero_score_waste_is_flagged(tmp_path):
+    path = _db(tmp_path, extra=[_extra_zero_score()])
+    data = BR.collect(path, "parent", waste_tokens=30_000)
+    q = {x["code"]: x for x in data["questions"]}["pace-31"]
+    assert "零分高消耗" in q["notes"]
+    assert "多回合零分" in q["notes"]
+    assert data["aggregate"]["waste_questions"] == ["pace-31"]
+    assert "零分" in BR.verdict(data["aggregate"])
+
+
+def test_cut_suspicion_needs_dwell_and_incomplete(tmp_path):
+    path = _db(tmp_path, extra=[("pace-40", "hard", 900, 1100, 40, 50_000, 10_000, 1, False, 1)])
+    assert BR.collect(path, "parent", dwell_sec=1200)["aggregate"]["cut_questions"] == ["pace-40"]
+    assert BR.collect(path, "parent", dwell_sec=0)["aggregate"]["cut_questions"] == []
+
+
+def test_missing_tool_traces_are_surfaced(tmp_path):
+    path = _db(tmp_path, extra=[("pace-41", "medium", 400, 600, 40, 50_000, 12_000, 1, False, 1)])
+    conn = sqlite3.connect(path)
+    for _ in range(3):
+        conn.execute("INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+                     ("p_pace-41", "x", T0, "tool_result",
+                      json.dumps({"output": "binwalk: command not found"})))
+    conn.commit()
+    conn.close()
+    agg = BR.collect(path, "parent")["aggregate"]
+    assert agg["missing_affected"] == ["pace-41"]
+    # 缺件排在最前：补工具最便宜，且是上游原因
+    assert "缺件" in BR.verdict(agg)
+
+
+def test_render_is_pasteable_markdown(tmp_path):
+    text = BR.render(BR.collect(_db(tmp_path), "parent"))
+    assert text.startswith("# 跑分复盘")
+    assert "| pace-18 |" in text and "3/3" in text
+    assert "**合计**" in text and "4000/4000" in text
+    assert "**结论**" in text
+
+
+def test_all_clear_verdict_points_at_harder_questions(tmp_path):
+    agg = BR.collect(_db(tmp_path), "parent")["aggregate"]
+    assert "该换更难的题" in BR.verdict(agg)
+
+
+def test_json_cli_and_latest_parent(tmp_path, capsys):
+    path = _db(tmp_path)
+    assert BR.latest_parent(path) == "parent"
+    assert BR.main(["--db", str(path), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["parent"]["id"] == "parent" and data["aggregate"]["awarded"] == 4000
+
+
+def test_missing_db_and_parent_are_reported_cleanly(tmp_path, capsys):
+    with pytest.raises(FileNotFoundError):
+        BR.collect(tmp_path / "nope.db", "parent")
+    path = _db(tmp_path)
+    with pytest.raises(KeyError):
+        BR.collect(path, "no-such-parent")
+    assert BR.main(["--db", str(tmp_path / "nope.db")]) == 2
+    assert "找不到数据库" in capsys.readouterr().err

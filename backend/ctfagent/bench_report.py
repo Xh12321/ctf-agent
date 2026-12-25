@@ -1,0 +1,404 @@
+"""跑分复盘：把一次评测的"分数 / 时间 / token / 调用"算成一张可对比的表（2026-12-25）。
+
+## 为什么要有它
+
+2026-12-25 的首跑报告是手写的：6 道题的墙钟、调用数、输入输出 token、
+每千输出 token 换多少分，全是人工从 `events` / `runs` / `flags` 里抠出来的。
+手算有三个问题：
+
+1. **慢且易错**：一轮 A/B 五组，就是五遍手算；
+2. **口径会漂**：这次用"总墙钟"，下次用"平均单回合"，两次数据就不可比了；
+3. **看不出浪费**：手算表只列了做了的题，没列"花了很多 token 却零分"的题 ——
+   而那才是该优化的地方。
+
+所以口径写死在这里，一次生成、组组可比：
+
+| 指标 | 口径 |
+|---|---|
+| 墙钟 | 该题所有 run 的 `ended_at - started_at` 之和；run 未收口则用当前时间 |
+| 回合 | 该题的 run 条数（续跑 = 多个 run） |
+| 模型调用 | `usage` 事件条数（pi 每条 assistant 消息记一次） |
+| 输入/输出 token | `usage` 事件的 `input` / `output` 求和（cache_read 单列，不计入输入） |
+| 得分 | `flags.correct=1` 的 `awarded` 求和 |
+| 分/千输出tok | 得分 ÷ (输出 token / 1000) |
+| 分/调用 | 得分 ÷ 模型调用数 |
+
+## 它替你判断的三件事
+
+- **零分高消耗**：输出 token ≥ 阈值却 0 分 → 这是真正该优化的题（不是慢题）；
+- **疑似被让槽切断**：未通关且墙钟接近/T超让槽线，或回合数 ≥ 2 仍未通关；
+- **缺件拖累**：该题工具输出里出现 `command not found` 一类痕迹的次数。
+
+用法：
+    python3 -m backend.ctfagent.bench_report --db <ctfagent.db> --parent <父项目id>
+    python3 -m backend.ctfagent.bench_report --db <db> --parent <id> --json
+    python3 -m backend.ctfagent.bench_report --db <db>            # 自动挑最近的评测父项目
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# 缺件在工具输出里的痕迹（与 env_integrity 的判定同源，这里只要一个粗信号）
+_MISSING_MARKERS = (
+    "command not found",
+    "未找到命令",
+    "no such file or directory",
+    "cannot execute binary file",
+    "error while loading shared libraries",
+    "module not found",
+    "no module named",
+)
+
+
+def _loads(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        got = json.loads(raw)
+    except Exception:
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _num(v) -> int:
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+@dataclass
+class QuestionStats:
+    project_id: str
+    code: str = ""
+    difficulty: str = ""
+    total_score: int = 0
+    awarded: float = 0.0
+    flags_correct: int = 0
+    flag_count: int = 0
+    completed: bool = False
+    wall_sec: float = 0.0
+    rounds: int = 0
+    calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read: int = 0
+    cost_usd: float = 0.0
+    missing_hits: int = 0
+    last_status: str = ""
+    # 判定标记
+    flags_notes: list[str] = field(default_factory=list)
+
+    def finish(self, *, dwell_sec: int = 0, waste_tokens: int = 30_000) -> None:
+        self.flags_notes = []
+        if self.awarded <= 0 and self.output_tokens >= waste_tokens:
+            self.flags_notes.append("零分高消耗")
+        if dwell_sec > 0 and not self.completed and self.wall_sec >= dwell_sec * 0.8:
+            self.flags_notes.append("疑似被让槽切断")
+        if not self.completed and self.rounds >= 2 and self.awarded <= 0:
+            self.flags_notes.append("多回合零分")
+        if self.missing_hits >= 3:
+            self.flags_notes.append("缺件拖累")
+
+    @property
+    def points_per_1k_out(self) -> float:
+        return (self.awarded / (self.output_tokens / 1000.0)) if self.output_tokens else 0.0
+
+    @property
+    def points_per_call(self) -> float:
+        return (self.awarded / self.calls) if self.calls else 0.0
+
+    def as_dict(self) -> dict:
+        return {
+            "project_id": self.project_id, "code": self.code, "difficulty": self.difficulty,
+            "total_score": self.total_score, "awarded": self.awarded,
+            "flags_correct": self.flags_correct, "flag_count": self.flag_count,
+            "completed": self.completed, "wall_sec": round(self.wall_sec, 1),
+            "rounds": self.rounds, "calls": self.calls,
+            "input_tokens": self.input_tokens, "output_tokens": self.output_tokens,
+            "cache_read": self.cache_read, "cost_usd": round(self.cost_usd, 4),
+            "missing_hits": self.missing_hits,
+            "points_per_1k_out": round(self.points_per_1k_out, 2),
+            "points_per_call": round(self.points_per_call, 2),
+            "notes": list(self.flags_notes),
+        }
+
+
+def _child_projects(conn: sqlite3.Connection, parent_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, name, config, status, target FROM projects WHERE parent_id=? ORDER BY name",
+        (parent_id,),
+    ).fetchall()
+    out = []
+    for pid, name, cfg_raw, status, target in rows:
+        cfg = _loads(cfg_raw)
+        bm = cfg.get("benchmark") if isinstance(cfg.get("benchmark"), dict) else {}
+        out.append({
+            "id": pid, "name": name, "config": cfg, "bm": bm,
+            "status": status, "target": target,
+        })
+    return out
+
+
+def _usage_of(conn: sqlite3.Connection, pid: str) -> dict:
+    """聚合 usage 事件。cache_read 单列：它便宜但量大，混进 input 会让成本口径失真。"""
+    total = {"calls": 0, "input": 0, "output": 0, "cache_read": 0, "cost_usd": 0.0}
+    rows = conn.execute(
+        "SELECT payload FROM events WHERE project_id=? AND type='usage'", (pid,)
+    ).fetchall()
+    for (payload_raw,) in rows:
+        p = _loads(payload_raw)
+        total["calls"] += 1
+        total["input"] += _num(p.get("input"))
+        total["output"] += _num(p.get("output"))
+        total["cache_read"] += _num(p.get("cache_read"))
+        try:
+            total["cost_usd"] += float(p.get("cost_usd") or 0.0)
+        except (TypeError, ValueError):
+            pass
+    return total
+
+
+def _runs_of(conn: sqlite3.Connection, pid: str) -> dict:
+    rows = conn.execute(
+        "SELECT started_at, ended_at, turns, goal_reached, status FROM runs WHERE project_id=?",
+        (pid,),
+    ).fetchall()
+    wall = 0.0
+    now = time.time()
+    for started_at, ended_at, _turns, _goal, _status in rows:
+        try:
+            start = float(started_at or 0)
+        except (TypeError, ValueError):
+            start = 0.0
+        try:
+            end = float(ended_at) if ended_at else now
+        except (TypeError, ValueError):
+            end = now
+        wall += max(0.0, end - start)
+    return {"wall_sec": wall, "rounds": len(rows)}
+
+
+def _flags_of(conn: sqlite3.Connection, pid: str) -> dict:
+    row = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(awarded), 0) FROM flags WHERE project_id=? AND correct=1",
+        (pid,),
+    ).fetchone()
+    return {"correct": int(row[0] or 0), "awarded": float(row[1] or 0.0)}
+
+
+def _missing_hits(conn: sqlite3.Connection, pid: str) -> int:
+    """工具输出里出现缺件痕迹的次数（粗信号，只用来标记"这题可能被环境拖累"）。"""
+    hits = 0
+    rows = conn.execute(
+        "SELECT payload FROM events WHERE project_id=? AND type IN ('tool_result','tool','log')",
+        (pid,),
+    ).fetchall()
+    for (raw,) in rows:
+        text = raw if isinstance(raw, str) else str(raw or "")
+        low = text.lower()
+        if any(m in low for m in _MISSING_MARKERS):
+            hits += 1
+    return hits
+
+
+def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
+            waste_tokens: int = 30_000) -> dict:
+    """读库，返回 {parent, questions[], aggregate{}}。"""
+    path = Path(db_path)
+    if not path.exists():
+        raise FileNotFoundError(f"找不到数据库：{path}")
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        parent_row = conn.execute(
+            "SELECT id, name, config FROM projects WHERE id=?", (parent_id,)
+        ).fetchone()
+        if not parent_row:
+            raise KeyError(f"父项目不存在：{parent_id}")
+        questions: list[QuestionStats] = []
+        for child in _child_projects(conn, parent_id):
+            bm, cfg = child["bm"], child["config"]
+            st = QuestionStats(
+                project_id=child["id"],
+                code=str(bm.get("unique_code") or child["name"] or ""),
+                difficulty=str(bm.get("difficulty") or "unknown"),
+                total_score=_num(bm.get("total_score")),
+                flag_count=_num(bm.get("flag_count")),
+                last_status=str(bm.get("container_status") or ""),
+                **_runs_of(conn, child["id"]),
+            )
+            usage = _usage_of(conn, child["id"])
+            st.calls = usage["calls"]
+            st.input_tokens = usage["input"]
+            st.output_tokens = usage["output"]
+            st.cache_read = usage["cache_read"]
+            st.cost_usd = usage["cost_usd"]
+            flags = _flags_of(conn, child["id"])
+            st.flags_correct = flags["correct"]
+            st.awarded = flags["awarded"]
+            st.missing_hits = _missing_hits(conn, child["id"])
+            # 完成判定：显式 is_completed 优先，其次"旗数齐了"
+            explicit = bm.get("is_completed")
+            if isinstance(explicit, bool):
+                st.completed = explicit
+            elif st.flag_count > 0:
+                st.completed = st.flags_correct >= st.flag_count
+            st.finish(dwell_sec=dwell_sec, waste_tokens=waste_tokens)
+            questions.append(st)
+        questions.sort(key=lambda q: (-q.awarded, -q.wall_sec))
+        agg = {
+            "questions": len(questions),
+            "completed": sum(1 for q in questions if q.completed),
+            "flags_correct": sum(q.flags_correct for q in questions),
+            "flag_count": sum(q.flag_count for q in questions),
+            "awarded": sum(q.awarded for q in questions),
+            "max_score": sum(q.total_score for q in questions),
+            "wall_sec": sum(q.wall_sec for q in questions),
+            "rounds": sum(q.rounds for q in questions),
+            "calls": sum(q.calls for q in questions),
+            "input_tokens": sum(q.input_tokens for q in questions),
+            "output_tokens": sum(q.output_tokens for q in questions),
+            "cache_read": sum(q.cache_read for q in questions),
+            "cost_usd": round(sum(q.cost_usd for q in questions), 4),
+            "waste_questions": [q.code for q in questions if "零分高消耗" in q.flags_notes],
+            "cut_questions": [q.code for q in questions if "疑似被让槽切断" in q.flags_notes],
+            "missing_affected": [q.code for q in questions if "缺件拖累" in q.flags_notes],
+        }
+        agg["points_per_1k_out"] = round(
+            agg["awarded"] / (agg["output_tokens"] / 1000.0), 2
+        ) if agg["output_tokens"] else 0.0
+        agg["points_per_call"] = round(agg["awarded"] / agg["calls"], 2) if agg["calls"] else 0.0
+        return {
+            "parent": {"id": parent_row[0], "name": parent_row[1]},
+            "questions": [q.as_dict() for q in questions],
+            "aggregate": agg,
+            "dwell_sec": dwell_sec,
+            "waste_tokens": waste_tokens,
+        }
+    finally:
+        conn.close()
+
+
+def verdict(agg: dict) -> str:
+    """一句话结论：这轮该改什么。刻意只给一条 —— 清单越长越没人动。
+
+    优先级按"改起来的性价比"排：缺件（补工具最便宜，而且是上游原因）
+    > 零分高消耗（要先知道卡在哪）> 被让槽切断（才轮到调 dwell）。
+    """
+    if not agg.get("questions"):
+        return "这棵树里没有子题，没什么可复盘的。"
+    missing = agg.get("missing_affected") or []
+    waste = agg.get("waste_questions") or []
+    cut = agg.get("cut_questions") or []
+
+    def _names(xs: list[str]) -> str:
+        return "、".join(xs[:3]) + ("…" if len(xs) > 3 else "")
+
+    if missing:
+        return (f"{len(missing)} 道题有缺件痕迹（{_names(missing)}）——"
+                "先把工具补齐，否则比出来的是环境差异。")
+    if waste:
+        return (f"{len(waste)} 道题消耗大却零分（{_names(waste)}）——"
+                "先查这几道卡在哪一步，比调预算划算。")
+    if cut:
+        return (f"{len(cut)} 道题疑似被让槽切断（{_names(cut)}）——"
+                "这时才值得讨论按题定 dwell。")
+    if agg.get("completed") and agg["completed"] == agg["questions"]:
+        return (f"全通关（{agg['completed']}/{agg['questions']}，{agg['awarded']:.0f} 分），"
+                "没有浪费标记 —— 该换更难的题，不是改机制。")
+    return "没有明显浪费信号；分数差距更可能来自题目难度，而不是机制。"
+
+
+def render(data: dict) -> str:
+    agg = data.get("aggregate") or {}
+    lines = [
+        f"# 跑分复盘：{data['parent']['name']}（{data['parent']['id']}）",
+        "",
+        "| 题 | 难度 | 分 | 旗 | 墙钟 | 回合 | 调用 | 输出 tok | 分/千tok | 标记 |",
+        "|---|---|---:|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for q in data.get("questions") or []:
+        marks = "、".join(q.get("notes") or []) or ""
+        lines.append(
+            f"| {q['code']} | {q['difficulty']} | {q['awarded']:.0f} | "
+            f"{q['flags_correct']}/{q['flag_count']} | {q['wall_sec']:.0f}s | {q['rounds']} | "
+            f"{q['calls']} | {q['output_tokens']:,} | {q['points_per_1k_out']:.1f} | {marks} |"
+        )
+    lines += [
+        "",
+        f"**合计**：{agg.get('completed', 0)}/{agg.get('questions', 0)} 通关，"
+        f"{agg.get('flags_correct', 0)}/{agg.get('flag_count', 0)} 旗，"
+        f"{agg.get('awarded', 0):.0f}/{agg.get('max_score', 0)} 分，"
+        f"墙钟 {agg.get('wall_sec', 0):.0f}s，"
+        f"{agg.get('calls', 0)} 次模型调用，"
+        f"输入 {agg.get('input_tokens', 0):,} / 输出 {agg.get('output_tokens', 0):,} tok，"
+        f"{agg.get('points_per_1k_out', 0):.1f} 分/千输出tok，"
+        f"{agg.get('points_per_call', 0):.1f} 分/调用。",
+        "",
+        f"**结论**：{verdict(agg)}",
+    ]
+    return "\n".join(lines)
+
+
+def latest_parent(db_path: str | Path) -> str | None:
+    """没指定父项目时：取最近一个**有子项目**的 projects 行。"""
+    if not Path(db_path).exists():
+        raise FileNotFoundError(f"找不到数据库：{db_path}")
+    conn = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True)
+    try:
+        row = conn.execute(
+            "SELECT p.id FROM projects p WHERE EXISTS "
+            "(SELECT 1 FROM projects c WHERE c.parent_id=p.id) "
+            "ORDER BY p.updated_at DESC LIMIT 1"
+        ).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="跑分复盘：分数/时间/token/调用 一张表")
+    ap.add_argument("--db", default="backend/data/ctfagent.db", help="ctfagent.db 路径")
+    ap.add_argument("--parent", default="", help="评测父项目 id；留空自动挑最近的")
+    ap.add_argument("--dwell", type=int, default=None,
+                    help="让槽线秒数；留空取 settings.benchmark_first_pass_dwell_sec")
+    ap.add_argument("--waste-tokens", type=int, default=30_000, help="零分题的输出 token 阈值")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv if argv is not None else None)
+
+    try:
+        parent = args.parent or latest_parent(args.db)
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if not parent:
+        print("找不到评测父项目（--parent 手工指定）", file=sys.stderr)
+        return 2
+    dwell = args.dwell
+    if dwell is None:
+        # 默认跟着线上真实让槽线走：否则"疑似被切断"要么永远不触发，要么按旧值误判。
+        try:
+            from .config import settings
+
+            dwell = int(getattr(settings, "benchmark_first_pass_dwell_sec", 0) or 0)
+        except Exception:
+            dwell = 0
+    try:
+        data = collect(args.db, parent, dwell_sec=dwell, waste_tokens=args.waste_tokens)
+    except (FileNotFoundError, KeyError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print(json.dumps(data, ensure_ascii=False, indent=2) if args.json else render(data))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
