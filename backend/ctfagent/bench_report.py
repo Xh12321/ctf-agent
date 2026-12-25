@@ -116,6 +116,22 @@ class QuestionStats:
     def points_per_call(self) -> float:
         return (self.awarded / self.calls) if self.calls else 0.0
 
+    @property
+    def cache_hit_ratio(self) -> float:
+        """缓存命中占比 = cache_read / (input + cache_read)。
+
+        为什么单独看它：系统提示 19–27KB、每回合固定注入，如果 provider 的上下文缓存
+        在起作用，这部分几乎不花时间也不花钱；命中率突然掉下去，通常意味着**会话被重开**
+        或提示词前缀被改动了（前者丢 KV，后者打穿缓存）——两种都是速度问题。
+        """
+        total = int(self.input_tokens or 0) + int(self.cache_read or 0)
+        return (self.cache_read / total) if total > 0 else 0.0
+
+    @property
+    def calls_per_flag(self) -> float:
+        """每面旗花了几次模型调用 —— 速度的北极星指标（比"分/调用"更直观）。"""
+        return (self.calls / self.flags_correct) if self.flags_correct else 0.0
+
     def as_dict(self) -> dict:
         return {
             "project_id": self.project_id, "code": self.code, "difficulty": self.difficulty,
@@ -129,6 +145,8 @@ class QuestionStats:
             "missing_hits": self.missing_hits,
             "points_per_1k_out": round(self.points_per_1k_out, 2),
             "points_per_call": round(self.points_per_call, 2),
+            "cache_hit_ratio": round(self.cache_hit_ratio, 3),
+            "calls_per_flag": round(self.calls_per_flag, 1),
             "notes": list(self.flags_notes),
         }
 
@@ -295,6 +313,11 @@ def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
             agg["awarded"] / (agg["output_tokens"] / 1000.0), 2
         ) if agg["output_tokens"] else 0.0
         agg["points_per_call"] = round(agg["awarded"] / agg["calls"], 2) if agg["calls"] else 0.0
+        agg["calls_per_flag"] = (
+            round(agg["calls"] / agg["flags_correct"], 1) if agg["flags_correct"] else 0.0
+        )
+        _cache_total = agg["input_tokens"] + agg["cache_read"]
+        agg["cache_hit_ratio"] = round(agg["cache_read"] / _cache_total, 3) if _cache_total else 0.0
         return {
             "parent": {"id": parent_row[0], "name": parent_row[1]},
             "questions": [q.as_dict() for q in questions],
@@ -341,15 +364,16 @@ def render(data: dict) -> str:
     lines = [
         f"# 跑分复盘：{data['parent']['name']}（{data['parent']['id']}）",
         "",
-        "| 题 | 难度 | 分 | 旗 | 墙钟 | 回合 | 调用 | 输出 tok | 分/千tok | 标记 |",
-        "|---|---|---:|---|---:|---:|---:|---:|---:|---|",
+        "| 题 | 难度 | 分 | 旗 | 墙钟 | 回合 | 调用 | 调用/旗 | 缓存命中 | 输出 tok | 分/千tok | 标记 |",
+        "|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for q in data.get("questions") or []:
         marks = "、".join(q.get("notes") or []) or ""
         lines.append(
             f"| {q['code']} | {q['difficulty']} | {q['awarded']:.0f} | "
             f"{q['flags_correct']}/{q['flag_count']} | {q['wall_sec']:.0f}s | {q['rounds']} | "
-            f"{q['calls']} | {q['output_tokens']:,} | {q['points_per_1k_out']:.1f} | {marks} |"
+            f"{q['calls']} | {q['calls_per_flag']:.0f} | {q['cache_hit_ratio'] * 100:.0f}% | "
+            f"{q['output_tokens']:,} | {q['points_per_1k_out']:.1f} | {marks} |"
         )
     lines += [
         "",
@@ -360,7 +384,9 @@ def render(data: dict) -> str:
         f"{agg.get('calls', 0)} 次模型调用，"
         f"输入 {agg.get('input_tokens', 0):,} / 输出 {agg.get('output_tokens', 0):,} tok，"
         f"{agg.get('points_per_1k_out', 0):.1f} 分/千输出tok，"
-        f"{agg.get('points_per_call', 0):.1f} 分/调用。",
+        f"{agg.get('points_per_call', 0):.1f} 分/调用，"
+        f"{agg.get('calls_per_flag', 0):.0f} 次调用/旗，"
+        f"缓存命中 {agg.get('cache_hit_ratio', 0) * 100:.0f}%。",
         "",
         f"**结论**：{verdict(agg)}",
     ]

@@ -227,3 +227,22 @@ def test_toplevel_import_fields_are_read(tmp_path):
     assert q["container_status"] == "stopped"
     table = BR.render(data)
     assert "| hard |" in table and "2/2" in table
+
+
+def test_calls_per_flag_and_cache_hit_are_reported(tmp_path):
+    """速度的两个读数：每旗调用数（能力/效率）与缓存命中率（上下文有没有打穿）。
+
+    2026-12-25 那份手写报告里，这两项只能靠人从原始数字里推（530/8≈66 次调用/旗）；
+    漏了它们就看不出"是模型笨还是上下文白付钱"。
+    """
+    data = BR.collect(_db(tmp_path), "parent")
+    agg = data["aggregate"]
+    assert agg["calls"] == 530 and agg["flags_correct"] == 8
+    assert agg["calls_per_flag"] == round(530 / 8, 1)
+    assert 0.0 < agg["cache_hit_ratio"] < 1.0
+    table = BR.render(data)
+    assert "调用/旗" in table and "缓存命中" in table
+    assert "次调用/旗" in table and "缓存命中" in table
+    # pace-18 是最贵的一题（318 次调用拿 3 面旗）
+    row = next(line for line in table.splitlines() if "pace-18" in line)
+    assert "| 318 | 106 |" in row
