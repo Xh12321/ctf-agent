@@ -1998,6 +1998,7 @@ async def close_challenge(sub_project: dict) -> None:
         cfg = {}
     bm = cfg.get("benchmark") if isinstance(cfg.get("benchmark"), dict) else {}
     container_status = str(bm.get("container_status") or cfg.get("container_status") or "unknown")
+    closed_ok = False
     try:
         try:
             client, uc = await _client_for_sub(sub_project)
@@ -2012,6 +2013,7 @@ async def close_challenge(sub_project: dict) -> None:
                     res.get("container_status") if isinstance(res, dict) and res.get("container_status")
                     else "stopped"
                 )
+                closed_ok = True
                 return
             except Exception:
                 if i + 1 >= 3:
@@ -2019,6 +2021,8 @@ async def close_challenge(sub_project: dict) -> None:
                 await asyncio.sleep(0.6 * (i + 1))
     finally:
         await _emit_challenge_close(sub_project, container_status)
+        if closed_ok:
+            await _persist_container_closed(sub_project, container_status)
         # T5：关题后清理带本题标记的后台/孙进程，避免平台复用 IP 后串题。
         try:
             pid = str((sub_project or {}).get("id") or "")
@@ -2027,6 +2031,45 @@ async def close_challenge(sub_project: dict) -> None:
                 await asyncio.to_thread(kill_challenge_procs, pid)
         except Exception:
             pass
+
+
+async def _persist_container_closed(sub_project: dict, container_status: str) -> None:
+    """关题成功后把 `benchmark.container_status` 写成平台口径的 `stopped`。
+
+    2026-12-24：此前只发一条 `challenge_close` 审计事件，config 里却一直留着
+    `available` —— 于是"已收口"的题在库/复盘表里仍显示容器开着（实测 mock 闭环里
+    平台已 close、库里还是 available）。状态要跟着事实走，否则复盘和重开判断都看假象。
+    """
+    pid = str((sub_project or {}).get("id") or "")
+    if not pid:
+        return
+    # 用库里最新的那一份：关题前这题已经跑了几分钟，手上那份快照很可能过期，
+    # 整篇写回去会把期间写下的分数/旗数/观察结果一起抹掉。
+    cfg: dict = {}
+    try:
+        from .projects import get_project
+        latest = await get_project(pid)
+        fresh = (latest or {}).get("config")
+        cfg = dict(fresh) if isinstance(fresh, dict) else {}
+    except Exception:
+        cfg = {}
+    if not cfg:
+        raw = (sub_project or {}).get("config")
+        cfg = (_loads(raw) or {}) if isinstance(raw, str) else dict(raw or {})
+    if not isinstance(cfg, dict):
+        return
+    bm = cfg.get("benchmark") if isinstance(cfg.get("benchmark"), dict) else {}
+    status = str(container_status or "stopped").strip().lower() or "stopped"
+    if str(bm.get("container_status") or "").strip().lower() == status:
+        return
+    bm["container_status"] = status
+    cfg["benchmark"] = bm
+    try:
+        from .projects import update_config
+        await update_config(pid, cfg)
+        sub_project["config"] = cfg
+    except Exception:
+        pass
 
 
 async def _emit_challenge_close(sub_project: dict, container_status: str) -> None:

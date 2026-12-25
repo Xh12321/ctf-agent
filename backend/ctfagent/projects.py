@@ -439,8 +439,61 @@ async def clear_accepted_flags(pid: str, *, epoch: int = 0) -> None:
         pass
 
 
+# 每项目一把写锁：config 是一整篇 JSON，多个协程各自 read-modify-write 必然互相踩。
+_CONFIG_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _config_lock(pid: str) -> asyncio.Lock:
+    lock = _CONFIG_LOCKS.get(pid)
+    if lock is None:
+        lock = _CONFIG_LOCKS.setdefault(pid, asyncio.Lock())
+    return lock
+
+
+def _epoch_of(bm: dict) -> int:
+    try:
+        return int(bm.get("instance_epoch") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _keep_closure_latched(stored: dict, incoming: dict) -> dict:
+    """同一实例世代内，"通关"是单向的：更早的快照不能把 `is_completed` 抹掉。
+
+    2026-12-24 实测（mock LLM 闭环，8 次里 2 次）：`config` 是一整篇 JSON，多个协程各自
+    read-modify-write；通关刚写下去，一个几毫秒前取了快照的观察者随后整篇覆盖，就把
+    `is_completed` 写回 `None` —— 库里出现"分已经拿到了，题却算没通关"。
+
+    只在 `instance_epoch` 没前进时兜住（重开是 `advance_instance` 先 +1 再写，不受影响）。
+    """
+    s_bm = stored.get("benchmark") if isinstance(stored.get("benchmark"), dict) else {}
+    i_bm = incoming.get("benchmark") if isinstance(incoming.get("benchmark"), dict) else {}
+    if not s_bm or not i_bm:
+        return incoming
+    if _epoch_of(i_bm) > _epoch_of(s_bm):
+        return incoming      # 新一代实例：允许重开
+    # 只锁 `is_completed`：容器状态允许在同世代里"死而复生"（平台重启/探活恢复，
+    # test_mission_instance_stability 里就有这条边界），通关却不会自己退回去。
+    if s_bm.get("is_completed") is True and i_bm.get("is_completed") is not True:
+        i_bm["is_completed"] = True
+    incoming["benchmark"] = i_bm
+    return incoming
+
+
 async def update_config(pid: str, config: dict) -> None:
-    await db.execute("UPDATE projects SET config=?, updated_at=? WHERE id=?", (_dumps(config), now(), pid))
+    async with _config_lock(pid):
+        stored: dict = {}
+        try:
+            row = await db.fetchone("SELECT config FROM projects WHERE id=?", (pid,))
+            loaded = _loads(row["config"]) if row and row["config"] else {}
+            stored = loaded if isinstance(loaded, dict) else {}
+        except Exception:
+            stored = {}
+        if stored and isinstance(config, dict):
+            config = _keep_closure_latched(stored, config)
+        await db.execute(
+            "UPDATE projects SET config=?, updated_at=? WHERE id=?", (_dumps(config), now(), pid)
+        )
 
 
 async def rename_project(pid: str, name: str) -> dict:

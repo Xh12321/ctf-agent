@@ -268,6 +268,41 @@ def test_refresh_submission_progress_failure_preserves_local_state(tmpdb, monkey
     assert project["config"] == original
 
 
+def test_close_persists_stopped_into_config(tmpdb, monkeypatch):
+    """2026-12-24：关题后 config 里必须写回 `stopped`，别让"已收口"的题还显示容器开着。
+
+    实测（mock LLM 闭环）：平台 close 返回 `{"closed": true}`、没有 container_status，
+    旧代码只把 `stopped` 发进审计事件，config 一直留着 `available`——复盘表和重开判断
+    都会看到假象。
+    """
+    project = _project(tmpdb, config={"benchmark": {
+        "unique_code": "mk-1", "container_status": "available",
+        "container_addr": ["10.0.0.7:8080"],
+    }})
+    client = _Client(close_result={"unique_code": "mk-1", "closed": True})
+    _patch_client(monkeypatch, client)
+
+    assert _run(bm.close_challenge(project)) is None
+    stored = _cfg(tmpdb)["benchmark"]
+    assert stored["container_status"] == "stopped"
+    # 地址留着当历史；它是"只在这道题开着的期间有效"，不是要抹掉的秘密
+    assert stored["container_addr"] == ["10.0.0.7:8080"]
+    assert project["config"]["benchmark"]["container_status"] == "stopped"
+
+
+def test_close_failure_does_not_claim_stopped(tmpdb, monkeypatch):
+    """close 三次都失败时不能把状态改成 stopped —— 平台那边容器可能还开着。"""
+    project = _project(tmpdb, config={"benchmark": {
+        "unique_code": "mk-1", "container_status": "available",
+    }})
+    client = _Client(error=bm.BenchmarkError("network_error", "offline"))
+    _patch_client(monkeypatch, client)
+
+    assert _run(bm.close_challenge(project)) is None
+    assert _cfg(tmpdb)["benchmark"]["container_status"] == "available"
+    assert len(client.close_calls) == 3, "失败要短重试 3 次"
+
+
 def test_close_event_has_metadata_but_no_secrets(tmpdb, monkeypatch):
     from backend.ctfagent import app_version
     from backend.ctfagent.agents import pi_runtime

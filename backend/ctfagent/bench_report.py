@@ -125,6 +125,7 @@ class QuestionStats:
             "rounds": self.rounds, "calls": self.calls,
             "input_tokens": self.input_tokens, "output_tokens": self.output_tokens,
             "cache_read": self.cache_read, "cost_usd": round(self.cost_usd, 4),
+            "container_status": self.last_status,
             "missing_hits": self.missing_hits,
             "points_per_1k_out": round(self.points_per_1k_out, 2),
             "points_per_call": round(self.points_per_call, 2),
@@ -187,6 +188,24 @@ def _runs_of(conn: sqlite3.Connection, pid: str) -> dict:
     return {"wall_sec": wall, "rounds": len(rows)}
 
 
+def _display_status(bm: dict) -> str:
+    """已通关的题按关闭算（平台不会替我们收容器，见 platform_stability）。"""
+    from .platform_stability import display_container_status
+    return display_container_status(bm)
+
+
+def _pick(bm: dict, cfg: dict, key: str):
+    """取题目元信息：`benchmark.*` 优先，回落到 config 顶层。
+
+    `import_challenges` 把 `flag_count`/`total_score`/`difficulty`/`ctf_category`
+    写在子项目 config **顶层**（`benchmark` 里只有 unique_code/base_url 那些平台侧字段），
+    早先这里只读 `benchmark`，于是真数据跑出来的复盘表恒是 `1/0 旗`、难度 unknown。
+    """
+    if isinstance(bm, dict) and bm.get(key) not in (None, ""):
+        return bm.get(key)
+    return cfg.get(key) if isinstance(cfg, dict) else None
+
+
 def _flags_of(conn: sqlite3.Connection, pid: str) -> dict:
     row = conn.execute(
         "SELECT COUNT(*), COALESCE(SUM(awarded), 0) FROM flags WHERE project_id=? AND correct=1",
@@ -229,10 +248,10 @@ def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
             st = QuestionStats(
                 project_id=child["id"],
                 code=str(bm.get("unique_code") or child["name"] or ""),
-                difficulty=str(bm.get("difficulty") or "unknown"),
-                total_score=_num(bm.get("total_score")),
-                flag_count=_num(bm.get("flag_count")),
-                last_status=str(bm.get("container_status") or ""),
+                difficulty=str(_pick(bm, cfg, "difficulty") or "unknown"),
+                total_score=_num(_pick(bm, cfg, "total_score")),
+                flag_count=_num(_pick(bm, cfg, "flag_count")),
+                last_status=_display_status(bm),
                 **_runs_of(conn, child["id"]),
             )
             usage = _usage_of(conn, child["id"])

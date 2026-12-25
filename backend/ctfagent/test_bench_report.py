@@ -188,3 +188,42 @@ def test_missing_db_and_parent_are_reported_cleanly(tmp_path, capsys):
         BR.collect(path, "no-such-parent")
     assert BR.main(["--db", str(tmp_path / "nope.db")]) == 2
     assert "找不到数据库" in capsys.readouterr().err
+
+def test_toplevel_import_fields_are_read(tmp_path):
+    """`import_challenges` 把 flag_count/total_score/difficulty 写在 config 顶层。
+
+    2026-12-24 实测（mock LLM 闭环）：只读 `benchmark.*` 时，真跑出来的复盘表恒为
+    `1/0 旗`、难度 unknown、满分 0 —— 数字全对不上，人会以为这轮白跑。
+    """
+    path = tmp_path / "top.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(SCHEMA)
+    conn.execute("INSERT INTO projects VALUES ('parent','评测','benchmark',NULL,NULL,NULL,'{}','idle',NULL,?,?)",
+                 (T0, T0))
+    cfg = {
+        "flag_count": 2, "total_score": 700, "difficulty": "hard", "ctf_category": "web",
+        "benchmark": {"unique_code": "pace-09", "base_url": "http://x", "correct_flag_count": 2,
+                      "is_completed": True, "container_status": "available",
+                      "cumulative_score": 700, "container_addr": ["10.0.0.9:80"]},
+    }
+    conn.execute("INSERT INTO projects VALUES ('p_9','pace-09','single','10.0.0.9:80',NULL,NULL,?, 'idle','parent',?,?)",
+                 (json.dumps(cfg), T0, T0))
+    conn.execute("INSERT INTO runs VALUES ('r','p_9','completed',1,1,NULL,?,?)", (T0, T0 + 120))
+    for i in range(2):
+        conn.execute("INSERT INTO flags VALUES (?,?,?,?,?,?,?,?,?)",
+                     (f"f{i}", "p_9", "pace-09", i, f"flag{{y{i}}}", 1, 1, 350.0, T0))
+    conn.execute("INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+                 ("p_9", "r", T0, "usage", json.dumps({"input": 1000, "output": 500})))
+    conn.commit()
+    conn.close()
+
+    data = BR.collect(path, "parent")
+    q = data["questions"][0]
+    assert q["difficulty"] == "hard"
+    assert q["flag_count"] == 2 and q["flags_correct"] == 2
+    assert q["total_score"] == 700 and q["awarded"] == 700
+    assert data["aggregate"]["flag_count"] == 2
+    # 已通关的题对外一律按关闭算，哪怕 config 里留着 available
+    assert q["container_status"] == "stopped"
+    table = BR.render(data)
+    assert "| hard |" in table and "2/2" in table

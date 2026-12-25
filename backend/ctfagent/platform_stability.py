@@ -20,6 +20,19 @@ CONTAINER_RUNNING_STATES = frozenset({"running", "started", "up", "healthy", "av
 CONTAINER_CLOSED_STATES = frozenset({"stopped", "stop_pending"})
 
 
+def display_container_status(bm: Any) -> str:
+    """对外展示用的容器状态：**已通关的题一律算关闭**。
+
+    平台不会因为我们通关就把容器收掉（收口是我们自己 close），而整篇 config 的并发
+    覆盖又可能把 `container_status` 写回 `available`。展示层以 `is_completed` 为准，
+    免得复盘表/控制台出现"分拿到了，容器还开着"。
+    """
+    bm = bm if isinstance(bm, dict) else {}
+    if bm.get("is_completed") is True:
+        return "stopped"
+    return str(bm.get("container_status") or "").strip().lower() or "unknown"
+
+
 def container_is_open(status: Any) -> bool:
     return str(status or "stopped").strip().lower() in CONTAINER_RUNNING_STATES
 

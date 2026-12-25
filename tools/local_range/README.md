@@ -219,7 +219,63 @@ agent 的表现会像"全都解不出"，很难看出是环境没起。
 `docker compose up --build`、镜像构建、真实漏洞利用链路**仍是空白**，第一次在你机器上
 跑时建议先只起 `cve` 里的一道题确认链路，再批量。
 
-## 7. 现状与下一步
+## 7. 用 mock 模型跑一整轮（不花钱、不碰平台）
+
+前六节验的是"环境能不能对上"；这一节验的是**闭环本身**：autopilot 会不会自己去起题、
+题起来后 agent 会不会真跑、旗交上去会不会被判对并落库、收口会不会把状态收干净。
+
+```bash
+# 需要真 pi CLI（不在仓库里）：npm install -g @earendil-works/pi-coding-agent
+export PATH=$HOME/.local/bin:$PATH
+python3 tools/local_range/e2e_demo.py            # 通过冒烟，约 5–8 秒
+python3 tools/local_range/e2e_demo.py --keep     # 保留目录（后端日志 / mock 请求转储）
+```
+
+四块拼图，全在本机、全随机端口：
+
+| 拼图 | 谁 |
+|---|---|
+| 靶场（一道最小 SQLi，端口随机） | `e2e_demo.py` 内起 |
+| 平台（判题=精确比对、`start/close` 切状态） | `tools/tsecbench_stub.py` |
+| 模型（OpenAI 兼容，照剧本调工具） | `tools/local_range/mock_llm.py` |
+| agent | 本仓库后端 + 真 `pi` CLI + `pi/extensions/ctfagent-tools.ts` |
+
+模型剧本只有两轮：先 `http_request` 打登录口，再从**工具输出里**抠出 flag 调 `report_flag`。
+所以"旗是不是模型编的"这件事在这里是能分辨的：`report_flag` 有一道闸门——值没在任何工具
+输出里出现过就不收。
+
+跑完打印时间线和核对表，**有一项不对就非零退出**（同一条用例也在 `backend/ctfagent/test_mock_llm_e2e.py`
+里，没装 pi 时自动跳过）：
+
+```
+✅ autopilot 从平台拉到题 ✅ autopilot 起题成功 ✅ 平台判对 flag
+✅ 收口：容器已 close   ✅ flag 落库且判对  ✅ 题收口：is_completed 且对外状态=stopped
+✅ run 正常结束        ✅ usage（调用数/token）真落库  ✅ 复盘表能读这轮数据
+✅ 工具真发出了 HTTP 请求并拿到 200  ✅ flag 来自靶场响应体（不是剧本硬塞）
+```
+
+### 7.1 它揪出了三个真问题（都已修）
+
+1. **复盘表读不到真数据** —— `import_challenges` 把 `flag_count`/`total_score`/`difficulty`
+   写在子项目 config **顶层**，`bench_report` 只读 `benchmark.*`。于是真跑完一轮，复盘表
+   恒显示 `1/0 旗`、难度 unknown、满分 0 —— 人看了会以为这轮白跑。现在按"`benchmark` 优先、
+   顶层回落"取。
+2. **收口不写状态** —— 平台 `close` 返回 `{"closed": true}`（没有 `container_status`），
+   `close_challenge` 只把 `stopped` 发进审计事件，config 里一直留着 `available`。现在关题
+   成功会把 `stopped` 写回 config；失败（三次重试都挂）则不写，避免谎报。
+3. **整篇 config 的并发覆盖** —— config 是一整篇 JSON，多个协程各自 read-modify-write。
+   通关刚写下去，一个几毫秒前取了快照的观察者整篇覆盖，就把 `is_completed` 抹回 `None`
+   （8 次跑里 2 次）。现在 `update_config` 按项目加写锁，并在同一 `instance_epoch` 内
+   把"已通关"锁成单向；容器状态不锁（同世代里平台复活是合法的），**已通关的题对外一律
+   显示成关闭**（`platform_stability.display_container_status`）。
+
+### 7.2 它不验什么
+
+- 模型能力：剧本写死，分数没有意义；
+- 真实漏洞利用链：靶场只是一发 SQLi；
+- Docker/容器：沙箱无 Docker，容器层仍是 §6.4 里那块空白。
+
+## 8. 现状与下一步
 
 - 桩的 manifest 模式**已实现并测过**（本文件同目录的 `manifest.example.json` 可被
   `load_manifest` 正常解析，4 题 5 旗，含一道双旗题）。

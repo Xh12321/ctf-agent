@@ -58,6 +58,15 @@ def _profile():
     }
 
 
+def _pin_legacy_pi(monkeypatch) -> None:
+    """把 CLI 版本钉在 <1.6：那时 `--thinking` 只到 xhigh，max 必须降档。
+
+    不钉的话这几条用例会随**机器上装的 pi** 变脸（本地装了 1.11 就全红）——
+    被测的是"max 怎么映射到 CLI 档位"，不是"这台机器什么版本"。
+    """
+    monkeypatch.setattr(pi_runtime, "pi_cli_supports_max", lambda: False)
+
+
 def _patch_profile(monkeypatch, client):
     monkeypatch.setattr(pi_runtime, "load_pi_models", lambda: copy.deepcopy(_profile()))
     monkeypatch.setattr(pi_runtime, "_SHARED_HTTP_CLIENT", client)
@@ -125,7 +134,8 @@ async def test_shared_client_is_lazy_singleton_and_hosted_override_is_whiteliste
         await pi_runtime.query_text(system_prompt="s", user_prompt="u", timeout=1)
 
 
-def test_reasoning_role_stage_map_is_passed_to_pi(tmp_path):
+def test_reasoning_role_stage_map_is_passed_to_pi(tmp_path, monkeypatch):
+    _pin_legacy_pi(monkeypatch)
     # 分档口径：执行角色 medium、报告类 low、决策/深度逆向 max
     expected = {
         "recon": "medium", "flag-hunt": "medium", "evolve": "medium",
@@ -154,6 +164,7 @@ def test_reasoning_role_stage_map_is_passed_to_pi(tmp_path):
 @pytest.mark.asyncio
 async def test_reverse_max_reaches_pi_xhigh_and_provider_max(tmp_path, monkeypatch):
     """reverse → max → Pi --thinking xhigh → 直连 provider reasoning_effort=max。"""
+    _pin_legacy_pi(monkeypatch)
     client = _Client()
     _patch_profile(monkeypatch, client)
     profile = pi_runtime._openai_query_profile("reverse", "deepseek-flash")
@@ -177,7 +188,8 @@ async def test_reverse_max_reaches_pi_xhigh_and_provider_max(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("stage", ["escalated", "escalation", "stall", "upgrade"])
-def test_escalation_stage_uses_max_and_pi_xhigh(tmp_path, stage):
+def test_escalation_stage_uses_max_and_pi_xhigh(tmp_path, monkeypatch, stage):
+    _pin_legacy_pi(monkeypatch)
     assert pi_runtime.reasoning_effort_for("lead", stage=stage) == "max"
     sess = pi_runtime.PiSession(
         cwd=str(tmp_path), system_prompt="system", role="lead", tools=False,
