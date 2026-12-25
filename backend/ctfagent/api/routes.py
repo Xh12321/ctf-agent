@@ -1221,6 +1221,28 @@ async def api_import_resume(pid: str):
     return cluster_mod.resume_cluster_import(pid, auto_start=True)
 
 
+async def _record_env_snapshot(pid: str) -> dict:
+    """开跑前拍一张工具链快照，落成 `env` 事件（事后归因"缺件拖累"用）。
+
+    为什么在**开跑**这一刻拍：复盘时看到"这题缺 `r2`"，必须能分清是"开跑前就缺"
+    （环境账）还是"跑着跑着坏的"（真问题）。事件是 append-only 的，不会像 config 那样
+    被 hunt/benchmark 状态互相覆盖。
+    """
+    try:
+        from ..engine import toolchain as _tc
+
+        snap = _tc.snapshot()
+    except Exception as e:                              # 探针坏了不该挡住起题
+        return {"error": f"{type(e).__name__}: {e}"}
+    try:
+        from ..events import emit
+
+        await emit(pid, "env", snap)
+    except Exception:
+        pass
+    return snap
+
+
 @router.post("/projects/{pid}/start_all")
 async def api_start_all(
     pid: str,
@@ -1241,11 +1263,13 @@ async def api_start_all(
     if refuse:
         raise HTTPException(400, refuse)
     await _set_benchmark_autopilot(pid, True)
+    env = await _record_env_snapshot(pid)
     if parent["kind"] == "benchmark" and not confirm_restart:
         tick = await bmk.autopilot_tick(pid)
         picked = list(tick.get("picked") or [])
         return {
             "started": picked,
+            "env": env,
             "count": int(tick.get("started") or 0),
             "unfinished_only": unfinished_only,
             "scheduled": True,
@@ -1280,6 +1304,7 @@ async def api_start_all(
         started.append(s["id"])
     return {
         "started": started,
+        "env": env,
         "count": len(started),
         "unfinished_only": unfinished_only,
         "skipped_need_confirm": skipped_need_confirm,

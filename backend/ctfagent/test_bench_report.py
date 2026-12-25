@@ -308,3 +308,34 @@ def test_missing_tool_section_and_precise_hits(tmp_path):
     text = BR.render(data)
     assert "## 缺件拖累（环境账，不是能力账）" in text
     assert "`nmap`" in text
+
+
+def test_env_snapshot_line_comes_from_the_start_all_event(tmp_path):
+    """开跑快照 × 本轮缺件：报告里要能同时看到"开跑缺了什么"和"真绊到什么"。"""
+    path = _db(tmp_path)
+    conn = sqlite3.connect(path)
+    pid = "p_pace-01"
+    conn.execute(
+        "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+        ("parent", None, T0 - 5, "env",
+         json.dumps({"total": 115, "missing_count": 2, "broken_count": 0,
+                     "missing": ["nmap", "radare2"], "broken": {}, "clean": False})),
+    )
+    conn.execute(
+        "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+        (pid, f"{pid}-r0", T0 + 1, "tool_result",
+         json.dumps({"tool": "run", "body": "bash: nmap: command not found"})),
+    )
+    conn.commit()
+    conn.close()
+
+    data = BR.collect(path, "parent")
+    assert data["aggregate"]["env_snapshot"]["missing_count"] == 2
+    text = BR.render(data)
+    assert "开跑环境：115 项里缺 2 件" in text
+    assert "真被本题绊到的是 `nmap`" in text
+
+
+def test_no_snapshot_no_line(tmp_path):
+    text = BR.render(BR.collect(_db(tmp_path), "parent"))
+    assert "开跑环境" not in text

@@ -49,6 +49,17 @@ SIGNALS: list[tuple[re.Pattern, str]] = [
 MAX_SAMPLES_PER_CHALLENGE = 4
 MAX_TOOL_ROWS = 8
 
+# 命令名 ↔ 清单名的别名。不带这张表就无法把"本轮绊到的 r2"和"开跑前缺的 radare2"
+# 对上，交叉核对会退化成两张互不相干的表。
+ALIASES = {
+    "r2": "radare2", "rabin2": "radare2", "radiff2": "radare2", "rastream": "radare2",
+    "rizin": "rizin", "pwn": "pwn", "pwntools": "pwn", "pwnlib": "pwn",
+    "z3": "z3", "z3-solver": "z3", "Crypto": "crypto", "pycryptodome": "crypto",
+    "elftools": "elftools", "pyelftools": "elftools",
+    "objdump": "objdump", "readelf": "readelf", "nc": "nc", "ncat": "ncat",
+    "sqlmap": "sqlmap", "sage": "sage", "gdb": "gdb", "python": "python3",
+}
+
 
 def _payload_text(payload: Any) -> str:
     """tool_result 的正文可能藏在 body/stdout/stderr/output 里；取不到就扫整段。"""
@@ -146,6 +157,69 @@ def scan(rows: Iterable[tuple]) -> dict:
     }
 
 
+def canon(name: str) -> str:
+    """把命令名/模块名归一到"清单里的那个名字"（大小写、路径、别名）。"""
+    base = _norm_name(name)
+    return ALIASES.get(base, base)
+
+
+def cross_check(snapshot: dict, ledger: dict) -> dict:
+    """开跑前的缺件清单 × 本轮真实绊到的缺件 —— 这才是"拖累"的证据。
+
+    三种情况必须分开，否则复盘就会把所有失败都推给环境：
+
+    - `hit`     开跑前就缺、本轮真的绊到了 → 这几题的失败有权记环境账；
+    - `pre_only` 开跑前缺、本轮压根没碰 → 环境"不干净"不等于"这题被它拖累"；
+    - `unlisted` 本轮绊到了、开跑清单里没有 → 可能是快照截断、别名没对上，或者
+      运行期才坏/被删。这种最值得看：清单漏了它。
+
+    注意快照只存前 N 个名字（`toolchain.snapshot(limit=12)`），所以 `unlisted` 里可能
+    混着"其实在缺件名单里、只是被截断了"的项 —— 这种情况用 `partial` 标出来，
+    让人自己判断，不假装确定。
+    """
+    snap = snapshot or {}
+    missing_names = [str(x) for x in (snap.get("missing") or [])]
+    pre = {canon(n) for n in missing_names}
+    hits = {canon(n) for n in (ledger.get("by_name") or {})}
+    hit = sorted(pre & hits)
+    pre_only = sorted(pre - hits)
+    unlisted = sorted(hits - pre)
+    partial = int(snap.get("missing_count") or 0) > len(missing_names)
+    return {
+        "hit": hit,
+        "pre_only": pre_only,
+        "unlisted": unlisted,
+        "partial": partial,
+        "snapshot_missing": int(snap.get("missing_count") or 0),
+        "snapshot_total": int(snap.get("total") or 0),
+        "clean": bool(snap.get("clean")),
+    }
+
+
+def cross_line(snap: dict, ledger: dict) -> str:
+    """一句话讲清：开跑环境怎样、哪几件真拖累了、哪几件别拿来当借口。"""
+    if not snap:
+        return ""
+    data = cross_check(snap, ledger)
+    if data["clean"]:
+        return "开跑环境干净（探针全齐）—— 本轮任何缺件信号都是运行期才出现的，值得查。"
+    head = (f"开跑时 {data['snapshot_total']} 项里缺 {data['snapshot_missing']} 件")
+    if data["hit"]:
+        names = "、".join(f"`{n}`" for n in data["hit"][:6])
+        body = f"其中真被本题绊到的是 {names} —— 这几题失败记环境账"
+        if data["pre_only"]:
+            body += f"；其余 {len(data['pre_only'])} 件本轮没碰到，别拿它们当借口"
+    elif ledger.get("signals"):
+        body = "缺件清单里没有本轮绊到的那些工具 —— 说明开跑清单没覆盖到，值得补探针"
+    else:
+        body = "本轮一次都没绊到（环境不干净，但没影响这几题）"
+    if data["unlisted"]:
+        more = "、".join(f"`{n}`" for n in data["unlisted"][:5])
+        body += (f"；另有 {more} 不在开跑清单里"
+                 + ("（快照只存前 12 个名字，可能是截断）" if data["partial"] else ""))
+    return f"{head}：{body}。"
+
+
 def install_hint(names: Iterable[str]) -> str:
     """把探到的名字对回 toolchain 的包名已知清单；对不上就原样列出来给人看。"""
     try:
@@ -196,10 +270,18 @@ def verdict(data: dict) -> str:
     )
 
 
-def render(data: dict) -> str:
-    if not data.get("signals"):
+def render(data: dict, snapshot: dict | None = None) -> str:
+    """`snapshot` 传进来时，多一段"开跑环境 × 本轮真实绊到"的交叉核对。"""
+    if not data.get("signals") and not snapshot:
         return ""
     lines = ["## 缺件拖累（环境账，不是能力账）", ""]
+    if snapshot:
+        from .engine.toolchain import snapshot_line
+
+        lines.append(f"- {snapshot_line(snapshot)}")
+        lines.append(f"- {cross_line(snapshot, data)}")
+        if not data.get("signals"):
+            return "\n".join(lines)
     lines.append("| 题目 | 缺件次数 | 白烧调用 | 涉及工具 |")
     lines.append("|---|---:|---:|---|")
     for pid, entry in sorted(data["challenges"].items(), key=lambda kv: -kv[1]["signals"]):

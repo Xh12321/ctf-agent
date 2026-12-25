@@ -5,9 +5,12 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import pathlib
 import re
+
+import pytest
 
 from backend.ctfagent.engine import toolchain as TC
 
@@ -26,6 +29,21 @@ def _probe(present: set[str]):
 
 
 ALL_NAMES = [n.name for n in TC.EXPECTED]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_process_caches():
+    """`_VERIFY` / `_CACHE` 是**模块级进程状态**：verify 的测试会把"坏件"留在里面，
+    于是后面 `inventory()` 看见了不属于自己的 `gdb`，`brief()` 就不空了 ——
+    顺序一变就红，看起来像产品 bug。隔离的是测试，产品行为一点没改。
+    """
+    saved_verify = copy.deepcopy(dict(TC._VERIFY))
+    saved_cache = copy.deepcopy(dict(TC._CACHE))
+    yield
+    TC._VERIFY.clear()
+    TC._VERIFY.update(saved_verify)
+    TC._CACHE.clear()
+    TC._CACHE.update(saved_cache)
 
 
 def test_inventory_splits_present_and_missing_without_touching_skips():

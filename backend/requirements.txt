@@ -21,7 +21,7 @@ pydantic-settings==2.16.2
 packaging==26.3
 
 # 图与评分
-networkx==3.7
+networkx==3.6.1
 
 # HTTP
 httpx[socks]==0.28.1

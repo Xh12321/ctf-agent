@@ -462,6 +462,10 @@ def _check_report(check: _Check, db_path: pathlib.Path, pid: str) -> None:
     check.add("复盘表难度/旗数不是 unknown/0",
               "easy" in text and "1/1" in text,
               next((ln for ln in text.splitlines() if "local-sqli-01" in ln), "")[:120])
+    # 开跑环境快照：start_all 那一刻拍的底片，事后归因"缺件拖累"全靠它
+    check.add("复盘表带上开跑环境快照",
+              "开跑环境" in text,
+              next((ln.strip() for ln in text.splitlines() if "开跑环境" in ln), "")[:120])
 
 
 def _check_evidence(check: _Check, db_path: pathlib.Path, dump: pathlib.Path,

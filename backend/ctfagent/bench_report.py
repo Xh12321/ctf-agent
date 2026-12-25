@@ -219,6 +219,19 @@ def _rotation_summary(conn: sqlite3.Connection, pids: list[str]) -> dict:
     }
 
 
+def _env_snapshot(conn: sqlite3.Connection, parent_id: str) -> dict:
+    """开跑那一刻的环境快照（`start_all` 拍的 `env` 事件）。没有就是空 dict。"""
+    row = conn.execute(
+        "SELECT payload FROM events WHERE project_id=? AND type='env' "
+        "ORDER BY ts DESC, id DESC LIMIT 1",
+        (parent_id,),
+    ).fetchone()
+    if not row:
+        return {}
+    data = _loads(row[0])
+    return data if isinstance(data, dict) else {}
+
+
 def _missing_tool_report(conn: sqlite3.Connection, pids: list[str]) -> dict:
     """整棵树的缺件账本（哪些题被环境绊住、补哪件最划算）。"""
     if not pids:
@@ -348,6 +361,7 @@ def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
             round(agg["calls"] / agg["flags_correct"], 1) if agg["flags_correct"] else 0.0
         )
         agg["missing_tools"] = _missing_tool_report(conn, [q.project_id for q in questions])
+        agg["env_snapshot"] = _env_snapshot(conn, parent_id)
         rot = _rotation_summary(conn, [q.project_id for q in questions])
         agg["rotations"] = rot["rotations"]
         agg["rotation_cold_tokens"] = rot["cold_extra_total"]
@@ -428,17 +442,21 @@ def render(data: dict) -> str:
            f"（明细：`python3 -m backend.ctfagent.rotation_census --db <db> --project <pid>`）"]
           if agg.get("rotations") else []),
         "",
-        *([_missing_section(agg["missing_tools"])] if (agg.get("missing_tools") or {}).get("signals") else []),
+        *([_missing_section(agg["missing_tools"], agg.get("env_snapshot") or {})]
+          if ((agg.get("missing_tools") or {}).get("signals") or agg.get("env_snapshot")) else []),
         f"**结论**：{verdict(agg)}",
     ]
     return "\n".join(lines)
 
 
-def _missing_section(data: dict) -> str:
-    """缺件那一节：掉进复盘表里，是为了让"环境账"和"能力账"不再混着读。"""
+def _missing_section(data: dict, snapshot: dict | None = None) -> str:
+    """缺件那一节：掉进复盘表里，是为了让"环境账"和"能力账"不再混着读。
+
+    带上开跑快照，才能说清"缺了但没绊到"和"缺了且真绊到"的区别。
+    """
     from .missing_tools import render as render_missing
 
-    return render_missing(data) + "\n"
+    return render_missing(data, snapshot or {}) + "\n"
 
 
 def latest_parent(db_path: str | Path) -> str | None:

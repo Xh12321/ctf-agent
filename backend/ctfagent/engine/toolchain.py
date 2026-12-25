@@ -459,6 +459,47 @@ async def background_verify(*, timeout: float = 1.5) -> dict[str, str]:
     return await asyncio.to_thread(verify, timeout=timeout)
 
 
+def snapshot(*, limit: int = 12) -> dict:
+    """跑分开跑前的环境快照：事后归因"缺件拖累"要靠它。
+
+    为什么要单独冻结一份：复盘时看到"这题 `r2` 缺了"，无法判断那是**开跑前就缺**
+    （环境账，不怪模型）还是**跑到一半被删了**（真问题）。开跑前拍一张，两者就能区分。
+
+    为什么进事件而不是 config：config 是整篇 read-modify-write，多个写入方（hunt 状态、
+    benchmark 状态）会互相覆盖；这类"当时是什么样"的事实是 append-only 的，事件才对。
+    """
+    inv = cached_inventory()
+    missing = list(inv.get("missing") or []) + list(inv.get("build_skipped") or [])
+    broken = dict(inv.get("broken") or {})
+    return {
+        "at": time.time(),
+        "total": int(inv.get("total") or 0),
+        "missing_count": len(missing),
+        "broken_count": len(broken),
+        "missing": missing[:limit],
+        "broken": dict(list(broken.items())[:limit]),
+        "groups": sorted({g for g, names in (inv.get("by_group") or {}).items() if names}),
+        "clean": not missing and not broken,
+    }
+
+
+def snapshot_line(snap: dict) -> str:
+    """一句话把快照讲完（零缺件也明说 —— "干净"和"没探"要能区分）。"""
+    if not snap:
+        return "开跑环境：没有快照（这轮没探过工具链）"
+    total = int(snap.get("total") or 0)
+    missing = int(snap.get("missing_count") or 0)
+    broken = int(snap.get("broken_count") or 0)
+    if snap.get("clean"):
+        return f"开跑环境：{total} 项探针全齐"
+    names = list((snap.get("missing") or [])[:6])
+    head = "、".join(names) + (f" 等 {missing} 件" if missing > len(names) else "")
+    bit = f"{total} 项里缺 {missing} 件"
+    if broken:
+        bit += f"（另有 {broken} 件装了但跑不起来）"
+    return f"开跑环境：{bit}" + (f"：{head}" if head else "")
+
+
 def verify_line(broken: dict[str, str] | None = None, *, limit: int = 6) -> str:
     """验证完成后的一行日志。全好也明说 —— "验过且全好"和"没验"要能区分。"""
     data = dict(_VERIFY.get("data") or {}) if broken is None else dict(broken)

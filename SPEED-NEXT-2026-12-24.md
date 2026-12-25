@@ -86,12 +86,39 @@ python3 -m backend.ctfagent.rotation_census --db <db> [--project <pid>] [--json]
 
 ---
 
+## 4. 开跑快照 × 交叉核对：分清"缺了没用上"和"缺了且真绊到"
+
+只有事后账本还不够：看到"这题缺 `r2`"，仍然分不清是**开跑前就缺**（环境账）还是
+**跑到一半才坏/被删**（真问题）。
+
+- `POST /start_all` 起题那一刻拍一张快照（`toolchain.snapshot()`），落成 **`env` 事件**
+  —— 用事件而不是 config：config 是整篇 read-modify-write，会被 hunt/benchmark 状态
+  互相覆盖；"当时是什么样"这种事实是 append-only 的；
+- 复盘表把快照和账本**交叉核对**（`missing_tools.cross_check`）：
+  - `hit`：开跑前就缺（`radare2`）且本轮真绊到（`r2` 报 not found，别名表负责对上）
+    → **这几题的失败有权记环境账**；
+  - `pre_only`：开跑前缺但本轮压根没碰 → "环境不干净"不等于"这题被它拖累"，别当借口；
+  - `unlisted`：本轮绊到、开跑清单里没有 → 快照被截断/别名没对上/运行期才坏，最值得查；
+- 探针自己坏了**不许挡住起题**（快照是账本，不是闸门）。
+
+---
+
 ## 验证
 
 ```
-.venv/bin/python -m pytest backend -q          # 2716 passed, 27 skipped（3 次里 2 次全绿）
-.venv/bin/python tools/local_range/e2e_demo.py --timeout 90   # 3/3 闭环跑通
+.venv/bin/python -m pytest backend -q          # 2724 passed, 27 skipped（除下列已知 flaky）
+.venv/bin/python tools/local_range/e2e_demo.py --timeout 90   # 闭环跑通
 ```
+
+e2e 新增两条核对项，都是"真链路"证据而不是函数级：
+`开局探针 entry_probe 真跑过且吐了摘要`、`复盘表带上开跑环境快照`
+（实测输出：`开跑环境：115 项里缺 94 件：xxd、file、nasm、tmux、nmap、ncat 等 94 件`）。
+
+顺手修掉的两处测试/依赖债：
+- `engine/test_toolchain.py` 的 `_VERIFY` / `_CACHE` 是进程级状态，verify 的用例会把
+  "坏件"留给后一个用例（顺序一变就红）——加了 autouse fixture 做隔离，产品行为未改；
+- `backend/requirements.txt` 里 `networkx==3.7` 在 PyPI 上不存在（最高 3.6.1），
+  全新环境 `pip install -r` 会直接失败 → 改为 `3.6.1`。
 
 已知无关噪声：
 - `exec/test_output_limits.py` 的两条偶尔失败（进程组/内存上限依赖宿主），与本次改动无关；
@@ -101,5 +128,6 @@ python3 -m backend.ctfagent.rotation_census --db <db> [--project <pid>] [--json]
 ## 下一步（按优先级）
 
 1. 用真跑数据填 `rotation_census` 与 `missing_tools`，决定"压轮换"和"补件"各自值多少；
-2. `toolchain --verify -v` 的坏件清单接进 autopilot 体检，失败时自动带上"缺件拖累"归因；
+2. 把 `hit`（真被绊到的缺件）直接写进失分归因，跑分表里给出"扣掉环境账后的分数"——
+   现在只是并列展示，还没参与判定；
 3. PACEbench MIP/WAF 接入（多主机题型的样本还太少）。
