@@ -96,8 +96,12 @@ hard 或 `flag_count ≥ 2` 的题给更长窗口。这个方向已经有代码�
 环节退化。**这不是代码问题，是那台机器的环境问题**，用一条命令能确认：
 
 ```bash
-python3 -m backend.ctfagent.engine.toolchain --verify   # 看哪几件挂、原因是什么
+python3 -m backend.ctfagent.engine.toolchain --verify -v   # 每件坏在哪：argv / 退出码 / 首行输出
 ```
+
+（`-v` 是这一轮补的：原来只报"验过 30 项，其中 3 件跑不起来（sqlmap、whatweb、binwalk）"，
+名字有了、原因没有，在真机上既没法复现也没法判断是工具坏了还是探针问错了。现在坏件下面直接
+跟着 `→ 探版退出码 2` 这样的判据，加 `--all` 连正常的证词一起列。）
 
 ## 5. 下一轮建议（按性价比排序）
 

@@ -275,6 +275,10 @@ _BROKEN_MARKERS: tuple[str, ...] = (
 # 被验证过的坏件缓存（verify 是子进程级的重活，不能每轮做）
 _VERIFY: dict = {"at": 0.0, "data": {}, "checked": []}
 
+# 每件探针的现场（argv / 退出码 / 首行输出）。只留证词，不改判据 ——
+# 之前"3 件跑不起来"只报名字不报原因，用户在真机上没法复现也没法修。
+_PROBE_CAP = 160
+
 # 这些包在 Dockerfile 里出现过，但**没有值得探的命令**（术语包/字体/编译依赖），
 # 由漂移测试用来区分"我们漏了"和"本来就不该探"。
 PKG_NO_BINARY: frozenset[str] = frozenset({
@@ -409,6 +413,7 @@ def verify(
     started_at = time.monotonic()
     broken: dict[str, str] = {}
     checked: list[str] = []
+    probes: dict[str, dict] = {}
     for name, args in VERIFY_ARGS.items():
         if only is not None and name not in only:
             continue
@@ -420,16 +425,23 @@ def verify(
             result = runner([str(path), *args], timeout)
         except Exception as exc:          # 超时 / 无法 spawn
             broken[name] = f"探版失败（{type(exc).__name__}）"
+            probes[name] = {"argv": [name, *args], "rc": None,
+                            "out": f"{type(exc).__name__}: {exc}"[:_PROBE_CAP]}
             continue
         out = f"{getattr(result, 'stdout', '') or ''}{getattr(result, 'stderr', '') or ''}"
         low = out.lower()
+        rc = int(getattr(result, "returncode", 0) or 0)
+        probes[name] = {
+            "argv": [name, *args], "rc": rc,
+            "out": " ".join(out.split())[:_PROBE_CAP],
+        }
         marker = next((m for m in _BROKEN_MARKERS if m in low), "")
         if marker:
             broken[name] = f"启动失败：{marker}"
             continue
-        rc = int(getattr(result, "returncode", 0) or 0)
         if rc != 0:
             broken[name] = f"探版退出码 {rc}"
+    _VERIFY["probes"] = probes
     _VERIFY["data"] = broken
     _VERIFY["checked"] = checked
     _VERIFY["at"] = time.monotonic()
@@ -463,6 +475,32 @@ def verify_line(broken: dict[str, str] | None = None, *, limit: int = 6) -> str:
     more = len(names) - min(len(names), limit)
     tail = f" 等 {len(names)} 件" if more > 0 else ""
     return f"工具链验证：{base}，其中装了但跑不起来 {len(names)} 件（{head}{tail}）"
+
+
+def probe_report(*, only_broken: bool = False) -> list[str]:
+    """`--verify -v` 用的现场清单：每件探针一行，坏件写明原因和首行输出。
+
+    只打印证词，不下新结论 —— 让人能一眼看出"是工具坏了，还是我的探针问错了"。
+    """
+    broken = dict(_VERIFY.get("data") or {})
+    probes = dict(_VERIFY.get("probes") or {})
+    lines: list[str] = []
+    for name in _VERIFY.get("checked") or []:
+        reason = broken.get(name, "")
+        if only_broken and not reason:
+            continue
+        info = probes.get(name) or {}
+        argv = " ".join(str(x) for x in (info.get("argv") or [name]))
+        rc = info.get("rc")
+        rc_s = "—" if rc is None else str(rc)
+        line = f"  {'✗' if reason else '✓'} {argv}  rc={rc_s}"
+        first = str(info.get("out") or "").strip()
+        if first:
+            line += f"  | {first}"
+        if reason:
+            line += f"\n      → {reason}"
+        lines.append(line)
+    return lines
 
 
 def refresh(ttl: float | None = None) -> dict:
@@ -568,6 +606,14 @@ def main(argv: list[str] | None = None) -> int:
         verify()
         print()
         print(verify_line())
+        verbose = any(a in {"-v", "--verbose", "--explain"} for a in args)
+        if verbose:
+            # 默认只列坏件：全好的时候 30 行证词只会把坏件淹掉。
+            lines = probe_report(only_broken=not any(a in {"--all", "-a"} for a in args))
+            if lines:
+                print()
+                print("  探针现场：")
+                print("\n".join(lines))
     if "--hint" in args:
         hint = install_hint(inv)
         if hint:

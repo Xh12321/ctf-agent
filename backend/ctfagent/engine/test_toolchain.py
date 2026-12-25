@@ -293,3 +293,58 @@ def test_verify_line_distinguishes_verified_clean_from_not_verified(monkeypatch)
 
     monkeypatch.setattr(TC, "_VERIFY", {"at": 0.0, "data": {"nmap": "x"}, "checked": ["nmap"]})
     assert "跑不起来 1 件" in TC.verify_line()
+
+
+# ------------------------------------------------- 「跑不起来」要带证词（2026-12-25）
+
+
+def test_probe_report_keeps_the_evidence_for_each_tool():
+    """只报名字不报原因，用户没法在真机上复现 —— 现场必须留 argv/rc/首行输出。"""
+    which = _which_all({"nmap", "gdb"})
+    TC.verify(which=which, runner=_runner({
+        "nmap": _R(rc=2, err="nmap: unrecognized option '--version'"),
+        "gdb": _R(rc=0, out="GNU gdb (Ubuntu) 15.0\nmore"),
+    }))
+    lines = TC.probe_report()
+    assert any("✗ nmap --version  rc=2" in x for x in lines)
+    assert any("unrecognized option" in x for x in lines)
+    assert any(x.endswith("→ 探版退出码 2") for x in lines)     # 判定与证词同处
+    assert any("✓ gdb --version  rc=0" in x for x in lines)
+    # 多行输出压成一行，否则一条证词就把终端表格撑破
+    gdb_line = next(x for x in lines if "gdb" in x)
+    assert "GNU gdb (Ubuntu) 15.0 more" in gdb_line and "\n" not in gdb_line
+
+
+def test_probe_report_only_broken_hides_the_fine_ones():
+    which = _which_all({"nmap", "gdb"})
+    TC.verify(which=which, runner=_runner({"nmap": _R(rc=2)}))
+    only = TC.probe_report(only_broken=True)
+    assert len(only) == 1 and "nmap" in only[0]
+
+
+def test_probe_report_records_timeouts_without_a_fake_rc():
+    TC.verify(which=_which_all({"gdb"}), runner=_runner({"gdb": TimeoutError("slow")}))
+    line = TC.probe_report()[0]
+    assert "rc=—" in line and "TimeoutError" in line
+
+
+def test_verify_verbose_cli_prints_evidence(monkeypatch, capsys):
+    """`--verify -v` 之前只打一行汇总，坏件原因无从得知。"""
+    monkeypatch.setattr(TC, "_CACHE", {"data": None, "at": 0.0, "ttl": 300.0})
+    monkeypatch.setattr(TC, "inventory", lambda **kw: {
+        "total": 1, "ok": ["nmap"], "missing": [], "build_skipped": [], "broken": {},
+        "missing_count": 0, "by_group": {}, "detail": [
+            {"name": "nmap", "group": "Web", "package": "nmap", "kind": "bin",
+             "state": "ok", "why": "", "alt": ""},
+        ], "skips_file": "x",
+    })
+    monkeypatch.setattr(TC, "verify", lambda **kw: {"nmap": "探版退出码 2"})
+    monkeypatch.setattr(TC, "_VERIFY", {
+        "at": 0.0, "data": {"nmap": "探版退出码 2"}, "checked": ["nmap"],
+        "probes": {"nmap": {"argv": ["nmap", "--version"], "rc": 2, "out": "usage: nmap"}},
+    })
+    assert TC.main(["--verify", "-v"]) == 0
+    out = capsys.readouterr().out
+    assert "探针现场" in out and "usage: nmap" in out and "rc=2" in out
+    assert TC.main(["--verify"]) == 0
+    assert "探针现场" not in capsys.readouterr().out     # 不加 -v 不多话
