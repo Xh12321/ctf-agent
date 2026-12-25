@@ -71,29 +71,45 @@ def _usage(body: dict, plan: dict) -> dict:
     return {"prompt_tokens": inp, "completion_tokens": out, "total_tokens": inp + out}
 
 
-def _tool_messages(messages: list) -> int:
-    return sum(1 for m in messages if isinstance(m, dict) and m.get("role") in ("tool", "function"))
+# 这些字样说明工具**没真的干活**：被编排阶段挡回、被闸门拒收、或没进 scope。
+REFUSAL_MARKS = ("⛔", "【系统】", "wrap_up", "只读收尾", "拒绝", "不允许",
+                 "不在 scope", "越界", "预算", "is_error")
 
 
-def _last_tool_text(messages: list) -> str:
-    for m in reversed(messages or []):
-        if isinstance(m, dict) and m.get("role") in ("tool", "function"):
-            content = m.get("content")
-            if isinstance(content, list):          # 有的客户端把工具结果包成 parts
-                content = " ".join(
-                    str(p.get("text") or "") for p in content if isinstance(p, dict)
-                )
-            return str(content or "")
-    return ""
+def _refused(text: str) -> bool:
+    return any(m in str(text or "") for m in REFUSAL_MARKS)
 
 
-def decide(messages: list, *, flag: str, target: str, script: list) -> dict:
-    """按"已经有多少次工具结果"选下一步。返回 {tool, args} 或 {text}。"""
-    done = _tool_messages(messages)
-    seen = FLAG_RE.search(_last_tool_text(messages))
+def _tool_texts(messages: list) -> list[str]:
+    """按顺序取出每条工具结果的正文。"""
+    out = []
+    for m in messages or []:
+        if not isinstance(m, dict) or m.get("role") not in ("tool", "function"):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):              # 有的客户端把工具结果包成 parts
+            content = " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+        out.append(str(content or ""))
+    return out
+
+
+def decide(messages: list, *, flag: str, target: str, script: list,
+           max_retry: int = 5) -> dict:
+    """按"已经成功了几步"选下一步。返回 {tool, args} 或 {text}。
+
+    只数**成功**的工具结果：被编排器挡回来的（wrap_up 只读收尾、`【系统】` 提示、
+    scope 拒绝、report_flag 闸门）不算走完一步，同一发重试，最多 `max_retry` 次。
+    没有这一层时，第一发撞上"本题已进入收尾阶段"就会一路空转到超时，
+    看起来像链路坏了，其实只是模型没换招。
+    """
+    results = _tool_texts(messages)
+    ok = [t for t in results if not _refused(t)]
+    if len(results) - len(ok) > max_retry:
+        return {"text": "工具一直被挡，先收手。"}
+    seen = FLAG_RE.search("\n".join(ok))
     ctx = {"flag": seen.group(0) if seen else flag, "target": target, "real_flag": flag}
-    if done < len(script):
-        step = script[done]
+    if len(ok) < len(script):
+        step = script[len(ok)]
         return {"tool": step["tool"], "args": _render(step.get("args") or {}, ctx)}
     return {"text": "已拿到 flag 并提交，收工。"}
 

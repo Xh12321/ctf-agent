@@ -65,5 +65,5 @@ def test_demo_reports_failure_when_flag_never_arrives(tmp_path):
         ' "args": {"url": "{target}/login", "method": "GET"}}]',
         encoding="utf-8",
     )
-    rc = _demo(tmp_path, "--script", str(script), "--timeout", "15")
+    rc = _demo(tmp_path, "--script", str(script), "--timeout", "10")
     assert rc == 1, "没交旗却判通过 = 自检形同虚设"

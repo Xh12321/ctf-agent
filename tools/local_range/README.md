@@ -227,8 +227,9 @@ agent 的表现会像"全都解不出"，很难看出是环境没起。
 ```bash
 # 需要真 pi CLI（不在仓库里）：npm install -g @earendil-works/pi-coding-agent
 export PATH=$HOME/.local/bin:$PATH
-python3 tools/local_range/e2e_demo.py            # 通过冒烟，约 5–8 秒
-python3 tools/local_range/e2e_demo.py --keep     # 保留目录（后端日志 / mock 请求转储）
+# 用项目 venv 的 python：后端是拿 sys.executable 起的子进程，系统 python 没装 fastapi
+.venv/bin/python tools/local_range/e2e_demo.py  # 通过冒烟，约 5–8 秒
+.venv/bin/python tools/local_range/e2e_demo.py --keep   # 保留目录（后端日志 / mock 请求转储）
 ```
 
 四块拼图，全在本机、全随机端口：

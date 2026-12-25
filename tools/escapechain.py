@@ -303,7 +303,8 @@ def main() -> int:
         return selftest()
     if a.cmd == "channels":
         for k, v in CHANNELS.items():
-            print(f"  {k:20} {v('a \"b\" c')!r}")
+            sample = 'a "b" c'  # f-string 里放反斜杠在 3.12 之前是语法错误
+            print(f"  {k:20} {v(sample)!r}")
         return 0
     if a.cmd == "run":
         return run(a)

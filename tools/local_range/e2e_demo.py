@@ -156,8 +156,8 @@ def _api(port: int, path: str, *, method: str = "GET", body: dict | None = None)
 
 def _pi_bin() -> str:
     explicit = (os.environ.get("CTF_AGENT_PI_BIN") or "").strip()
-    if explicit and pathlib.Path(explicit).exists():
-        return explicit
+    if explicit:
+        return explicit if pathlib.Path(explicit).exists() else ""
     found = shutil.which("pi") or shutil.which("pi", path=str(pathlib.Path.home() / ".local" / "bin"))
     if found:
         return found
@@ -206,6 +206,10 @@ def main(argv: list[str] | None = None) -> int:
     if not pi_bin:
         print("找不到 pi CLI。先装：npm install -g @earendil-works/pi-coding-agent")
         return 2
+    version = _pi_version(pi_bin)
+    if not re.search(r"\d+\.\d+", version):
+        print(f"pi 跑不起来：{pi_bin} --version → {version}")
+        return 2
 
     check = _Check()
     work = pathlib.Path(args.workdir or tempfile.mkdtemp(prefix="ctfagent-e2e-")).resolve()
@@ -215,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     flag = "flag{local_demo_%s}" % os.urandom(4).hex()
     backend_port = _free_port()
     print(f"[setup] 工作目录 {work}")
-    print(f"[setup] pi {pi_bin} ({_pi_version(pi_bin)})")
+    print(f"[setup] pi {pi_bin} ({version})")
 
     challenge, challenge_addr = _serve(type("C", (_Challenge,), {"flag": flag}))
     bank = STUB.Bank([{
@@ -301,7 +305,13 @@ def main(argv: list[str] | None = None) -> int:
 
         # 等平台判对 + 容器收起（收口）
         judged = closed = False
+        started_at = time.time()
         while time.time() < deadline:
+            # 45 秒还没被模型叫过一次 = pi/扩展根本没起来，别干等到超时
+            if not (work / "mock_calls.jsonl").exists() and time.time() - started_at > 45:
+                check.add("pi 起来了（模型被叫过）", False,
+                          "45 秒内 mock 一次请求都没收到，看 backend.log 里 pi 的 stderr")
+                break
             judged = bool(bank.correct.get("local-sqli-01"))
             status = (bank.containers.get("local-sqli-01") or {}).get("status")
             closed = judged and status != "available"
@@ -321,6 +331,10 @@ def main(argv: list[str] | None = None) -> int:
         _check_evidence(check, db_path, work / "mock_calls.jsonl", sub_id, flag)
 
         print(check.dump())
+        if not check.ok:      # 失败时把后端日志尾巴带出来，省得再翻目录
+            tail = log_path.read_text(errors="replace").splitlines()[-25:]
+            print("\n## 后端日志（尾部）")
+            print("\n".join(tail))
         print(f"\n{'✅ 闭环跑通' if check.ok else '❌ 有核对项没过'}")
         return 0 if check.ok else 1
     finally:
