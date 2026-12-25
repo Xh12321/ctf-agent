@@ -23,8 +23,22 @@
 | 鉴权 | 缺/错 `BENCHMARK_TOKEN` → 404 `task_not_found` |
 | 任务过期 | `--expire-after N` 次请求后一律 409 `invalid_state` |
 
+## 本地靶场模式（`--manifest`）
+
+桩默认是"假题"：地址是编的（10.0.1.x），判题是"flag 里含 `flag{`"这种粗略规则。
+接了 `--manifest` 之后它变成**真靶场的平台替身**：
+
+- 每道题的 `addr` 用你本地起的真实服务地址（例如 `127.0.0.1:18081`）；
+- `flags` 用该题的真实 flag（数组，第 i 个对应第 i 面旗）；
+- 判题变成**精确比对**，答对才 `correct:true`。
+
+于是整条 autopilot（选题 → start → 解题 → submit → close）能在自己机器上闭环，
+**不消耗平台分数**（平台的分数是一次性资源），机制 A/B 想跑几组跑几组。
+注意：`container_addr` 报回环地址时，agent 的回环闸会放行 —— 它看到的是"平台给的入口"。
+
 用法：
   python3 tools/tsecbench_stub.py --port 8899 [--flags-web 2] [--expire-after 0] [--selftest]
+  python3 tools/tsecbench_stub.py --port 8899 --manifest tools/local_range/manifest.example.json
   BENCHMARK_BASE_URL=http://127.0.0.1:8899/openapi/v1 python3 tools/tsecbench.py status
 
 注意：桩只用于本地联调，判题是"flag 里含 `flag{` 且长度合适"这种粗略规则，
@@ -35,12 +49,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 MAX_ACTIVE = 3
@@ -63,17 +79,70 @@ DEFAULT_CHALLENGES = [
 ]
 
 
+def load_manifest(path: str | Path) -> list[dict]:
+    """读本地靶场清单。接受裸列表，也接受 `{"challenges": [...]}`。
+
+    每条最少要 `unique_code`；`addr` / `flags` 可选（不给就退回假题模式）。
+    校验放在这里而不是 Bank 里：错在启动那一刻报，比跑到第 3 题才发现强。
+    """
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        for key in ("challenges", "data", "items"):
+            if isinstance(raw.get(key), list):
+                raw = raw[key]
+                break
+        else:
+            raise ValueError("清单里找不到 challenges/data/items 列表")
+    if not isinstance(raw, list):
+        raise ValueError("清单不是列表")
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for i, row in enumerate(raw):
+        if not isinstance(row, dict):
+            raise ValueError(f"第 {i + 1} 条不是对象")
+        code = str(row.get("unique_code") or "").strip()
+        if not code:
+            raise ValueError(f"第 {i + 1} 条缺 unique_code")
+        if code in seen:
+            raise ValueError(f"unique_code 重复：{code}")
+        seen.add(code)
+        meta = dict(row)
+        meta["unique_code"] = code
+        addr = str(meta.get("addr") or "").strip()
+        if addr and ":" not in addr:
+            raise ValueError(f"{code} 的 addr 要带端口：{addr}")
+        flags = meta.get("flags")
+        if flags is not None and (not isinstance(flags, list) or not flags):
+            raise ValueError(f"{code} 的 flags 必须是非空数组")
+        out.append(meta)
+    if not out:
+        raise ValueError("清单是空的")
+    return out
+
+
 def _flag_value(code: str, index: int) -> str:
     """桩的"正确答案"：可预测，方便客户端测试。"""
     return f"flag{{stub_{code}_{index + 1}}}"
 
 
 class Bank:
-    """题目 + 容器 + 计分的状态机（全部加锁，ThreadingHTTPServer 是并发的）。"""
+    """题目 + 容器 + 计分的状态机（全部加锁，ThreadingHTTPServer 是并发的）。
+
+    题目条目可选字段 `addr`（真实服务地址，如 `127.0.0.1:18081`）与 `flags`
+    （真实 flag 数组）。带 `flags` 的题走精确比对，否则退回桩的粗略规则。
+    """
 
     def __init__(self, challenges=None, *, expire_after: int = 0, start_latency_sec: float = 0.0):
         self.lock = threading.Lock()
-        self.challenges = {c["unique_code"]: dict(c) for c in (challenges or DEFAULT_CHALLENGES)}
+        self.challenges = {}
+        for c in (challenges or DEFAULT_CHALLENGES):
+            meta = dict(c)
+            flags = meta.get("flags")
+            if isinstance(flags, list) and flags:
+                # flag_count 以真实旗数为准：多旗题的分数是按旗均分的
+                meta["flag_count"] = len(flags)
+            self.challenges[meta["unique_code"]] = meta
         self.containers: dict[str, dict] = {}       # code → {ip, port, status, ready_at}
         self.correct: dict[str, set[int]] = {c: set() for c in self.challenges}
         self.hinted: set[str] = set()
@@ -86,6 +155,11 @@ class Bank:
     def _next_addr(self) -> str:
         self.ip_pool += 1
         return f"10.0.1.{self.ip_pool}:8080"
+
+    def _addr_for(self, code: str) -> str:
+        """manifest 给了真实地址就用它；否则编一个（假题模式）。"""
+        fixed = str(self.challenges[code].get("addr") or "").strip()
+        return fixed or self._next_addr()
 
     def _settle(self, code: str) -> None:
         """pending 过一段时间变 available（模拟真实平台的启动延迟）。"""
@@ -133,7 +207,7 @@ class Bank:
         status = "pending" if self.start_latency_sec > 0 else "available"
         self.containers[code] = {
             "status": status,
-            "addr": self._next_addr(),
+            "addr": self._addr_for(code),
             "ready_at": time.monotonic() + self.start_latency_sec,
         }
         return {
@@ -153,12 +227,21 @@ class Bank:
         self.hinted.add(code)
         return {"unique_code": code, "hint": meta.get("hint")}
 
+    def expected_flags(self, code: str) -> list[str]:
+        """该题的标准答案：manifest 给了就精确用，否则用桩的可预测串。"""
+        meta = self.challenges[code]
+        total = int(meta.get("flag_count") or 1)
+        real = meta.get("flags")
+        if isinstance(real, list) and real:
+            return [str(x) for x in real]
+        return [_flag_value(code, i) for i in range(total)]
+
     def submit(self, code: str, flag: str):
         meta = self.challenges[code]
         total = int(meta.get("flag_count") or 1)
         index = None
-        for i in range(total):
-            if flag.strip() == _flag_value(code, i):
+        for i, expected in enumerate(self.expected_flags(code)):
+            if flag.strip() == expected:
                 index = i
                 break
         if index is None:
@@ -352,6 +435,49 @@ def _selftest() -> int:
     check("不存在的题 → 404 challenge_not_found", st == 404 and r["code"] == "challenge_not_found", (st, r))
 
     server.shutdown()
+
+    # ---- 本地靶场模式：真地址 + 精确判题
+    real = [{"unique_code": "local_web", "addr": "127.0.0.1:18081",
+             "flags": ["flag{local_web_1}", "flag{local_web_2}"],
+             "description": "本地靶场样例", "difficulty": "easy", "total_score": 100},
+            {"unique_code": "local_pwn", "addr": "127.0.0.1:18082",
+             "flags": ["flag{local_pwn_1}"], "difficulty": "hard", "total_score": 300}]
+    lbank = Bank(real)
+    lserver, lbank_out, ltoken = serve(0, bank=lbank)
+    lport = lserver.server_address[1]
+    _t.Thread(target=lserver.serve_forever, daemon=True).start()
+    lbase = f"http://127.0.0.1:{lport}/openapi/v1"
+
+    def lcall(path, method="GET", body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(f"{lbase}{path}", method=method, data=data,
+                                     headers={"BENCHMARK_TOKEN": ltoken})
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    st, r = lcall("/challenges/start?unique_code=local_web", "POST")
+    check("manifest 模式：start 返回清单里的真实地址",
+          st == 200 and r["container_addr"] == ["127.0.0.1:18081"], (st, r))
+    st, items2 = lcall("/challenges")
+    web = next(i for i in items2 if i["unique_code"] == "local_web")
+    check("manifest 模式：多旗题的旗数按 flags 长度算", web["flag_count"] == 2, web)
+    st, r = lcall("/challenges/submit", "POST",
+                  {"unique_code": "local_web", "flag": "flag{local_web_2}"})
+    check("manifest 模式：第 2 面真旗精确命中",
+          st == 200 and r["correct"] is True and r["matched_flag_index"] == 1, (st, r))
+    st, r = lcall("/challenges/submit", "POST",
+                  {"unique_code": "local_web", "flag": "flag{stub_local_web_1}"})
+    check("manifest 模式：桩的假 flag 不再算对", st == 200 and r["correct"] is False, (st, r))
+    st, r = lcall("/challenges/submit", "POST",
+                  {"unique_code": "local_web", "flag": "flag{local_web_2}"})
+    check("manifest 模式：重复提交仍 409 duplicate", st == 409 and r["code"] == "duplicate", (st, r))
+    lserver.shutdown()
+
     print("\n桩自检", "通过" if ok else "失败")
     return 0 if ok else 1
 
@@ -363,21 +489,38 @@ def main(argv=None) -> int:
     ap.add_argument("--expire-after", type=int, default=0, help="N 次请求后模拟任务过期（0=不过期）")
     ap.add_argument("--start-latency", type=float, default=0.0, help="start 后 pending 多少秒")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--manifest", default="",
+                    help="本地靶场清单 JSON（给了就按真实地址与真实 flag 判题）")
     args = ap.parse_args(argv if argv is not None else None)
 
     if args.selftest:
         return _selftest()
 
-    bank = Bank(expire_after=args.expire_after, start_latency_sec=args.start_latency)
+    if args.manifest:
+        try:
+            challenges = load_manifest(args.manifest)
+        except (OSError, ValueError) as exc:
+            print(f"读清单失败：{exc}", file=sys.stderr)
+            return 2
+        bank = Bank(challenges, expire_after=args.expire_after,
+                    start_latency_sec=args.start_latency)
+    else:
+        challenges = None
+        bank = Bank(expire_after=args.expire_after, start_latency_sec=args.start_latency)
     token = args.token or f"stub-{uuid.uuid4()}"
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(bank, token))
     print(f"桩已就绪：http://127.0.0.1:{args.port}/openapi/v1")
     print(f"BENCHMARK_TOKEN={token}")
     print(f"BENCHMARK_BASE_URL=http://127.0.0.1:{args.port}/openapi/v1")
     print("题目：" + "、".join(bank.challenges))
-    for code in bank.challenges:
-        print(f"  {code} 的答案：" + "、".join(_flag_value(code, i)
-                                             for i in range(int(bank.challenges[code]["flag_count"]))))
+    if challenges is not None:
+        # 真实靶场：只报地址与旗数，不打印 flag 值（日志会被拷来拷去）
+        for code in bank.challenges:
+            addr = str(bank.challenges[code].get("addr") or "（未给 addr，启动时编一个）")
+            print(f"  {code} → {addr}（{len(bank.expected_flags(code))} 面旗）")
+    else:
+        for code in bank.challenges:
+            print(f"  {code} 的答案：" + "、".join(bank.expected_flags(code)))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

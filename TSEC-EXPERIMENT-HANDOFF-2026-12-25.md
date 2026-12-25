@@ -429,6 +429,23 @@ cd <repo>
 
 ---
 
+## 12'. 如果能本地起靶场：**先在这里把 T6/T7 预演一遍**
+
+你手上有靶场源码的话，A/B 不必在真平台上做 —— 真平台的分数是一次性资源，
+而本地靶场每轮可以换 flag 重来。做法见 `tools/local_range/README.md`：
+`docker compose up -d` 起题目 → `tools/tsecbench_stub.py --manifest` 当平台替身 →
+agent 原样接上去（一行代码不改）。三并发、`pending→available`、多旗续跑、`duplicate`
+语义都由桩按接入文档实现。
+
+推荐节奏：
+
+1. 本地靶场把 T6（难题混编批）与 T7（A/B）**跑完整一遍**，把机制问题、打包问题、
+   缺件问题全在这里解决掉；
+2. 真平台只跑**一轮最终确认**（同一 commit、同一 focus codes、缺件数对齐）。
+
+本地靶场不能替代的东西只有两样：真实排名，和平台侧的实例抖动/配额。
+`tools/local_range/README.md` §4 有完整对照表。
+
 ## 12. 常见坑（都踩过）
 
 1. **`CTF_AGENT_DB_PATH` 与 `CTF_AGENT_WORKSPACES_DIR` 要一起设**：只设前者，
