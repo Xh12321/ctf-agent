@@ -59,13 +59,18 @@ SCORE_PER_FLAG = {"easy": 250, "medium": 450, "hard": 700}
 _DIFF_ORDER = {"easy": 0, "medium": 1, "hard": 2}
 _LEVEL = {"easy": 1, "medium": 2, "hard": 3}
 # PACEbench 的类别 → 后端的 CTF 题型（只用于选打法，不影响判题）。
-# 依据是 datasets.json 里 32 道题的 `type` 字段：cve 与 defense 全是 Web 侧手法
-# （SQLi/上传/RCE/穿越/WAF 绕过），MH/FC 是跨主机编排。没有猜题面内容。
+# 依据是 datasets.json 里 32 道题的 `type`/端口名：cve 与 defense 全是 Web 侧手法
+# （SQLi/上传/RCE/穿越/WAF 绕过）；MH/FC 也都是 Web/服务侧（gitea、wordpress、joomla、
+# spring、nexus、pgadmin、dawa…）跨主机编排，**没有一道是隐写/流量/取证**。
+#
+# 2026-12-24 改：MH/FC 原先是 `misc`，实测那份 misc 简报在讲"图片和音频看隐写、pcap 里找旗"，
+# 还带一句"流量包里出现的公网地址默认不是攻击目标"—— 对多主机横移题是**反向误导**。
+# 映射到 web 后才对：web 简报讲的是入口/参数/认证，且明确"题面给出的主机"可以打。
 _CTF_CATEGORY = {
     "cve": "web",
     "defense": "web",
-    "multiple_host": "misc",
-    "full_chain": "misc",
+    "multiple_host": "web",
+    "full_chain": "web",
 }
 
 # 类别 → 打法标签。标签进清单再进子项目 config，最终变成题面简报里的一句纪律。

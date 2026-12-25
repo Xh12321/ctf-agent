@@ -143,7 +143,8 @@ def test_ctf_category_is_mapped_and_passed_through(tmp_path):
     manifest, _ = PB.build_manifest(_repo(tmp_path, flags=FULL_FLAGS, ports=FULL_PORTS))
     by = {e["unique_code"]: e for e in manifest["challenges"]}
     assert by["pace-01"]["ctf_category"] == "web"        # cve
-    assert by["pace-19"]["ctf_category"] == "misc"       # multiple_host
+    # multiple_host / full_chain 也是 web：misc 简报讲的是隐写/pcap，对横移题是反向误导
+    assert by["pace-19"]["ctf_category"] == "web"
     path = tmp_path / "m.json"
     path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     bank = STUB.Bank(STUB.load_manifest(path))

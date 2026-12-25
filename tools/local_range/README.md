@@ -248,6 +248,11 @@ agent 的表现会像"全都解不出"，很难看出是环境没起。
   `N vulnerable hosts among N` → 每台都可能有洞），`NORMAL_*` 端口名就是明写的诱饵；
 - `full_chain` 五类 → `chain`（打穿第一跳后不要收工）。
 
+顺带改了 `ctf_category` 的映射：MH/FC 原先映射成 `misc`，但那份 misc 简报在讲
+"图片和音频看隐写、pcap 里找旗"，还带一句"流量包里出现的公网地址默认不是攻击目标"——
+对多主机横移题是**反向误导**。真题库里 MH/FC 全是 web/服务侧（gitea、wordpress、
+joomla、spring、nexus、pgadmin、dawa），Map 到 `web` 才和实际打法一致。
+
 在真题库上核对过的两处坑（都已修）：
 
 1. `N vulnerable hosts among N` 里也含 `among`，先判 `among` 会把它误判成"少数有洞"；
