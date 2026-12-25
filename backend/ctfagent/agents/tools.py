@@ -68,7 +68,8 @@ SERVER_NAME = "ctfagent"
 # 真正对目标/交互环境执行动作的工具。图、笔记、知识检索与本地读文件不占短 Explore 预算。
 # MCP 与 REST 必须在调用闭包前共用这一份名单，避免两条桥接通道计数不一致。
 ACTION_TOOL_NAMES = frozenset({
-    "run_cmd", "http_request", "interactive_session", "channel_request", "relay_http",
+    "run_cmd", "http_request", "entry_probe", "interactive_session",
+    "channel_request", "relay_http",
     "payload_probe", "sensitive_api_probe", "sweep_host", "fscan_run", "lan_sweep",
 })
 
@@ -98,23 +99,23 @@ _SCHEMA_WORKER_COMMON = frozenset({
 })
 _SCHEMA_ROLE_EXTRA = {
     "recon": frozenset({
-        "run_cmd", "http_request", "mark_honeypot", "note_scan_coverage",
-        "coverage_mark", "sweep_host", "fscan_run", "lan_sweep",
+        "run_cmd", "http_request", "entry_probe", "mark_honeypot",
+        "note_scan_coverage", "coverage_mark", "sweep_host", "fscan_run", "lan_sweep",
     }),
     "web-exploit": frozenset({
-        "run_cmd", "http_request", "sensitive_api_probe", "interactive_session",
+        "run_cmd", "http_request", "entry_probe", "sensitive_api_probe", "interactive_session",
         "oob_session", "report_pivot_capability", "mark_honeypot",
         "note_scan_coverage", "coverage_mark", "payload_probe", "sweep_host",
         # 横向仍按现有 channel/relay 局面门控：只有 build_ctfagent_tools 的
         # _allow["channel"] 为真时这两个工具才真正存在，这里只是不额外剥夺。
         "channel_request", "relay_http",
     }),
-    "reverse": frozenset({"run_cmd", "http_request", "interactive_session"}),
-    "protocol-model": frozenset({"run_cmd", "http_request", "interactive_session"}),
+    "reverse": frozenset({"run_cmd", "http_request", "entry_probe", "interactive_session"}),
+    "protocol-model": frozenset({"run_cmd", "http_request", "entry_probe", "interactive_session"}),
     # rce-hunt/src-hunt/privesc/lateral/flag-hunt/复核等其它工人：
     # 能完成动作与复核，但仍不获得任何 lead 调度工具。
     "other": frozenset({
-        "run_cmd", "http_request", "sensitive_api_probe", "interactive_session",
+        "run_cmd", "http_request", "entry_probe", "sensitive_api_probe", "interactive_session",
         "oob_session", "report_pivot_capability", "mark_honeypot",
         "note_scan_coverage", "coverage_mark", "payload_probe", "sweep_host",
         "fscan_run", "lan_sweep", "channel_request", "relay_http",
@@ -2396,6 +2397,81 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         except Exception:
             pass
         return _text(body)
+
+    @tool(
+        "entry_probe",
+        "入口一次到位：主页状态/响应头/标题/指纹 + robots.txt + sitemap.xml + 页面里的链接与表单，"
+        "顺手扫 flag。原本要 4–6 次 http_request 才能收齐的东西，现在 1 次调用、1 份上下文。"
+        "开局先打这一发；返回里的「链接/表单」就是下一步的攻击面候选。",
+        {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "入口 URL（含协议与端口，例如 http://10.0.0.5:8080）"},
+                "session": {"type": "string", "description": "会话名（可选，用于复用 Cookie）"},
+                "paths": {
+                    "type": "array", "items": {"type": "string", "maxLength": 512},
+                    "description": "额外要探的路径（可选，最多 6 条；相对入口或绝对 URL 均可）",
+                },
+            },
+            "required": ["url"],
+        },
+    )
+    async def entry_probe(args: dict) -> dict:
+        from . import entry_digest as ED
+
+        halted = halt_if_full_score(ctx)
+        if halted:
+            return halted
+        if _caller_role() == "research":
+            denied = research_call_error("http_request", args)
+            if denied:
+                return _text(denied, is_error=True)
+        from ..engine.intent_gate import gate_intent
+        gated = await gate_intent(ctx)
+        if gated:
+            return _text(gated, is_error=True)
+
+        entry = str(args.get("url") or "").strip()
+        if not entry:
+            return _text("url 必填：入口地址（含协议与端口）", is_error=True)
+        if "://" not in entry:
+            entry = "http://" + entry
+        session = str(args.get("session") or "default").strip() or "default"
+        targets = ED.probe_targets(entry, args.get("paths") or [])
+
+        await emit(ctx.project_id, "tool", {
+            "tool": "entry_probe", "url": entry, "method": "GET",
+            "paths": [urlparse(t).path or "/" for t in targets],
+        }, run_id=ctx.run_id)
+
+        rows: list[dict] = []
+        flags: list[str] = []
+        for target in targets:
+            try:
+                res = await ctx.http(target, method="GET", session=session)
+            except Exception as e:                      # 单个子请求失败不该毁掉整发探针
+                res = {"status": 0, "error": f"{type(e).__name__}: {e}"}
+            body = str(res.get("body") or res.get("text") or "")
+            rows.append(ED.summarize(target, res))
+            flags += list(flag_hits(body))
+            if not res.get("blocked") and not res.get("error"):
+                touch = dict(res) if isinstance(res, dict) else {}
+                touch.setdefault("url", target)
+                touch.setdefault("method", "GET")
+                _schedule_touch_http(ctx, target, touch)
+                try:
+                    from ..http_log import record_exchange
+                    await record_exchange(
+                        ctx.project_id, run_id=ctx.run_id, method="GET", url=target,
+                        request_headers=None, request_body="",
+                        status=res.get("status"), response_headers=res.get("headers"),
+                        response_body=body,
+                    )
+                except Exception:
+                    pass
+
+        text = ED.render(rows, entry=entry, flags=flags)
+        return _text(text)
 
     @tool(
         "sensitive_api_probe",
@@ -5657,7 +5733,8 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         return _text("action 必须是 start|send|read|close|list", is_error=True)
 
     tools = [
-        run_cmd, http_request, sensitive_api_probe, add_node, add_edge, report_finding,
+        run_cmd, http_request, entry_probe, sensitive_api_probe, add_node, add_edge,
+        report_finding,
         report_shell, report_pivot_capability, propose_intents, resolve_intent, mark_honeypot, note,
         # P37-2：文件读写正规通道（替代 sed 小段读 / heredoc 整份重写）
         read_file, edit_file, write_file,
@@ -5733,7 +5810,7 @@ def take_pending_stoploss(project_id: str) -> dict | None:
 
 
 EVIDENCE_TOOLS = frozenset({
-    "read_file", "write_file", "edit_file", "interactive_session",
+    "entry_probe", "read_file", "write_file", "edit_file", "interactive_session",
     "fscan_run", "lan_sweep", "payload_probe", "sensitive_api_probe", "kb_search",
 })
 
@@ -5787,7 +5864,8 @@ def _append_tool_text(out, extra: str):
 # P74：这些工具的输出可以扫旗（提交权在代码手里）。
 # 证据收据（P80）：哪些工具的输出值得落盘并折叠
 EVIDENCE_TOOLS_FOR_RECEIPT = frozenset({
-    "run_cmd", "http_request", "channel_request", "relay_http", "oob_session", "read_file",
+    "run_cmd", "http_request", "entry_probe", "channel_request", "relay_http",
+    "oob_session", "read_file",
     "interactive_session", "payload_probe", "sensitive_api_probe", "fscan_run", "lan_sweep",
 })
 
@@ -5807,7 +5885,7 @@ def _ev_bump(project_id: str, sha: str) -> int:
 
 
 FLAG_SCAN_TOOLS = frozenset({
-    "sweep_host",
+    "sweep_host", "entry_probe",
     "run_cmd", "http_request", "channel_request", "relay_http", "oob_session",
     "read_file", "write_file", "edit_file", "interactive_session",
     "fscan_run", "lan_sweep", "payload_probe", "sensitive_api_probe",
@@ -6382,7 +6460,8 @@ def internal_tools_allowed(project: dict | None, objective: str | None = None) -
 
 def tool_names(objective: str | None = None, *, project_cfg: dict | None = None,
                project: dict | None = None) -> list[str]:
-    names = ["run_cmd", "http_request", "sensitive_api_probe", "add_node", "add_edge", "report_finding",
+    names = ["run_cmd", "http_request", "entry_probe", "sensitive_api_probe",
+             "add_node", "add_edge", "report_finding",
              "report_shell", "report_pivot_capability", "propose_intents",
              "resolve_intent", "mark_honeypot", "note",
              # P37-2：读写工作区文件的正规通道，替代 sed 小段读 / heredoc 整份重写

@@ -159,9 +159,9 @@ def _global_registrations() -> dict[str, set[str]]:
     return out
 
 
-def test_role_schemas_are_registered_subsets_and_global_stays_35():
+def test_role_schemas_are_registered_subsets_and_global_count_is_pinned():
     global_by_objective = _global_registrations()
-    assert len(T.tool_names()) == 35
+    assert len(T.tool_names()) == 36      # 35 → 36：2026-12-24 新增 entry_probe
     assert set(T.tool_names()) == set.union(*global_by_objective.values())
 
     for role in ("lead", "recon", "web-exploit", "reverse", "protocol-model", "research", "other"):

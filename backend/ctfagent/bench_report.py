@@ -44,18 +44,6 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# 缺件在工具输出里的痕迹（与 env_integrity 的判定同源，这里只要一个粗信号）
-_MISSING_MARKERS = (
-    "command not found",
-    "未找到命令",
-    "no such file or directory",
-    "cannot execute binary file",
-    "error while loading shared libraries",
-    "module not found",
-    "no module named",
-)
-
-
 def _loads(raw) -> dict:
     if isinstance(raw, dict):
         return raw
@@ -206,6 +194,46 @@ def _runs_of(conn: sqlite3.Connection, pid: str) -> dict:
     return {"wall_sec": wall, "rounds": len(rows)}
 
 
+def _rotation_summary(conn: sqlite3.Connection, pids: list[str]) -> dict:
+    """这棵树的轮换次数与冷启动税（口径见 rotation_census）。
+
+    放在复盘表里只为一个理由：轮换是**唯一一个"我们自己造成的慢"**——
+    它在其它读数里看不出来（调用数正常、token 看着也不多），只表现为"每次重开都要
+    重新发一遍 19–27KB 系统提示"。数字放在这里，人才会去点 rotation_census 看明细。
+    """
+    if not pids:
+        return {"rotations": 0, "cold_extra_total": 0}
+    from .rotation_census import census
+
+    marks = ",".join("?" for _ in pids)
+    rows = conn.execute(
+        f"SELECT project_id, ts, type, payload FROM events "
+        f"WHERE project_id IN ({marks}) AND type IN ('usage','session_rotation') "
+        f"ORDER BY ts, id",
+        tuple(pids),
+    ).fetchall()
+    data = census(rows)
+    return {
+        "rotations": int(data.get("rotations") or 0),
+        "cold_extra_total": int(data.get("cold_extra_total") or 0),
+    }
+
+
+def _missing_tool_report(conn: sqlite3.Connection, pids: list[str]) -> dict:
+    """整棵树的缺件账本（哪些题被环境绊住、补哪件最划算）。"""
+    if not pids:
+        return {}
+    from .missing_tools import scan
+
+    marks = ",".join("?" for _ in pids)
+    rows = conn.execute(
+        f"SELECT project_id, ts, type, payload FROM events "
+        f"WHERE project_id IN ({marks}) AND type='tool_result' ORDER BY ts, id",
+        tuple(pids),
+    ).fetchall()
+    return scan(rows)
+
+
 def _display_status(bm: dict) -> str:
     """已通关的题按关闭算（平台不会替我们收容器，见 platform_stability）。"""
     from .platform_stability import display_container_status
@@ -233,18 +261,21 @@ def _flags_of(conn: sqlite3.Connection, pid: str) -> dict:
 
 
 def _missing_hits(conn: sqlite3.Connection, pid: str) -> int:
-    """工具输出里出现缺件痕迹的次数（粗信号，只用来标记"这题可能被环境拖累"）。"""
-    hits = 0
+    """工具输出里出现缺件信号的次数（口径见 missing_tools）。
+
+    2026-12-24 换掉了原来的粗信号（`_MISSING_MARKERS` 直接在整段 payload 里找子串）。
+    粗信号的假阳性太多 —— 404 页面正文一个 `Not Found`、日志里一句"no such file"
+    都能记上一笔，于是"缺件拖累"这个标记最后没人信。现在只认高精度信号，且只数
+    `tool_result`（模型复述报错不算又绊了一次）。
+    """
+    from .missing_tools import scan
+
     rows = conn.execute(
-        "SELECT payload FROM events WHERE project_id=? AND type IN ('tool_result','tool','log')",
+        "SELECT project_id, ts, type, payload FROM events "
+        "WHERE project_id=? AND type='tool_result' ORDER BY ts, id",
         (pid,),
     ).fetchall()
-    for (raw,) in rows:
-        text = raw if isinstance(raw, str) else str(raw or "")
-        low = text.lower()
-        if any(m in low for m in _MISSING_MARKERS):
-            hits += 1
-    return hits
+    return int(scan(rows).get("signals") or 0)
 
 
 def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
@@ -316,6 +347,10 @@ def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
         agg["calls_per_flag"] = (
             round(agg["calls"] / agg["flags_correct"], 1) if agg["flags_correct"] else 0.0
         )
+        agg["missing_tools"] = _missing_tool_report(conn, [q.project_id for q in questions])
+        rot = _rotation_summary(conn, [q.project_id for q in questions])
+        agg["rotations"] = rot["rotations"]
+        agg["rotation_cold_tokens"] = rot["cold_extra_total"]
         _cache_total = agg["input_tokens"] + agg["cache_read"]
         agg["cache_hit_ratio"] = round(agg["cache_read"] / _cache_total, 3) if _cache_total else 0.0
         return {
@@ -388,9 +423,22 @@ def render(data: dict) -> str:
         f"{agg.get('calls_per_flag', 0):.0f} 次调用/旗，"
         f"缓存命中 {agg.get('cache_hit_ratio', 0) * 100:.0f}%。",
         "",
+        *([f"**轮换**：{agg['rotations']} 次会话重开，冷启动多付 "
+           f"{agg.get('rotation_cold_tokens', 0):,} 输入 tok"
+           f"（明细：`python3 -m backend.ctfagent.rotation_census --db <db> --project <pid>`）"]
+          if agg.get("rotations") else []),
+        "",
+        *([_missing_section(agg["missing_tools"])] if (agg.get("missing_tools") or {}).get("signals") else []),
         f"**结论**：{verdict(agg)}",
     ]
     return "\n".join(lines)
+
+
+def _missing_section(data: dict) -> str:
+    """缺件那一节：掉进复盘表里，是为了让"环境账"和"能力账"不再混着读。"""
+    from .missing_tools import render as render_missing
+
+    return render_missing(data) + "\n"
 
 
 def latest_parent(db_path: str | Path) -> str | None:

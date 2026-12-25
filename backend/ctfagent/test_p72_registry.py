@@ -54,9 +54,14 @@ def _built(objective: str) -> dict[str, object]:
 
 
 def test_tool_names_count_and_key_tools():
-    """无 objective 时清单共 35 条，且包含 P69/P67/P75 新增的工具。"""
+    """无 objective 时清单共 36 条，且包含 P69/P67/P75 新增的工具。
+
+    2026-12-24：35 → 36，新增 `entry_probe`（开局四连合并成一次调用）。
+    这个数字是**故意钉住**的：工具清单每加一条，每次调用的 schema 都要多背上百 token，
+    所以加工具必须是决定，不是顺手。
+    """
     names = tool_names()
-    assert len(names) == 35, names
+    assert len(names) == 36, names
     assert len(set(names)) == len(names), "工具名不得重复"
     for name in KEY_TOOLS:
         assert name in names, f"{name} 不在 tool_names() 里"

@@ -90,7 +90,9 @@ def test_compact_off_keeps_everything(monkeypatch):
     monkeypatch.setattr(settings, "lead_tool_compact", False, raising=False)
     names = _names("lead")
     assert "payload_probe" in names and "lan_sweep" in names
-    assert len(names) == 33, f"默认行为变了：{len(names)}"
+    # 33 → 34：2026-12-24 新增 entry_probe（开局四连合一）。这个数故意钉住：
+    # 每多一条工具，每次调用都要多背 schema token，加工具必须是决定而不是顺手。
+    assert len(names) == 34, f"默认行为变了：{len(names)}"
 
 
 def test_compact_on_trims_only_lead(monkeypatch):

@@ -418,6 +418,25 @@ def _check_db(check: _Check, db_path: pathlib.Path, sub_id: str, flag: str) -> N
         ).fetchone()[0]
         # 只要 1 条也算数：代码会把工具输出里扫到的旗直接提交，本轮可能就打一发
         check.add("工具调用有回执（tool_result）", tools >= 1, f"{tools} 条")
+
+        # 开局探针：剧本第一步就是它，没跑起来说明新工具在真实链路里没接上
+        # （注册 → 派发 → 守卫 → 解析 → 进证据）。单测只能证明函数对，证明不了这条。
+        probe = conn.execute(
+            "SELECT payload FROM events WHERE project_id=? AND type='tool_result' "
+            "AND json_extract(payload,'$.tool')='entry_probe' LIMIT 1", (sub_id,)
+        ).fetchone()
+        # 回执字段是 stdout_preview（http_request 那条走 body）—— 两个都认，别把字段名
+        # 写死成一种，否则工具明明跑过了核对项还在报"没跑过"。
+        body = ""
+        if probe:
+            try:
+                raw = json.loads(probe[0] or "{}")
+            except json.JSONDecodeError:
+                raw = {}
+            body = str(raw.get("stdout_preview") or raw.get("body") or "")
+        check.add("开局探针 entry_probe 真跑过且吐了摘要",
+                  "入口探针" in body and "次工具调用" in body,
+                  (body.splitlines() or ["<没有 entry_probe 回执>"])[0][:100])
     finally:
         conn.close()
 

@@ -64,11 +64,11 @@ def _built_names(role: str, objective: str = "getshell") -> set[str]:
     return {t._ctfagent_name for t in build_ctfagent_tools(_ctx(objective), role=role)}
 
 
-def test_tool_names_still_35_after_note_asset_removed():
+def test_tool_names_count_after_note_asset_removed():
     import backend.ctfagent.agents.tools as tools_mod
 
     names = tool_names()
-    assert len(names) == 35, names
+    assert len(names) == 36, names      # 35 → 36：2026-12-24 新增 entry_probe
     assert len(set(names)) == len(names), "工具名不得重复"
     assert "note_asset" not in names
     # 死定义已被整段删除（不是只在名单里隐藏）

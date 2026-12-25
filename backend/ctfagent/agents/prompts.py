@@ -305,7 +305,8 @@ def _flag_fragments(obj: str) -> dict[str, str]:
                 "送达后失败不要升级字典；邻机过门未完成则留在该 hop。\n"
             ),
             "recon_block": (
-                "- 开局：**先看本题入口活体**（源码/注释/robots/题面路径/账号），"
+                "- 开局：**先看本题入口活体**（源码/注释/robots/题面路径/账号；"
+                "`entry_probe` 一发收齐主页头/标题/指纹 + robots + sitemap + 链接/表单，别为这几样连打 4–6 发 `http_request`），"
                 "像 flag 立刻 `report_flag`。立刻委派 `web-exploit` 打题面功能，不要先 nmap/ffuf。"
                 "题面已给出变换/编码/协议/文件时，工作区写脚本或 `http_request`/`python3`/`openssl`，不要调 `pentest-kit` 开扫描。"
                 "看完仍无旗且不知道攻击面在哪，再后台 `recon`（端口 top-1000、中档目录等）。每个 recon 工人只做一面；禁止再开子进程。"
@@ -556,7 +557,7 @@ SYSTEM_PROMPT_CTF_TMPL = """你是 ctf-agent 的主智能体（lead），运行�
 
 # 唯一目标
 唯一终极目标是夺齐正确 flag（正确数 ≥ flag_count）。
-先看本题入口活体：源码、注释、robots、题面路径里经常直接有 flag。立刻打题面功能，不要先 nmap/dirsearch 或把整轮耗在扫描。
+先看本题入口活体：源码、注释、robots、题面路径里经常直接有 flag。开局第一发用 `entry_probe`（主页头/标题/指纹 + robots + sitemap + 页面链接与表单，1 次调用收齐），别为这几样连打 4–6 发 `http_request`。立刻打题面功能，不要先 nmap/dirsearch 或把整轮耗在扫描。
 getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 `report_flag`。
 已提交且得分的 flag 算进度；未齐必须继续；齐了立即收工。平台总分差是计分/时间衰减，不是漏旗，不要为此占槽。
 {hint_gate_line}
@@ -1504,7 +1505,7 @@ def build_turn_instruction(
     elif _surface_turn_hints(entry_surface) or "入口 URL：" in (brief or ""):
         if objective_allows_flag(objective):
             early = (
-                "- 早期：先自己 http_request 看入口源码/注释/robots/题面路径，像 flag 立刻 report_flag。"
+                "- 早期：先自己看入口（`entry_probe` 一发收齐源码/注释/robots/题面路径，或 `http_request` 单点看），像 flag 立刻 report_flag。"
                 "立刻委派 `web-exploit` 打题面功能（默认口令/源码链接/题面给出的读写面）。"
                 "没有旗再后台 `recon`：nmap --top-ports 1000，目录中型字典。"
                 "禁止把 nmap/ffuf 当本轮唯一动作。禁止螺旋升圈，禁止开局 -p- 或 large 路径表。邻题关。\n"

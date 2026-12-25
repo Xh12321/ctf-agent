@@ -246,3 +246,65 @@ def test_calls_per_flag_and_cache_hit_are_reported(tmp_path):
     # pace-18 是最贵的一题（318 次调用拿 3 面旗）
     row = next(line for line in table.splitlines() if "pace-18" in line)
     assert "| 318 | 106 |" in row
+
+
+def test_rotation_line_appears_when_sessions_were_reopened(tmp_path):
+    """轮换是"我们自己造成的慢"，且只在复盘表里看不出来（调用/token 都正常）。
+
+    所以复盘表必须主动报一行：轮换几次、冷启动多付多少输入 tok。
+    """
+    path = _db(tmp_path)
+    conn = sqlite3.connect(path)
+    pid = "p_pace-01"
+    for i in range(3):
+        conn.execute(
+            "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+            (pid, f"{pid}-r0", T0 + i, "usage",
+             json.dumps({"role": "lead", "input": 200, "cache_read": 5000, "output": 10})),
+        )
+    conn.execute(
+        "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+        (pid, f"{pid}-r0", T0 + 3, "session_rotation",
+         json.dumps({"role": "lead", "reason": "token_budget", "handoff_chars": 800})),
+    )
+    for i in range(3):
+        conn.execute(
+            "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+            (pid, f"{pid}-r0", T0 + 4 + i, "usage",
+             json.dumps({"role": "lead", "input": 6000, "cache_read": 0, "output": 10})),
+        )
+    conn.commit()
+    conn.close()
+
+    data = BR.collect(path, "parent")
+    assert data["aggregate"]["rotations"] == 1
+    assert data["aggregate"]["rotation_cold_tokens"] == 6000 - 200
+    assert "**轮换**：1 次会话重开" in BR.render(data)
+
+
+def test_no_rotation_no_line(tmp_path):
+    assert "**轮换**" not in BR.render(BR.collect(_db(tmp_path), "parent"))
+
+
+def test_missing_tool_section_and_precise_hits(tmp_path):
+    """粗信号换精信号：404 页面的 `Not Found` 不该再被算成缺件。"""
+    path = _db(tmp_path)
+    conn = sqlite3.connect(path)
+    pid = "p_pace-01"
+    body_404 = json.dumps({"tool": "http_request", "body": "<title>404 Not Found</title>"})
+    body_miss = json.dumps({"tool": "run", "body": "bash: nmap: command not found"})
+    for i, body in enumerate([body_404, body_miss, body_miss]):
+        conn.execute(
+            "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+            (pid, f"{pid}-r0", T0 + i, "tool_result", body),
+        )
+    conn.commit()
+    conn.close()
+
+    data = BR.collect(path, "parent")
+    q = next(x for x in data["questions"] if x["code"] == "pace-01")
+    assert q["missing_hits"] == 2                     # 只有两次真缺件
+    assert "缺件拖累" in BR.render(data)
+    text = BR.render(data)
+    assert "## 缺件拖累（环境账，不是能力账）" in text
+    assert "`nmap`" in text

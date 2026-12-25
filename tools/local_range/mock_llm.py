@@ -8,7 +8,8 @@
 
 | 第几轮 | 回什么 |
 |---|---|
-| 还没工具结果 | 调 `http_request` 打本地靶场的登录口（SQL 注入那一发） |
+| 还没工具结果 | 调 `entry_probe` 探入口（主页/robots/sitemap/链接表单，1 次调用） |
+| 有一次工具结果 | 调 `http_request` 打本地靶场的登录口（SQL 注入那一发） |
 | 有一次工具结果 | 从结果里抠出 flag，调 `report_flag` 交上去 |
 | 之后 | 一句收尾，不再调工具 |
 
@@ -34,7 +35,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEFAULT_SCRIPT = [
     # (说明, 工具名, 参数模板) —— {target} / {flag} 会被替换
-    {"note": "先打登录口（把注入塞进 query，免得被工具重新编码）", "tool": "http_request",
+    # 开局第一发走 entry_probe：一次拿齐主页头/标题/指纹 + robots + sitemap + 链接表单。
+    # 剧本里放它，是为了让 e2e 真的**走一遍新工具**（注册→派发→解析→进证据），
+    # 而不只是单测里调函数。
+    {"note": "开局探针：一次收齐入口静态线索", "tool": "entry_probe",
+     "args": {"url": "{target}"}},
+    {"note": "打登录口（把注入塞进 query，免得被工具重新编码）", "tool": "http_request",
      "args": {"url": "{target}/login?username=admin'--+-&password=x", "method": "GET"}},
     {"note": "把工具输出里读到的旗交上去", "tool": "report_flag",
      "args": {"flag": "{flag}", "evidence": "登录口 SQL 注入后响应体里的 flag"}},
