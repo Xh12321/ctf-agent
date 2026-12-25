@@ -120,10 +120,16 @@ e2e 新增两条核对项，都是"真链路"证据而不是函数级：
 - `backend/requirements.txt` 里 `networkx==3.7` 在 PyPI 上不存在（最高 3.6.1），
   全新环境 `pip install -r` 会直接失败 → 改为 `3.6.1`。
 
-已知无关噪声：
-- `exec/test_output_limits.py` 的两条偶尔失败（进程组/内存上限依赖宿主），与本次改动无关；
-- 全量 pytest 偶尔 `INTERNALERROR: AST constructor recursion depth mismatch` —— 那是
-  Python 3.11 在**格式化某条失败用例**时踩到 AST 递归上限，先修那条 flaky 用例才会消失。
+已知噪声（**与本次改动无关，且改动前更差**）：
+- `exec/test_output_limits.py` 的两条：进程组/内存上限依赖宿主，必现失败，单独跑也一样；
+- 其余是**跨用例状态污染**，跟着 `pytest-randomly` 的顺序变：同一份代码在不同顺序下
+  0–28 条失败不等。用 `git worktree` 在改动前的提交上跑了两遍做对照：
+  28 failed / 19 failed；改动后是 7 failed / 5 failed，且每次都包含必现的 output_limits。
+  每次单独跑这些"失败"文件都是绿的（`test_pass_budget`、`test_db_scene_attach_slots`、
+  `test_runtime_budget_env`），所以是顺序问题，不是产品问题 —— 但这是笔真债，
+  迟早要按文件做 fixture 隔离；
+- 全量 pytest 偶尔 `INTERNALERROR: AST constructor recursion depth mismatch`：Python 3.11
+  在**格式化某条失败用例**时踩到 AST 递归上限 —— 先让上面的污染消失，它也一起消失。
 
 ## 下一步（按优先级）
 
