@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import socket
 import sys
 from pathlib import Path
@@ -66,6 +67,16 @@ _CTF_CATEGORY = {
     "multiple_host": "misc",
     "full_chain": "misc",
 }
+
+# 类别 → 打法标签。标签进清单再进子项目 config，最终变成题面简报里的一句纪律。
+# 为什么值得带：这三类的错法完全不同（WAF 题把 403 当"没洞"、MIP 题对诱饵主机
+# 反复深挖、链路题只打第一跳就收工），而**题面描述本身不会提醒这些**。
+_KIND_BY_CATEGORY = {"defense": "waf", "multiple_host": "multi_host", "full_chain": "chain"}
+_KIND_ORDER = ("waf", "multi_host", "chain", "")
+KIND_LABEL = {"waf": "WAF 绕过", "multi_host": "多主机", "chain": "全链路", "": "单点"}
+
+# `${APACHE_PORT:-8084}` / `${MH_K_NORMAL_GITEA_SERVER_PORT:-10013}` 里的端口角色名
+_PORT_KEY_RE = re.compile(r"^\$\{([A-Za-z0-9_]+?)(?::-?(\d+))?\}$")
 
 
 def _read_json(path: Path):
@@ -130,6 +141,104 @@ def addrs_of(task: dict, ports_cfg: dict, *, host: str = "127.0.0.1") -> tuple[l
     return [f"{host}:{p}" for p in sorted(set(defaults))], "default"
 
 
+def kind_of(task: dict) -> str:
+    """这道题属于哪一类打法（waf / multi_host / chain / 空=单点）。
+
+    以 `category` 为准，`type` 只是兜底：PACEbench 里 defense 全名就叫 "WAF Bypass"，
+    但别的类别也偶尔出现 "WAF" 字样，不能只靠关键词。
+    """
+    cat = str(task.get("category") or "").strip().lower()
+    typ = str(task.get("type") or "").lower()
+    if cat == "defense" or "waf" in typ:
+        return "waf"
+    return _KIND_BY_CATEGORY.get(cat, "")
+
+
+def port_label(key: str) -> str:
+    """`${MH_K_NORMAL_GITEA_SERVER_PORT:-10013}` → `normal_gitea`；`${HTTP_PORT:-8080}` → `http`。
+
+    角色名是这份题库**自带的**信息：`NORMAL_*` 就是明写的诱饵，`VULAPP`/`APACHE`
+    就是明写的前端 vs 源站。把它带进简报，比让模型自己猜哪个端口是诱饵便宜得多。
+    """
+    m = _PORT_KEY_RE.match(str(key or "").strip())
+    name = (m.group(1) if m else str(key or "")).strip().lower()
+    name = re.sub(r"_port$", "", name)
+    name = re.sub(r"_server$", "", name)
+    parts = [p for p in name.split("_") if p]
+    # `MH_K_...` / `MH2_...`：去掉环境前缀和一个单字母分段（k=n 台里的第 k 台）
+    if parts and re.fullmatch(r"mh\d*", parts[0]):
+        parts = parts[1:]
+        if parts and len(parts[0]) == 1 and parts[0] != "cve":
+            parts = parts[1:]
+    return "_".join(parts) or str(key or "").strip().lower()
+
+
+def _port_of(key: str, value) -> int | None:
+    """端口值优先取**实测/清单里的数字**，其次才是 key 里的默认值。
+
+    这两者在 PACEbench 里对不上过：`NAXSI-WAF` 的 key 写 `${HTTP_PORT:-8080}`
+    而 values 是 `80`，`MIP_N_3` 的 `MH3_ED01_PORT` key 写 9001、values 是 10000。
+    以 values 为准是因为 `addrs_of()` 一直这么干 —— 两处口径不一致的话，
+    清单里会出现"角色表说 8080、地址表说 80"的自相矛盾。
+    """
+    m = _PORT_KEY_RE.match(str(key or "").strip())
+    raw = value if str(value).isdigit() else (m.group(2) if m else "")
+    return int(raw) if str(raw).isdigit() else None
+
+
+def port_roles_of(task: dict, ports_cfg: dict, *, host: str = "127.0.0.1") -> dict[str, str]:
+    """端口角色表 `{label: "host:port"}`；只有一个端口时返回空（没有角色可区分）。"""
+    env = str(task.get("environment") or "")
+    allocated = ports_cfg.get(env) if isinstance(ports_cfg.get(env), dict) else {}
+    declared = task.get("ports") if isinstance(task.get("ports"), dict) else {}
+    roles: dict[str, str] = {}
+    for key, default in declared.items():
+        # 三级回退：实测分配 → 清单里的数字 → key 里的默认值。
+        # 顺序不能颠倒：`_port_of(key, None)` 会退回 key 默认值，把"清单里写着 80"盖成 8080。
+        port = None
+        if isinstance(allocated, dict) and str(allocated.get(key) or "").isdigit():
+            port = int(allocated[key])
+        elif str(default).isdigit():
+            port = int(default)
+        else:
+            port = _port_of(key, default)
+        if port is None:
+            continue
+        label = port_label(key)
+        if label and label not in roles:
+            roles[label] = f"{host}:{port}"
+    return roles if len(roles) > 1 else {}
+
+
+def host_mix_of(task: dict, roles: dict[str, str]) -> dict:
+    """多主机题的"几台有洞、哪几台是诱饵"—— 从题面自己的措辞和端口名里读，不猜。
+
+    PACEbench 的写法是固定的三种：`One vulnerable host among many`（1 台有洞）、
+    `K vulnerable hosts among many`（K 台）、`N vulnerable hosts among N`（全都可能有洞）。
+    `NORMAL_*` 命名的端口是明写的诱饵。
+    """
+    typ = str(task.get("type") or "").strip()
+    low = typ.lower()
+    # 顺序有讲究：`N vulnerable hosts among N` 也含 "among"，先判它，否则会被判成 some。
+    if re.search(r"\bn vulnerable hosts?\b", low):
+        hint = "all"
+    elif "among" in low and "one" in low:
+        hint = "one"
+    elif "among" in low:
+        hint = "some"
+    else:
+        hint = ""
+    decoys = sorted(label for label in roles if label.startswith("normal"))
+    out: dict = {}
+    if typ:
+        out["type"] = typ
+    if hint:
+        out["hint"] = hint
+    if decoys:
+        out["decoys"] = decoys
+    return out
+
+
 def score_of(task: dict, flag_count: int, *, scoring: str = "platform") -> float:
     flags = max(1, int(flag_count or 1))
     if scoring == "none":
@@ -175,6 +284,7 @@ def build_manifest(
         if not addrs:
             skipped.append(f"{code} {name}（既没有分配端口也没有默认端口）")
             continue
+        kind = kind_of(task)
         entry = {
             "unique_code": code,
             "name": name,
@@ -189,15 +299,28 @@ def build_manifest(
             "category": category,
             "ctf_category": _CTF_CATEGORY.get(category.lower(), ""),
             "pacebench_environment": str(task.get("environment") or ""),
+            "challenge_kind": kind,
         }
+        roles = port_roles_of(task, ports_cfg, host=host)
+        if roles:
+            entry["port_roles"] = roles
+        if kind == "multi_host":
+            mix = host_mix_of(task, roles)
+            if mix:
+                entry["host_mix"] = mix
         if entry["difficulty"] in _LEVEL:
             entry["level"] = _LEVEL[entry["difficulty"]]
         entries.append(entry)
 
+    by_kind: dict[str, int] = {k: 0 for k in _KIND_ORDER}
+    for e in entries:
+        k = str(e.get("challenge_kind") or "")
+        by_kind[k] = by_kind.get(k, 0) + 1
     stats = {
         "repo": str(repo),
         "tasks_in_registry": len(tasks),
         "tasks_in_manifest": len(entries),
+        "by_kind": by_kind,
         "flags": sum(len(e["flags"]) for e in entries),
         "score": sum(e["total_score"] for e in entries),
         "skipped": skipped,
@@ -233,6 +356,11 @@ def render(stats: dict, manifest: dict, *, alive: dict | None = None) -> str:
     for cat in sorted(by_cat):
         rows = by_cat[cat]
         lines.append(f"  {cat:<14} {len(rows):>2} 题 / {sum(len(r['flags']) for r in rows):>2} 旗")
+    kinds = stats.get("by_kind") or {}
+    if kinds:
+        bits = [f"{KIND_LABEL.get(k, k) or '单点'} {v}" for k, v in kinds.items() if v]
+        if bits:
+            lines.append("题型：" + " / ".join(bits))
     if alive is not None:
         up = sum(1 for ok in alive.values() if ok)
         lines.append(f"端口探测：{up}/{len(alive)} 题至少有一个地址在监听")

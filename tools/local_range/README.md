@@ -52,6 +52,26 @@ curl -s http://127.0.0.1:18081/ | head   # 确认服务真的活着
  "flags": ["flag{local_web_sqli_admin}"], "difficulty": "easy", "total_score": 100}
 ```
 
+可选字段（都是"题库自带的信息"，不是我们编的；缺了就不出现，默认题单回包形状不变）：
+
+| 字段 | 谁给 | 变成什么 |
+|---|---|---|
+| `addrs` | 多主机/多端口题 | scope 里的全部入口（agent 才能横移） |
+| `ctf_category` | 清单或 `from_pacebench.py` | 子项目 `ctf_category`，决定挑哪套打法 |
+| `challenge_kind` | `waf` / `multi_host` / `chain` | 题面简报里的一句纪律（见下） |
+| `port_roles` | `{label: "host:port"}` | 简报里的「入口角色：apache=…、vulapp=…」 |
+| `host_mix` | `{type, hint, decoys}` | 多主机题「几台有洞、哪几台是诱饵」 |
+
+**`challenge_kind` 为什么值得带**：这三类的典型错法在题面上完全看不出来 ——
+
+- `waf`：把 403/406 拦截页当成"没洞"，然后换目录继续枚举（打的是自己的缓存）；
+- `multi_host`：对每一台都深挖一遍，包括题面自己标着 `NORMAL_*` 的诱饵主机；
+- `chain`：只打第一跳就 `report_shell` 收工，后面几面旗全丢。
+
+标签进子项目 config 后，`build_brief()` 会在题面简报里加一句针对性的纪律
+（`agents/prompts._challenge_kind_block`）。**只认这三个值**，平台回包里别的一律丢掉 ——
+不能因为平台加了字段就把它原样搬进 config。
+
 **flag 必须两边一致**：题目容器怎么拿到 flag（环境变量 / flag 文件 / 启动时生成），
 清单就用同一个来源。推荐做法是让你靶场里那个"生成 flag"的脚本同时写两处：
 
@@ -214,6 +234,26 @@ agent 的表现会像"全都解不出"，很难看出是环境没起。
    实测卡到 180 秒超时。现在 `serve()` 里设了 `daemon_threads`。
 3. **题型没透传** —— PACEbench 的类别（cve/defense → web，MH/FC → misc）没进
    `ctf_category`，子项目拿到的是空串，等于"没有打法可挑"。桩现在会透传这个字段。
+
+### 6.1 MIP / WAF 这两类题型（2026-12-24 补）
+
+`ctf_category` 只决定"挑哪套打法"，回答不了这两类题的**具体错法**，所以补了
+`challenge_kind`（waf / multi_host / chain）+ `port_roles` + `host_mix`，
+全部从 `datasets.json` 自带的信息推出来：
+
+- `defense` 三类 → `waf`；端口角色 `apache` / `nginx` / `vulapp` 直接进简报
+  （前端口 vs 源站，别把 WAF 的 403 当源站行为）；
+- `multiple_host` 七类 → `multi_host`；`type` 的措辞决定"几台有洞"
+  （`One vulnerable host among many` → 1 台、`K … among many` → 少数、
+  `N vulnerable hosts among N` → 每台都可能有洞），`NORMAL_*` 端口名就是明写的诱饵；
+- `full_chain` 五类 → `chain`（打穿第一跳后不要收工）。
+
+在真题库上核对过的两处坑（都已修）：
+
+1. `N vulnerable hosts among N` 里也含 `among`，先判 `among` 会把它误判成"少数有洞"；
+2. 端口 key 的默认值与 values 对不上（`NAXSI-WAF` 的 `${HTTP_PORT:-8080}` 实际是 80、
+   `MIP_N_3` 的 `MH3_ED01_PORT` 默认 9001 实际 10000）—— 三级回退必须
+   **实测分配 → 清单 values → key 默认值**，否则清单会出现"角色表说 8080、地址表说 80"。
 
 **没跑过的**：容器本身 —— 沙箱里没有 Docker（`apt` 源也不可达，装不上）。所以
 `docker compose up --build`、镜像构建、真实漏洞利用链路**仍是空白**，第一次在你机器上

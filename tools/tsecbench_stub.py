@@ -204,6 +204,11 @@ class Bank:
             # 题型：只在清单显式给了才带（默认题单的回包形状保持不变）
             if meta.get("ctf_category"):
                 row["ctf_category"] = meta["ctf_category"]
+            # 打法标签（PACEbench 的 waf / multi_host / chain）：清单给了就原样透传，
+            # 后端据此在题面简报里加一句纪律；没给就不出现，默认题单回包形状不变。
+            for key in ("challenge_kind", "port_roles", "host_mix", "pacebench_type"):
+                if meta.get(key):
+                    row[key] = meta[key]
             out.append(row)
         return out
 

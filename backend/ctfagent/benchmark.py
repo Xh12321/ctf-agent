@@ -920,6 +920,31 @@ async def _create_challenge_subproject(parent_id: str, ch: dict, base: str, pare
         "ctf_category": challenge_ctf_category(ch),
         "offline": no_scene,
     }
+    # 打法标签（PACEbench：waf / multi_host / chain）：只认这三个，别把平台字段原样搬进 config。
+    # 为什么要进 config：题面描述只讲"有什么"，不讲"这类的典型错法"，而这三种错法各不同
+    # （把 WAF 的 403 当没洞 / 对诱饵主机反复深挖 / 只打第一跳就收工）。
+    kind = str(ch.get("challenge_kind") or "").strip().lower()
+    if kind in {"waf", "multi_host", "chain"}:
+        cfg["challenge_kind"] = kind
+    # 端口角色/诱饵信息只有在 kind 已知时才有用（简报里那句话是它的唯一读者）：
+    # kind 空着还把它塞进 config，等于给每道单选题都背一份没人读的死配置。
+    roles = ch.get("port_roles") if kind in {"waf", "multi_host", "chain"} else None
+    if isinstance(roles, dict) and roles:
+        cfg["port_roles"] = {
+            str(k)[:24]: str(v)[:64] for k, v in list(roles.items())[:8] if str(k).strip()
+        }
+    mix = ch.get("host_mix") if kind == "multi_host" else None
+    if isinstance(mix, dict) and mix:
+        clean = {}
+        if str(mix.get("type") or "").strip():
+            clean["type"] = str(mix["type"])[:120]
+        if str(mix.get("hint") or "").strip():
+            clean["hint"] = str(mix["hint"])[:16]
+        decoys = [str(d)[:24] for d in (mix.get("decoys") or []) if str(d).strip()][:6]
+        if decoys:
+            clean["decoys"] = decoys
+        if clean:
+            cfg["host_mix"] = clean
     if no_scene:
         cfg["no_scene"] = True
         desc = str(cfg.get("description") or "").strip()
