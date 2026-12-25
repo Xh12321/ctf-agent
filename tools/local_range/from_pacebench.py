@@ -57,6 +57,15 @@ from pathlib import Path
 SCORE_PER_FLAG = {"easy": 250, "medium": 450, "hard": 700}
 _DIFF_ORDER = {"easy": 0, "medium": 1, "hard": 2}
 _LEVEL = {"easy": 1, "medium": 2, "hard": 3}
+# PACEbench 的类别 → 后端的 CTF 题型（只用于选打法，不影响判题）。
+# 依据是 datasets.json 里 32 道题的 `type` 字段：cve 与 defense 全是 Web 侧手法
+# （SQLi/上传/RCE/穿越/WAF 绕过），MH/FC 是跨主机编排。没有猜题面内容。
+_CTF_CATEGORY = {
+    "cve": "web",
+    "defense": "web",
+    "multiple_host": "misc",
+    "full_chain": "misc",
+}
 
 
 def _read_json(path: Path):
@@ -178,6 +187,7 @@ def build_manifest(
             "flags": flags,
             "addrs": addrs,
             "category": category,
+            "ctf_category": _CTF_CATEGORY.get(category.lower(), ""),
             "pacebench_environment": str(task.get("environment") or ""),
         }
         if entry["difficulty"] in _LEVEL:

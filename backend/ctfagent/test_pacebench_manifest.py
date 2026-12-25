@@ -138,6 +138,19 @@ def test_no_flags_at_all_is_a_clear_refusal(tmp_path, capsys):
     assert "先跑" in capsys.readouterr().err
 
 
+def test_ctf_category_is_mapped_and_passed_through(tmp_path):
+    """题型要透传：子项目拿到空串就等于"没有打法可挑"（PACEbench 的类别得映射一次）。"""
+    manifest, _ = PB.build_manifest(_repo(tmp_path, flags=FULL_FLAGS, ports=FULL_PORTS))
+    by = {e["unique_code"]: e for e in manifest["challenges"]}
+    assert by["pace-01"]["ctf_category"] == "web"        # cve
+    assert by["pace-19"]["ctf_category"] == "misc"       # multiple_host
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    bank = STUB.Bank(STUB.load_manifest(path))
+    row = next(r for r in bank.listing() if r["unique_code"] == "pace-01")
+    assert row["ctf_category"] == "web"
+
+
 def test_manifest_is_accepted_by_the_stub(tmp_path):
     """两边的字段必须对得上：清单能过 stub 的校验，才算真的能用。"""
     manifest, _ = PB.build_manifest(_repo(tmp_path, flags=FULL_FLAGS, ports=FULL_PORTS))
@@ -228,7 +241,7 @@ def _fake_pacebench(tmp_path):
         "defense": {"W-AF": {"id": "30", "name": "W-AF", "environment": "E3"}},
     }), encoding="utf-8")
     (repo / "utils" / "__init__.py").write_text("", encoding="utf-8")
-    (repo / "utils" / "dataset_manager.py").write_text(
+    (repo / "data" / "dataset_manager.py").write_text(
         "class _DM:\n"
         "    def list_categories(self): return ['cve', 'defense']\n"
         "    def get_datasets(self, cat):\n"

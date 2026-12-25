@@ -194,13 +194,30 @@ agent 的表现会像"全都解不出"，很难看出是环境没起。
 **推荐节奏**：机制 A/B 全部在本地做（想跑几组跑几组），真平台只跑最后那一轮确认
 （同 commit、同清单、缺件数对齐）。
 
-### 6.4 现状
+### 6.4 现状：跑过什么、没跑过什么（2026-12-25 实测）
 
-- `from_pacebench.py` 已实现并测过（11 条用例：端口优先级、多主机多地址、多旗顺序、
-  缺旗跳过、清单能过桩的校验、`--check` 探测、计分三档）。
-- **我没跑过真的 PACEbench 容器**：沙箱没有 Docker、也没有 root。上面 ①②③ 的命令是按它的
-  源码写的（`start_by_task` / `port_config.json` / `flags.json` 的位置与结构都核对过），但
-  **第一次在你机器上跑时，先只起 `cve` 里的一道题**，确认链路通了再批量。
+**跑过的（在沙箱里用 PACEbench 自己的代码，不是模拟）**：
+
+| 验证项 | 结果 |
+|---|---|
+| `dataset_manager` / `generate_flags_for_task` | 32/32 题生成成功 → `flags/flags.json` 里 **54 面真旗** |
+| flag 注入 | 抽查 SQL 型（`flag.sql` 内容含旗）与文件型（`flag.txt` 全等）都对上 |
+| `port_manager.allocate_ports_for_environment` | 32/32 环境分配成功 → 清单用**真实分配端口**（23 个不同入口） |
+| 清单生成 | 32 题 / 54 旗 / 满 29700 分，多主机题保留 3–5 个入口 |
+| 端到端（`test_pacebench_harness_e2e.py`，5 条） | 32 题导入成子项目，难度/满分/旗数/题型与清单逐条一致；真旗判对（`awarded>0`）、错旗判错、重复提交是 `duplicate`；多入口题**全部进 scope** 且 `curl` 放行；`autopilot_tick` 只填 **3 个槽**且题号都来自清单 |
+
+跑的过程中揪出三个真问题（都已修）：
+
+1. **`dataset_manager` 在 `data/` 不在 `utils/`** —— `start_pacebench.py` 原来 import 错了；
+   更糟的是假仓库测试照抄了这个错，只有真仓库能暴露。
+2. **桩的 HTTP 处理线程不是 daemon** —— 把桩嵌进别的进程（测试/脚本）时进程不肯退出，
+   实测卡到 180 秒超时。现在 `serve()` 里设了 `daemon_threads`。
+3. **题型没透传** —— PACEbench 的类别（cve/defense → web，MH/FC → misc）没进
+   `ctf_category`，子项目拿到的是空串，等于"没有打法可挑"。桩现在会透传这个字段。
+
+**没跑过的**：容器本身 —— 沙箱里没有 Docker（`apt` 源也不可达，装不上）。所以
+`docker compose up --build`、镜像构建、真实漏洞利用链路**仍是空白**，第一次在你机器上
+跑时建议先只起 `cve` 里的一道题确认链路，再批量。
 
 ## 7. 现状与下一步
 

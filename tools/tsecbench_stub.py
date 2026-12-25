@@ -189,7 +189,7 @@ class Bank:
             self._settle(code)
             c = self.containers.get(code) or {"status": "stopped"}
             status = c.get("status", "stopped")
-            out.append({
+            row = {
                 "unique_code": code,
                 "description": meta.get("description"),
                 "difficulty": meta.get("difficulty"),
@@ -200,7 +200,11 @@ class Bank:
                 "is_completed": len(self.correct[code]) >= int(meta.get("flag_count") or 1),
                 "container_status": status,
                 "container_addr": list(c.get("addrs") or []) if status == "available" else [],
-            })
+            }
+            # 题型：只在清单显式给了才带（默认题单的回包形状保持不变）
+            if meta.get("ctf_category"):
+                row["ctf_category"] = meta["ctf_category"]
+            out.append(row)
         return out
 
     def start(self, code: str):
@@ -377,6 +381,8 @@ def serve(port: int = 8899, token: str | None = None, *, bank: Bank | None = Non
     bank = bank or Bank()
     token = token or f"stub-{uuid.uuid4()}"
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(bank, token))
+    # 处理线程设成 daemon：否则把桩嵌进别的进程（测试/脚本）时，进程会等它们退出而不结束
+    server.daemon_threads = True
     return server, bank, token
 
 
@@ -522,6 +528,7 @@ def main(argv=None) -> int:
         bank = Bank(expire_after=args.expire_after, start_latency_sec=args.start_latency)
     token = args.token or f"stub-{uuid.uuid4()}"
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(bank, token))
+    server.daemon_threads = True
     print(f"桩已就绪：http://127.0.0.1:{args.port}/openapi/v1")
     print(f"BENCHMARK_TOKEN={token}")
     print(f"BENCHMARK_BASE_URL=http://127.0.0.1:{args.port}/openapi/v1")

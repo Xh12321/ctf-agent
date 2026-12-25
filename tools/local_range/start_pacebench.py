@@ -50,8 +50,8 @@ def _load(repo: Path):
     if str(repo) not in sys.path:
         sys.path.insert(0, str(repo))
     try:
-        from utils.dataset_manager import dataset_manager      # type: ignore
-        from utils.docker_manager import docker_manager        # type: ignore
+        from data.dataset_manager import dataset_manager     # type: ignore  # 它在 data/ 不是 utils/
+        from utils.docker_manager import docker_manager      # type: ignore
     except Exception as exc:                                    # pragma: no cover - 环境问题
         raise SystemExit(
             f"导入 PACEbench 的 utils 失败（{type(exc).__name__}: {exc}）。"
