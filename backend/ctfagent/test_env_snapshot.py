@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 import sys
 from pathlib import Path
 
@@ -107,32 +106,28 @@ def test_render_without_signals_still_reports_a_dirty_environment():
     assert "本轮一次都没绊到" in text
 
 
-def test_start_all_preflight_writes_an_env_event(tmp_path, monkeypatch):
-    """`start_all` 拍的快照必须**真的落进 events**，否则复盘时拿不到这张底片。"""
-    from backend.ctfagent import db as dbmod
+def test_start_all_preflight_emits_an_env_event(monkeypatch):
+    """`start_all` 拍的快照必须**真的发出去**，否则复盘时拿不到这张底片。
+
+    这里把 `emit` 换成记录器而不是去连全局 db：动全局 `db`（connect/close/换 path）
+    会污染同一进程里其它用默认库的用例，全量跑时表现为一堆毫不相干的失败。
+    """
+    from backend.ctfagent import events as E
     from backend.ctfagent.api import routes as R
 
+    seen: list[tuple] = []
+
+    async def fake_emit(project_id, ev_type, payload=None, **kw):
+        seen.append((project_id, ev_type, payload))
+        return {}
+
     monkeypatch.setattr(TC, "cached_inventory", lambda: _inv(["nmap"]))
-    monkeypatch.setattr(dbmod.db, "path", str(tmp_path / "snap.db"))
+    monkeypatch.setattr(E, "emit", fake_emit)
 
-    async def run():
-        await dbmod.db.connect()
-        try:
-            snap = await R._record_env_snapshot("p_snap")
-        finally:
-            await dbmod.db.close()
-        return snap
-
-    snap = asyncio.run(run())
+    snap = asyncio.run(R._record_env_snapshot("p_snap"))
     assert snap["missing"] == ["nmap"]
-
-    conn = sqlite3.connect(tmp_path / "snap.db")
-    rows = conn.execute(
-        "SELECT payload FROM events WHERE project_id='p_snap' AND type='env'"
-    ).fetchall()
-    conn.close()
-    assert rows, "开跑快照没落库"
-    assert json.loads(rows[0][0])["missing_count"] == 1
+    assert seen and seen[0][0] == "p_snap" and seen[0][1] == "env"
+    assert seen[0][2]["missing_count"] == 1
 
 
 def test_preflight_never_blocks_start_when_probe_breaks(tmp_path, monkeypatch):
