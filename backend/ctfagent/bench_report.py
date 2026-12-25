@@ -82,6 +82,9 @@ class QuestionStats:
     cost_usd: float = 0.0
     missing_hits: int = 0
     last_status: str = ""
+    # 环境账：本题命中的缺件名字（已归一），以及"失败且被缺件绊到"的判定
+    env_hit_names: list[str] = field(default_factory=list)
+    env_blocked: bool = False
     # 判定标记
     flags_notes: list[str] = field(default_factory=list)
 
@@ -95,6 +98,9 @@ class QuestionStats:
             self.flags_notes.append("多回合零分")
         if self.missing_hits >= 3:
             self.flags_notes.append("缺件拖累")
+        if self.env_blocked:
+            names = "、".join(self.env_hit_names[:2])
+            self.flags_notes.append(f"环境受限（缺 {names}）" if names else "环境受限")
 
     @property
     def points_per_1k_out(self) -> float:
@@ -131,6 +137,8 @@ class QuestionStats:
             "cache_read": self.cache_read, "cost_usd": round(self.cost_usd, 4),
             "container_status": self.last_status,
             "missing_hits": self.missing_hits,
+            "env_hit_names": list(self.env_hit_names),
+            "env_blocked": self.env_blocked,
             "points_per_1k_out": round(self.points_per_1k_out, 2),
             "points_per_call": round(self.points_per_call, 2),
             "cache_hit_ratio": round(self.cache_hit_ratio, 3),
@@ -232,6 +240,31 @@ def _env_snapshot(conn: sqlite3.Connection, parent_id: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _snapshot_hit_names(snapshot: dict, ledger: dict) -> list[str]:
+    """开跑清单里"真被绊到"的那批（hit 桶）。没有快照时退回"本轮绊到的全部"。"""
+    if not snapshot:
+        return [str(n) for n in (ledger.get("by_name") or {})]
+    try:
+        from .missing_tools import cross_check
+
+        return list(cross_check(snapshot, ledger).get("hit") or [])
+    except Exception:
+        return []
+
+
+def _question_env_hits(pid: str, ledger: dict, env_hit_set: set[str]) -> list[str]:
+    """这一题自己绊到了哪些"真缺件"（按归一后的名字，去重保序）。"""
+    from .missing_tools import canon
+
+    names = list(((ledger.get("challenges") or {}).get(pid) or {}).get("names") or {})
+    out: list[str] = []
+    for raw in names:
+        key = canon(raw)
+        if key in env_hit_set and key not in out:
+            out.append(key)
+    return out
+
+
 def _missing_tool_report(conn: sqlite3.Connection, pids: list[str]) -> dict:
     """整棵树的缺件账本（哪些题被环境绊住、补哪件最划算）。"""
     if not pids:
@@ -304,8 +337,13 @@ def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
         ).fetchone()
         if not parent_row:
             raise KeyError(f"父项目不存在：{parent_id}")
+        children = _child_projects(conn, parent_id)
+        # 环境账要在逐题循环**之前**算：每题的"失败是否被缺件绊到"决定它进不进能力评估。
+        snapshot = _env_snapshot(conn, parent_id)
+        ledger = _missing_tool_report(conn, [c["id"] for c in children])
+        env_hit_set = set(_snapshot_hit_names(snapshot, ledger))
         questions: list[QuestionStats] = []
-        for child in _child_projects(conn, parent_id):
+        for child in children:
             bm, cfg = child["bm"], child["config"]
             st = QuestionStats(
                 project_id=child["id"],
@@ -326,12 +364,16 @@ def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
             st.flags_correct = flags["correct"]
             st.awarded = flags["awarded"]
             st.missing_hits = _missing_hits(conn, child["id"])
+            hit_names = _question_env_hits(child["id"], ledger, env_hit_set)
+            st.env_hit_names = hit_names
             # 完成判定：显式 is_completed 优先，其次"旗数齐了"
             explicit = bm.get("is_completed")
             if isinstance(explicit, bool):
                 st.completed = explicit
             elif st.flag_count > 0:
                 st.completed = st.flags_correct >= st.flag_count
+            # 环境受限 = 没做出来 + 这次的缺件**真被它绊到**（不是"环境不干净"就算）
+            st.env_blocked = bool(not st.completed and hit_names)
             st.finish(dwell_sec=dwell_sec, waste_tokens=waste_tokens)
             questions.append(st)
         questions.sort(key=lambda q: (-q.awarded, -q.wall_sec))
@@ -352,6 +394,15 @@ def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
             "waste_questions": [q.code for q in questions if "零分高消耗" in q.flags_notes],
             "cut_questions": [q.code for q in questions if "疑似被让槽切断" in q.flags_notes],
             "missing_affected": [q.code for q in questions if "缺件拖累" in q.flags_notes],
+            "env_blocked": [q.code for q in questions if q.env_blocked],
+        }
+        graded = [q for q in questions if not q.env_blocked]
+        agg["graded"] = {
+            "questions": len(graded),
+            "completed": sum(1 for q in graded if q.completed),
+            "awarded": sum(q.awarded for q in graded),
+            "max_score": sum(q.total_score for q in graded),
+            "win_rate": round(sum(1 for q in graded if q.completed) / len(graded), 3) if graded else 0.0,
         }
         agg["points_per_1k_out"] = round(
             agg["awarded"] / (agg["output_tokens"] / 1000.0), 2
@@ -360,8 +411,8 @@ def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
         agg["calls_per_flag"] = (
             round(agg["calls"] / agg["flags_correct"], 1) if agg["flags_correct"] else 0.0
         )
-        agg["missing_tools"] = _missing_tool_report(conn, [q.project_id for q in questions])
-        agg["env_snapshot"] = _env_snapshot(conn, parent_id)
+        agg["missing_tools"] = ledger
+        agg["env_snapshot"] = snapshot
         rot = _rotation_summary(conn, [q.project_id for q in questions])
         agg["rotations"] = rot["rotations"]
         agg["rotation_cold_tokens"] = rot["cold_extra_total"]
@@ -393,9 +444,16 @@ def verdict(agg: dict) -> str:
     def _names(xs: list[str]) -> str:
         return "、".join(xs[:3]) + ("…" if len(xs) > 3 else "")
 
+    blocked = agg.get("env_blocked") or []
+    if blocked:
+        graded = agg.get("graded") or {}
+        return (f"{len(blocked)} 道题属于环境受限（缺件真被绊到：{_names(blocked)}）：能力评估只看其余 "
+                f"{graded.get('questions', 0)} 题（通关 {graded.get('completed', 0)}/"
+                f"{graded.get('questions', 0)}）。先把这几件工具补齐，"
+                "否则比出来的是环境差异。")
     if missing:
         return (f"{len(missing)} 道题有缺件痕迹（{_names(missing)}）——"
-                "先把工具补齐，否则比出来的是环境差异。")
+                "但本轮没被它绊住，先别当借口；缺件补齐仍然划算。")
     if waste:
         return (f"{len(waste)} 道题消耗大却零分（{_names(waste)}）——"
                 "先查这几道卡在哪一步，比调预算划算。")
@@ -437,6 +495,7 @@ def render(data: dict) -> str:
         f"{agg.get('calls_per_flag', 0):.0f} 次调用/旗，"
         f"缓存命中 {agg.get('cache_hit_ratio', 0) * 100:.0f}%。",
         "",
+        *_capability_lines(agg),
         *([f"**轮换**：{agg['rotations']} 次会话重开，冷启动多付 "
            f"{agg.get('rotation_cold_tokens', 0):,} 输入 tok"
            f"（明细：`python3 -m backend.ctfagent.rotation_census --db <db> --project <pid>`）"]
@@ -447,6 +506,27 @@ def render(data: dict) -> str:
         f"**结论**：{verdict(agg)}",
     ]
     return "\n".join(lines)
+
+
+def _capability_lines(agg: dict) -> list[str]:
+    """能力口径：把"环境受限"的题从分母里拿掉，剩下的才是模型该被评的部分。
+
+    为什么不算"本该得多少分"：那是编造。这里只做**换分母** —— 扣掉环境受限的题，
+    其余题的通关率与得分占比照实报。
+    """
+    blocked = agg.get("env_blocked") or []
+    graded = agg.get("graded") or {}
+    if not blocked or not graded:
+        return []
+    max_score = float(graded.get("max_score") or 0)
+    got = float(graded.get("awarded") or 0)
+    share = f"，得 {got:.0f}/{max_score:.0f} 分（{got / max_score * 100:.0f}% 满分）" if max_score else ""
+    return [
+        f"**能力口径**：扣除 {len(blocked)} 道环境受限题（{'、'.join(blocked[:4])}），"
+        f"其余 {graded.get('questions', 0)} 题通关 {graded.get('completed', 0)}/"
+        f"{graded.get('questions', 0)}{share}—— 环境账不进能力评估。",
+        "",
+    ]
 
 
 def _missing_section(data: dict, snapshot: dict | None = None) -> str:

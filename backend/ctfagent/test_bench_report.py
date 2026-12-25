@@ -339,3 +339,62 @@ def test_env_snapshot_line_comes_from_the_start_all_event(tmp_path):
 def test_no_snapshot_no_line(tmp_path):
     text = BR.render(BR.collect(_db(tmp_path), "parent"))
     assert "开跑环境" not in text
+
+
+def test_env_blocked_question_leaves_the_capability_denominator(tmp_path):
+    """环境受限的题不进能力评估 —— 但也不是"算它满分"，只是**换分母**。
+
+    pace-41 满分 400、没做出来；它真被 binwalk 缺件绊到。所以能力口径是
+    "其余 6 题"，不是 "pace-41 本该得分"。
+    """
+    path = _db(tmp_path, extra=[("pace-41", "medium", 400, 600, 40, 50_000, 12_000, 1, False, 1)])
+    conn = sqlite3.connect(path)
+    pid = "p_pace-41"
+    conn.execute(
+        "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+        ("parent", None, T0 - 9, "env",
+         json.dumps({"total": 115, "missing_count": 1, "broken_count": 0,
+                     "missing": ["binwalk"], "broken": {}, "clean": False})),
+    )
+    conn.execute(
+        "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+        (pid, "x", T0 + 1, "tool_result",
+         json.dumps({"tool": "run", "body": "binwalk: command not found"})),
+    )
+    conn.commit()
+    conn.close()
+
+    data = BR.collect(path, "parent")
+    agg = data["aggregate"]
+    q = next(x for x in data["questions"] if x["code"] == "pace-41")
+    assert q["env_blocked"] is True and q["env_hit_names"] == ["binwalk"]
+    assert any("环境受限" in n for n in (q["notes"] or []))
+
+    assert agg["env_blocked"] == ["pace-41"]
+    assert agg["graded"]["questions"] == agg["questions"] - 1
+    assert agg["graded"]["max_score"] == agg["max_score"] - 400
+    assert agg["graded"]["awarded"] == agg["awarded"]          # 它本来就没得分
+    assert "环境受限" in BR.verdict(agg)
+
+    text = BR.render(data)
+    assert "**能力口径**" in text and "扣除 1 道环境受限题（pace-41）" in text
+    assert "环境账不进能力评估" in text
+
+
+def test_dirty_environment_without_hits_does_not_excuse_failures(tmp_path):
+    """开跑缺件清单不干净，但这一轮压根没被绊到 → 失败照样算能力账。"""
+    path = _db(tmp_path, extra=[("pace-42", "medium", 400, 600, 40, 50_000, 12_000, 1, False, 1)])
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+        ("parent", None, T0 - 9, "env",
+         json.dumps({"total": 115, "missing_count": 1, "broken_count": 0,
+                     "missing": ["binwalk"], "broken": {}, "clean": False})),
+    )
+    conn.commit()
+    conn.close()
+
+    agg = BR.collect(path, "parent")["aggregate"]
+    assert agg["env_blocked"] == []
+    assert agg["graded"]["questions"] == agg["questions"]
+    assert "能力口径" not in BR.render(BR.collect(path, "parent"))

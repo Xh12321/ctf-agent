@@ -282,6 +282,7 @@ def render(data: dict, snapshot: dict | None = None) -> str:
         lines.append(f"- {cross_line(snapshot, data)}")
         if not data.get("signals"):
             return "\n".join(lines)
+        lines.append("")
     lines.append("| 题目 | 缺件次数 | 白烧调用 | 涉及工具 |")
     lines.append("|---|---:|---:|---|")
     for pid, entry in sorted(data["challenges"].items(), key=lambda kv: -kv[1]["signals"]):

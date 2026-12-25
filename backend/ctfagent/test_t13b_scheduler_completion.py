@@ -20,7 +20,24 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
+import pytest  # noqa: E402
+
 from backend.ctfagent import benchmark as bm  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _restore_benchmark_db():
+    """`bm.db = _FakeDB()` 改的是**模块全局**，不还原就会漏给同进程后面所有用例。
+
+    漏出去的后果不是"多跑一会儿"，而是一堆看起来毫不相干的失败：调度/挂载/交旗
+    那几个文件全都报 `_FakeDB object has no attribute 'execute'/'ensure_alive'`,
+    而且只在 `pytest-randomly` 把本文件排到它们前面时才出现 —— 追起来极费时间。
+    """
+    saved = bm.db
+    try:
+        yield
+    finally:
+        bm.db = saved
 
 
 class _FakeDB:

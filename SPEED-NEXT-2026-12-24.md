@@ -2,7 +2,7 @@
 
 日期：2026-12-24 · 基线：首跑 6/6 题、8/8 旗、2023s、530 次调用、**66 次调用/旗**、3.8s/调用
 
-三项改动，都围绕同一件事：**调用次数是速度的主变量**（每次调用 3.8s，且要重发一遍
+五项改动，都围绕同一件事：**调用次数是速度的主变量**（每次调用 3.8s，且要重发一遍
 19–27KB 系统提示），所以先砍调用，再把砍不动的成本量化出来。
 
 ---
@@ -103,6 +103,21 @@ python3 -m backend.ctfagent.rotation_census --db <db> [--project <pid>] [--json]
 
 ---
 
+## 5. 能力口径：环境受限的题不进分母
+
+有了"缺了且真绊到"（`hit`）这个判定，复盘表就能给出**两个数**：
+
+```
+**合计**：6/7 通关，8/9 旗，4000/4400 分 …
+**能力口径**：扣除 1 道环境受限题（pace-41），其余 6 题通关 6/6，得 4000/4000 分（100% 满分）—— 环境账不进能力评估。
+```
+
+- 判定条件严格：**没做出来** 且 **本次真被缺件绊到**（不是"环境不干净"就算，`pre_only` 不算）；
+- 只**换分母**，不改分数：不编"这题本该得多少分"，那没有依据；
+- 开跑清单不干净但一次没绊到 → 一道题都不扣，失败照常算能力账（有用例钉死这条）。
+
+---
+
 ## 验证
 
 ```
@@ -120,16 +135,24 @@ e2e 新增两条核对项，都是"真链路"证据而不是函数级：
 - `backend/requirements.txt` 里 `networkx==3.7` 在 PyPI 上不存在（最高 3.6.1），
   全新环境 `pip install -r` 会直接失败 → 改为 `3.6.1`。
 
-已知噪声（**与本次改动无关，且改动前更差**）：
-- `exec/test_output_limits.py` 的两条：进程组/内存上限依赖宿主，必现失败，单独跑也一样；
-- 其余是**跨用例状态污染**，跟着 `pytest-randomly` 的顺序变：同一份代码在不同顺序下
-  0–28 条失败不等。用 `git worktree` 在改动前的提交上跑了两遍做对照：
-  28 failed / 19 failed；改动后是 7 failed / 5 failed，且每次都包含必现的 output_limits。
-  每次单独跑这些"失败"文件都是绿的（`test_pass_budget`、`test_db_scene_attach_slots`、
-  `test_runtime_budget_env`），所以是顺序问题，不是产品问题 —— 但这是笔真债，
-  迟早要按文件做 fixture 隔离；
-- 全量 pytest 偶尔 `INTERNALERROR: AST constructor recursion depth mismatch`：Python 3.11
-  在**格式化某条失败用例**时踩到 AST 递归上限 —— 先让上面的污染消失，它也一起消失。
+跨用例污染**已定位并修掉**（这条债原来让每次全量都随机红一片）：
+
+- 症状：同一份代码不同顺序下 0–28 条失败；失败全是
+  `AttributeError: _FakeDB object has no attribute 'execute'/'ensure_alive'` 这种
+  毫不相干的报错，单独跑那个文件又是绿的；
+- 根因：`test_t13b_scheduler_completion.py` 里 `bm.db = _FakeDB()` 改的是
+  **`benchmark` 模块全局**且从不还原，于是同进程后面所有用 `benchmark.db` 的用例
+  都拿到了那个只有 `fetchall` 的假库；顺序一变就中招；
+- 修法：该文件加 autouse fixture 在每个用例后还原 `bm.db`（产品代码一行没动）；
+- 结果：连跑两遍 → **2730 passed / 0 failed**、**2728 passed / 2 failed**，
+  剩下的 2 条是宿主相关（见下）。
+
+仍存在的已知噪声：
+- `exec/test_output_limits.py` 的两条：墙钟硬上限 / 内存上限的命中路径依赖宿主
+  （容器里 `setrlimit` 与进程组回收行为不同），改动前也一样红，单独跑也一样；
+- 全量 pytest 偶发 `INTERNALERROR: AST constructor recursion depth mismatch`：Python 3.11
+  在**格式化某条失败用例**时踩到 AST 递归上限 —— 它只是在给上面那类失败写报告时被触发，
+  失败消失它就不出现。
 
 ## 下一步（按优先级）
 
