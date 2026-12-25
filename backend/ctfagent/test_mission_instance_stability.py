@@ -279,7 +279,9 @@ def test_sync_missing_and_available_boundaries_and_recovery(tmp_path, monkeypatc
                     "benchmark": {"unique_code": code, "container_status": "running"},
                     "flag_count": 1,
                 }, parent_id=parent_id)
-            client = _SyncClient([{"unique_code": "a", "container_status": "available"}])
+            # 2026-12-24：available 现在是"已就绪"，不再算掉线。这里的场景是
+            # 「本地记着 running，平台却回 stopped」——那才是真的容器没了。
+            client = _SyncClient([{"unique_code": "a", "container_status": "stopped"}])
 
             async def fake_client(_parent):
                 return client
@@ -301,7 +303,7 @@ def test_sync_missing_and_available_boundaries_and_recovery(tmp_path, monkeypatc
             cached_second = (await projects_mod.get_project(parent_id))["config"]["challenges"]
             assert {c["unique_code"] for c in cached_second} == {"a", "b"}
             child_a = await projects_mod.get_project("child-a")
-            assert child_a["config"]["benchmark"]["container_status"] == "available"
+            assert child_a["config"]["benchmark"]["container_status"] == "stopped"
             assert child_a["config"]["container_reopen_suggested"] is True
             assert client.start_calls == 0  # suggestion only, never an automatic reopen
             assert "platform_missing" not in (await projects_mod.get_project("child-b"))["config"]
@@ -424,11 +426,12 @@ def test_pure_observers_are_non_mutating_and_reset_on_recovery():
     state, _ = observe_catalog(state, [{"unique_code": "a"}], ["a"])
     assert state["empty_streak"] == 0 and state["missing_streaks"] == {}
 
+    # 2026-12-24 更正：available 是"已就绪"，不再算掉线；掉线必须用真正关闭的状态演。
     container_original = {"unhealthy_streak": 1, "stable_status": "running"}
     container_snapshot = deepcopy(container_original)
-    container, report = observe_container(container_original, "available")
+    container, report = observe_container(container_original, "stopped")
     assert container_original == container_snapshot
     assert report["reopen_suggested"] is True
-    container, report = observe_container(container, "running")
+    container, report = observe_container(container, "available")
     assert report["recovered"] is True
     assert container["unhealthy_streak"] == 0 and container["reopen_suggested"] is False

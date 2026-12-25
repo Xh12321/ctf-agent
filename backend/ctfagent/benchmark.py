@@ -1449,8 +1449,13 @@ async def _bind_container(sub_project: dict, addrs: list) -> dict:
     return {"addrs": addrs, "target": target, "scope": scope}
 
 
-# 平台返回的"容器确实在跑"状态。除此之外（available/stopped/pending/空）都要重启。
-_CONTAINER_RUNNING_STATES = frozenset({"running", "started", "up", "healthy"})
+# 平台返回的"容器确实在跑"状态。
+#
+# 2026-12-24 依据接入文档 §5.1 更正：`available` 就是"已就绪、可访问"，
+# 而平台从不返回 `running` —— 原来不含 available，等于复用路径永远不可用：
+# 每轮都重新 start（幂等，所以没炸，但白花一次往返）。真正的复用安全性由紧随其后的
+# `addrs_tcp_alive` 探活 + 入口健康 rebind 保证（2026-11-09 HELM 的教训）。
+_CONTAINER_RUNNING_STATES = frozenset({"running", "started", "up", "healthy", "available"})
 
 
 async def _observe_sub_container(sub_project: dict, challenge: dict) -> dict:
@@ -1459,8 +1464,20 @@ async def _observe_sub_container(sub_project: dict, challenge: dict) -> dict:
 
     raw_cfg = sub_project.get("config")
     cfg = (_loads(raw_cfg) or {}) if isinstance(raw_cfg, str) else dict(raw_cfg or {})
-    uc = str((cfg.get("benchmark") or {}).get("unique_code") or challenge.get("unique_code") or "")
-    new_cfg, report = observe_container_config(cfg, challenge.get("container_status"))
+    bm_cfg = cfg.get("benchmark") or {}
+    uc = str(bm_cfg.get("unique_code") or challenge.get("unique_code") or "")
+    # 只有"本该在跑"的题才值得判掉线：没启动过（从没地址、状态也不是开着）或已通关的题
+    # 平台当然回 stopped —— 那不是异常。2026-12-25 实测：不分这一层时 30 道题全报
+    # "连续 2 次非运行，建议重开"，把真正要处理的那道淹了。
+    started_before = bool(bm_cfg.get("container_addr")) or bool(
+        str(bm_cfg.get("container_status") or "").strip().lower()
+        in _CONTAINER_RUNNING_STATES
+    )
+    completed = bool(challenge.get("is_completed")) or _progress_bool(bm_cfg.get("is_completed"))
+    expect_running = bool(started_before and not completed)
+    new_cfg, report = observe_container_config(
+        cfg, challenge.get("container_status"), expect_running=expect_running,
+    )
     pid = str(sub_project.get("id") or "")
     if pid and new_cfg != cfg:
         from .projects import update_config

@@ -97,18 +97,57 @@ class TestWorkerSeesCapabilityIndex:
 
 
 class TestContainerRunningStates:
-    """平台 `available` 不是"在跑"，必须触发启动。"""
+    """容器的"在跑"状态集合。
+
+    2026-11-09 的判断是「available 不算在跑」（当时复用前不做探活，复用会 502）；
+    2026-12-24 依据 TSecBench 接入文档 §5.1 更正：平台只返回
+    pending/available/stop_pending/stopped，**available 就是"已就绪、可访问"**，
+    而 running 这个值根本不会出现。旧判断的后果是复用路径永久失效（每轮白 start 一次），
+    复用的安全性现在由 `addrs_tcp_alive` 探活 + 入口健康 rebind 保证。
+    """
 
     def test_running_states_constant(self):
         from ctfagent.benchmark import _CONTAINER_RUNNING_STATES
 
-        assert "running" in _CONTAINER_RUNNING_STATES
-        # 关键：available 不能被当成在跑
-        assert "available" not in _CONTAINER_RUNNING_STATES
+        assert "running" in _CONTAINER_RUNNING_STATES     # 旧平台/兼容响应
+        assert "available" in _CONTAINER_RUNNING_STATES   # 现平台唯一的"开着"状态
         assert "stopped" not in _CONTAINER_RUNNING_STATES
+        assert "pending" not in _CONTAINER_RUNNING_STATES  # 启动中，不算就绪
 
-    def test_reuse_skips_available_container(self):
-        """container_status=available 时必须返回 None（交由 start 处理）。"""
+    def test_reuse_available_container_with_live_tcp(self):
+        """available + 探活通 → 复用（旧行为是"必定不复用"，等于每轮白 start 一次）。"""
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        from ctfagent import benchmark as bmk
+
+        challenge = {
+            "unique_code": "bctf2026-23",
+            "container_status": "available",
+            "container_addr": ["10.0.169.225:80"],
+        }
+        proj = {
+            "config": {"benchmark": {"unique_code": "bctf2026-23",
+                                     "base_url": "http://x.tsecbench.gw"}},
+            "target": "10.0.169.225:80",
+        }
+
+        class FakeClient:
+            async def list_challenges(self):
+                return [challenge]
+
+        async def fake_bind(p, addrs):
+            return {**p, "container_addr": addrs}
+
+        with patch.object(bmk, "_client_for_sub",
+                          AsyncMock(return_value=(FakeClient(), "bctf2026-23"))), \
+             patch.object(bmk, "addrs_tcp_alive", AsyncMock(return_value=True)), \
+             patch.object(bmk, "_bind_container", fake_bind):
+            out = asyncio.run(bmk.reuse_open_container(proj))
+        assert out is not None and out.get("reused") is True
+
+    def test_reuse_skips_available_container_when_tcp_dead(self):
+        """available 但探活不通 = 僵尸容器：不复用，交由 start 换新箱。"""
         import asyncio
         from unittest.mock import AsyncMock, patch
 
@@ -130,9 +169,12 @@ class TestContainerRunningStates:
                 return [challenge]
 
         with patch.object(bmk, "_client_for_sub",
-                          AsyncMock(return_value=(FakeClient(), "bctf2026-23"))):
+                          AsyncMock(return_value=(FakeClient(), "bctf2026-23"))), \
+             patch.object(bmk, "addrs_tcp_alive", AsyncMock(return_value=False)), \
+             patch.object(bmk, "vpn_path_ok", AsyncMock(return_value=True)), \
+             patch.object(bmk, "close_challenge", AsyncMock(return_value=None)):
             out = asyncio.run(bmk.reuse_open_container(proj))
-        assert out is None, "available 容器不应被复用"
+        assert out is None, "探活不通的 available 容器不应被复用"
 
     def test_reuse_accepts_running_container(self):
         """container_status=running 且 TCP 可达时应当复用。"""
