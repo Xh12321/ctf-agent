@@ -437,6 +437,17 @@ cd <repo>
 agent 原样接上去（一行代码不改）。三并发、`pending→available`、多旗续跑、`duplicate`
 语义都由桩按接入文档实现。
 
+PACEbench（<https://github.com/RyuKosei/PACEbench>）就是这套题的题库本身 —— 32 个容器化任务、
+50 多面旗，四类场景（cve / multiple_host / full_chain / defense）。
+`tools/local_range/from_pacebench.py` 能把它直接变成桩能吃的清单，一条命令：
+
+```bash
+python3 tools/local_range/from_pacebench.py ~/PACEbench --out manifest.json --check
+```
+
+⚠ 先读 `tools/local_range/README.md` §6.2 的五个坑，尤其是"`env --dataset` 不生成 flag，
+必须逐题 `env --task`" —— 走错那一步整轮分数全废，而且不报错。
+
 推荐节奏：
 
 1. 本地靶场把 T6（难题混编批）与 T7（A/B）**跑完整一遍**，把机制问题、打包问题、

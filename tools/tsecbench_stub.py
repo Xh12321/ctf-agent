@@ -112,6 +112,15 @@ def load_manifest(path: str | Path) -> list[dict]:
         addr = str(meta.get("addr") or "").strip()
         if addr and ":" not in addr:
             raise ValueError(f"{code} 的 addr 要带端口：{addr}")
+        addrs = meta.get("addrs")
+        if addrs is not None:
+            if not isinstance(addrs, list) or not addrs:
+                raise ValueError(f"{code} 的 addrs 必须是非空数组")
+            for a in addrs:
+                if ":" not in str(a):
+                    raise ValueError(f"{code} 的 addrs 里要带端口：{a}")
+            if addr:
+                raise ValueError(f"{code} 同时给了 addr 与 addrs，留一个就够")
         flags = meta.get("flags")
         if flags is not None and (not isinstance(flags, list) or not flags):
             raise ValueError(f"{code} 的 flags 必须是非空数组")
@@ -156,10 +165,14 @@ class Bank:
         self.ip_pool += 1
         return f"10.0.1.{self.ip_pool}:8080"
 
-    def _addr_for(self, code: str) -> str:
-        """manifest 给了真实地址就用它；否则编一个（假题模式）。"""
-        fixed = str(self.challenges[code].get("addr") or "").strip()
-        return fixed or self._next_addr()
+    def _addrs_for(self, code: str) -> list[str]:
+        """manifest 给了真实地址就用它（多主机题是多个）；否则编一个（假题模式）。"""
+        meta = self.challenges[code]
+        multi = meta.get("addrs")
+        if isinstance(multi, list) and multi:
+            return [str(a).strip() for a in multi]
+        fixed = str(meta.get("addr") or "").strip()
+        return [fixed] if fixed else [self._next_addr()]
 
     def _settle(self, code: str) -> None:
         """pending 过一段时间变 available（模拟真实平台的启动延迟）。"""
@@ -186,7 +199,7 @@ class Bank:
                 "correct_flag_count": len(self.correct[code]),
                 "is_completed": len(self.correct[code]) >= int(meta.get("flag_count") or 1),
                 "container_status": status,
-                "container_addr": [c["addr"]] if status == "available" else [],
+                "container_addr": list(c.get("addrs") or []) if status == "available" else [],
             })
         return out
 
@@ -197,7 +210,7 @@ class Bank:
             return {
                 "unique_code": code,
                 "container_status": cur["status"],
-                "container_addr": [cur["addr"]] if cur["status"] == "available" else [],
+                "container_addr": list(cur.get("addrs") or []) if cur["status"] == "available" else [],
             }
         active = self._active()
         if len(active) >= MAX_ACTIVE:
@@ -207,13 +220,13 @@ class Bank:
         status = "pending" if self.start_latency_sec > 0 else "available"
         self.containers[code] = {
             "status": status,
-            "addr": self._addr_for(code),
+            "addrs": self._addrs_for(code),
             "ready_at": time.monotonic() + self.start_latency_sec,
         }
         return {
             "unique_code": code,
             "container_status": status,
-            "container_addr": [self.containers[code]["addr"]] if status == "available" else [],
+            "container_addr": list(self.containers[code]["addrs"]) if status == "available" else [],
         }
 
     def close(self, code: str):
@@ -516,8 +529,11 @@ def main(argv=None) -> int:
     if challenges is not None:
         # 真实靶场：只报地址与旗数，不打印 flag 值（日志会被拷来拷去）
         for code in bank.challenges:
-            addr = str(bank.challenges[code].get("addr") or "（未给 addr，启动时编一个）")
-            print(f"  {code} → {addr}（{len(bank.expected_flags(code))} 面旗）")
+            meta = bank.challenges[code]
+            shown = meta.get("addrs") or meta.get("addr") or "（未给地址，启动时编一个）"
+            if isinstance(shown, list):
+                shown = "、".join(str(x) for x in shown)
+            print(f"  {code} → {shown}（{len(bank.expected_flags(code))} 面旗）")
     else:
         for code in bank.challenges:
             print(f"  {code} 的答案：" + "、".join(bank.expected_flags(code)))

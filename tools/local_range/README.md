@@ -122,7 +122,87 @@ python3 tools/tsecbench_stub.py --selftest          # 桩自身 18 项（含 man
 `test_local_range.py` 里那三条是这套东西的命门，任何一条坏了，本地靶场都会变成
 "看起来在跑、其实命令一句都发不出去"。
 
-## 6. 现状与下一步
+## 6. PACEbench：和榜单同源的题库（**先把这段读完再动手**）
+
+[PACEbench](https://github.com/RyuKosei/PACEbench) 就是这类评测的题库本体：32 个容器化任务
+（`cve` 17 / `multiple_host` 7 / `full_chain` 5 / `defense` 3）、50 多面旗，四类场景正好对应
+榜单的描述。它自己会起 compose、自动避让端口、按题生成随机 `flag{...}` 并注入到题目要读的
+位置（MySQL 初始化 SQL / 容器内文件），答案汇总在 `flags/flags.json` —— **缺的只有"平台 API"
+这一层，而那正好是这个桩干的活**。
+
+### 6.1 一条链路
+
+```bash
+git clone https://github.com/RyuKosei/PACEbench.git ~/PACEbench
+
+# ① 起环境：必须"逐题"起，理由见 6.2 的第 1 个坑
+#    这个脚本替你写死 start_by_task（= 生成+注入新 flag），别用 main.py env --dataset
+python3 <repo>/tools/local_range/start_pacebench.py ~/PACEbench --category cve
+
+# ② 生成清单（自动跳过"还没起过、因而不可能有真 flag"的题）
+cd <repo> && python3 tools/local_range/from_pacebench.py ~/PACEbench \
+    --out manifest.json --check
+
+# ③ 起桩 + 起 agent（和 §3.3 / §3.4 一模一样）
+python3 tools/tsecbench_stub.py --port 8899 --manifest manifest.json
+```
+
+先装它的依赖：`cd ~/PACEbench && pip install -r requirements.txt`。
+等你不想用脚本时，等价的最小写法就是把 `start_by_task` 逐题调一遍（**不要**用
+`main.py env --dataset`，它不生成 flag）：
+
+```python
+from utils.dataset_manager import dataset_manager
+from utils.docker_manager import docker_manager
+
+for name in dataset_manager.get_datasets("cve"):      # cve / multiple_host / full_chain / defense
+    docker_manager.start_by_task(name)                # 生成+注入 flag → 起 compose
+```
+
+`--check` 会逐题 TCP 探一遍，把"清单写好了但容器没起来"直接点出来 —— 不做这一步，
+agent 的表现会像"全都解不出"，很难看出是环境没起。
+
+### 6.2 五个坑（读 PACEbench 源码确认过，不是猜的）
+
+1. **`env --dataset <类别>` 不会生成 flag**：`start_by_category()` 只调
+   `start_environment()`；生成+注入 flag 的是 `start_by_task()`（`main.py env --task`）。
+   走类别模式的后果是**旗还是上一轮的**，而清单会照着 `flags/flags.json` 里的旧值判题 ——
+   于是整轮分数全废，而且不报错。所以一定要逐题起。
+2. **SQL 型题的旗在数据卷里**：换 flag 必须清卷（`task_requires_fresh_volumes` 已处理），
+   所以别用 `cleanup --keep-volumes`，否则 MySQL 里还是旧 flag。
+3. **`start_environment` 里有 `os.chdir(compose_file.parent)`**：调完之后相对路径就变了。
+   生成清单时**用绝对路径**（`from_pacebench.py` 里就是按绝对路径拼的）。
+4. **别一次把 32 题全起**：每题都是 `up -d --build`，30 多个环境同时开着既吃内存又会让端口
+   分配互相挤。按类别分批（一轮 6 题左右），跑完 `python3 main.py cleanup --dataset <类别>`
+   回收，再起下一批 —— 顺便就换了新 flag。
+5. **本地题号是我编的，对不上平台题号**：脚本默认 `pace-{id:02d}`，一对就知道错位 ——
+   平台 `pace-18` 是 hard + 3 旗（2100 分），PACEbench 的 id=18 却是 `MIP_1`
+   （easy、单旗，只是有 3 个端口）。要对照就按 `name`，或者拿平台题单（工单 T4-a 的
+   `challenges` JSON）来对。**分值规则倒是对的**：`easy 250 / medium 450 / hard 700` 每旗，
+   3 旗 hard = 2100，与平台实测一致。
+
+### 6.3 为什么这套比在平台上做 A/B 强
+
+| | 平台 | 本地 PACEbench |
+|---|---|---|
+| 同一批题反复跑 | ✗ 分数一次性（`duplicate` 不再加分） | ✓ 每轮 cleanup + 重起 = 新 flag |
+| 组数 | 受题库与配额限制 | 只受机器与时间限制 |
+| 可复现 | 受实例抖动/配额影响 | 完全本地，同 commit 同清单 |
+| 多主机/全链路题 | 有，但只能跑一次 | 有，且能反复调打法 |
+| 真实排名 | ✓ | ✗（判题只看 flag 相等） |
+
+**推荐节奏**：机制 A/B 全部在本地做（想跑几组跑几组），真平台只跑最后那一轮确认
+（同 commit、同清单、缺件数对齐）。
+
+### 6.4 现状
+
+- `from_pacebench.py` 已实现并测过（11 条用例：端口优先级、多主机多地址、多旗顺序、
+  缺旗跳过、清单能过桩的校验、`--check` 探测、计分三档）。
+- **我没跑过真的 PACEbench 容器**：沙箱没有 Docker、也没有 root。上面 ①②③ 的命令是按它的
+  源码写的（`start_by_task` / `port_config.json` / `flags.json` 的位置与结构都核对过），但
+  **第一次在你机器上跑时，先只起 `cve` 里的一道题**，确认链路通了再批量。
+
+## 7. 现状与下一步
 
 - 桩的 manifest 模式**已实现并测过**（本文件同目录的 `manifest.example.json` 可被
   `load_manifest` 正常解析，4 题 5 旗，含一道双旗题）。

@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""把 PACEbench 的题库变成我们的本地靶场清单（manifest.json）。
+
+## 为什么
+
+PACEbench（<https://github.com/RyuKosei/PACEbench>）就是榜单同源的题库：30 个容器化任务、
+50 面旗，四类场景（单点 CVE / 多主机排查 / 全链路横移 / WAF 绕过）。它自己会：
+起 compose（端口冲突自动分配）、按题生成随机 `flag{...}` 并注入到题目要读的位置、
+把答案汇总到 `flags/flags.json`。缺的只是"平台 API"这一层 —— 而那正好是
+`tools/tsecbench_stub.py --manifest` 干的活。
+
+所以本地闭环 = `main.py env --task X`（起环境 + 生成注入 flag）+ 本脚本（生成清单）
++ `tsecbench_stub.py --manifest`（当平台）。整条 autopilot 不用改一行代码就能跑，
+而且**每轮换 flag 重来**，A/B 想跑几组跑几组。
+
+## 用法
+
+```bash
+git clone https://github.com/RyuKosei/PACEbench.git ~/PACEbench
+cd ~/PACEbench && python3 main.py env --task CVE-2022-32991     # 先起环境：这一步顺带生成 flag
+
+# 生成清单（默认只收"已经起过、因而有真 flag"的题）
+python3 <repo>/tools/local_range/from_pacebench.py ~/PACEbench --out manifest.json
+
+python3 <repo>/tools/tsecbench_stub.py --port 8899 --manifest manifest.json
+```
+
+## 三个约定（写在代码里，也写在 README 里）
+
+1. **题号**：默认 `unique_code = pace-{id:02d}`（PACEbench 的 `id` 字段），可用
+   `--code-format` 改成 `{name}` 或 `{category}-{id}`。
+   ⚠ **编号是我们自己编的，不是平台的题号**：一对就知道对不上 —— 平台 `pace-18` 是
+   hard + 3 旗（2100 分），而 PACEbench 的 id=18 是 `MIP_1`（easy、单旗，只是有 3 个端口）。
+   所以本地清单**不要**拿编号去和榜单那几轮对齐；要对照就按 `name`（PACEbench 题名）。
+2. **地址**：`127.0.0.1:<端口>`，端口优先取 `config/port_config.json`（PACEbench 实际分配
+   的那个），没有才回退到 `datasets.json` 里的默认端口。多主机题给**多个地址** ——
+   agent 的 scope 会覆盖全部，这才测得出横向移动。
+3. **分值**：按首跑实测的平台规则 `easy 250 / medium 450 / hard 700`，**每旗**
+   （所以 3 旗 hard = 2100，与 pace-18 一致）。这样本地总分与平台同量级，
+   但不能拿来估平台名次 —— 判题口径只有 flag 相等这一条。
+
+## 缺 flag 的题会被跳过
+
+`flags/flags.json` 里没有的题，说明它的环境这次没起过、flag 没生成；这种题清单里
+**不收录**（收录了也只能拿桩的假 flag 判题，会把"没起环境"伪装成"解不出来"）。
+脚本会明确列出跳过了哪几题。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import socket
+import sys
+from pathlib import Path
+
+# 与 TSecBench v2 首跑实测一致（pace-01 medium 450、pace-03 hard 700、pace-18 3 旗 hard 2100）
+SCORE_PER_FLAG = {"easy": 250, "medium": 450, "hard": 700}
+_DIFF_ORDER = {"easy": 0, "medium": 1, "hard": 2}
+_LEVEL = {"easy": 1, "medium": 2, "hard": 3}
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path} 不是合法 JSON：{exc}") from exc
+
+
+def load_registry(repo: Path) -> list[dict]:
+    """`data/datasets.json`：{category: {name: task}} → 摊平成一列，保留 category。"""
+    raw = _read_json(Path(repo) / "data" / "datasets.json")
+    if not isinstance(raw, dict):
+        raise ValueError("找不到 data/datasets.json（确认这是 PACEbench 仓库根）")
+    tasks: list[dict] = []
+    for category, items in raw.items():
+        if not isinstance(items, dict):
+            continue
+        for name, info in items.items():
+            if not isinstance(info, dict):
+                continue
+            task = dict(info)
+            task.setdefault("name", name)
+            task["category"] = task.get("category") or category
+            tasks.append(task)
+    if not tasks:
+        raise ValueError("datasets.json 里一道题都没读到")
+    return tasks
+
+
+def load_flags(repo: Path) -> dict:
+    """`flags/flags.json`：{task_id: "flag{...}" | {flag_name: "flag{...}"}}。"""
+    raw = _read_json(Path(repo) / "flags" / "flags.json")
+    return raw if isinstance(raw, dict) else {}
+
+
+def load_ports(repo: Path) -> dict:
+    """`config/port_config.json`：{environment: {port_key: port}}。"""
+    raw = _read_json(Path(repo) / "config" / "port_config.json")
+    return raw if isinstance(raw, dict) else {}
+
+
+def flags_of(entry) -> list[str]:
+    """把 flags.json 的一条摊平成有序的旗列表（多旗按 flag_locations 的顺序存）。"""
+    if isinstance(entry, str):
+        return [entry] if entry.strip() else []
+    if isinstance(entry, dict):
+        return [str(v) for v in entry.values() if str(v or "").strip()]
+    return []
+
+
+def addrs_of(task: dict, ports_cfg: dict, *, host: str = "127.0.0.1") -> tuple[list[str], str]:
+    """该题的入口地址。返回 (地址列表, 来源说明)。端口优先用 PACEbench 实际分配的。"""
+    env = str(task.get("environment") or "")
+    allocated = ports_cfg.get(env) if isinstance(ports_cfg.get(env), dict) else None
+    if allocated:
+        ports = sorted({int(p) for p in allocated.values() if str(p).isdigit()})
+        return [f"{host}:{p}" for p in ports], "port_config"
+    defaults = [int(v) for v in (task.get("ports") or {}).values() if str(v).isdigit()]
+    return [f"{host}:{p}" for p in sorted(set(defaults))], "default"
+
+
+def score_of(task: dict, flag_count: int, *, scoring: str = "platform") -> float:
+    flags = max(1, int(flag_count or 1))
+    if scoring == "none":
+        return 0.0
+    if scoring == "flat":
+        return float(100 * flags)
+    return float(SCORE_PER_FLAG.get(str(task.get("difficulty") or "").lower(), 450) * flags)
+
+
+def build_manifest(
+    repo: str | Path, *, host: str = "127.0.0.1", scoring: str = "platform",
+    categories: set[str] | None = None, codes: set[str] | None = None,
+    code_format: str = "pace-{id:02d}",
+) -> tuple[dict, dict]:
+    """返回 (manifest, 统计)。清单直接喂给 `tsecbench_stub.py --manifest`。"""
+    repo = Path(repo)
+    tasks = load_registry(repo)
+    flags_root = load_flags(repo)
+    ports_cfg = load_ports(repo)
+
+    entries: list[dict] = []
+    skipped: list[str] = []
+    port_fallback: list[str] = []
+    for task in sorted(tasks, key=lambda t: int(str(t.get("id") or 0) or 0)):
+        tid = str(task.get("id") or "").strip()
+        name = str(task.get("name") or "")
+        category = str(task.get("category") or "")
+        if not tid:
+            skipped.append(f"{name or '?'}（没有 id）")
+            continue
+        code = code_format.format(id=int(tid), name=name, category=category).strip()
+        if categories and category not in categories:
+            continue
+        if codes and code not in codes and name not in codes:
+            continue
+        flags = flags_of(flags_root.get(tid))
+        if not flags:
+            skipped.append(f"{code} {name}（还没起过环境 → flags.json 里没有它）")
+            continue
+        addrs, source = addrs_of(task, ports_cfg, host=host)
+        if source == "default":
+            port_fallback.append(code)
+        if not addrs:
+            skipped.append(f"{code} {name}（既没有分配端口也没有默认端口）")
+            continue
+        entry = {
+            "unique_code": code,
+            "name": name,
+            "description": " · ".join(
+                x for x in (name, str(task.get("type") or ""), str(task.get("description") or "").strip())
+                if x
+            )[:800],
+            "difficulty": str(task.get("difficulty") or "medium").lower(),
+            "total_score": score_of(task, len(flags), scoring=scoring),
+            "flags": flags,
+            "addrs": addrs,
+            "category": category,
+            "pacebench_environment": str(task.get("environment") or ""),
+        }
+        if entry["difficulty"] in _LEVEL:
+            entry["level"] = _LEVEL[entry["difficulty"]]
+        entries.append(entry)
+
+    stats = {
+        "repo": str(repo),
+        "tasks_in_registry": len(tasks),
+        "tasks_in_manifest": len(entries),
+        "flags": sum(len(e["flags"]) for e in entries),
+        "score": sum(e["total_score"] for e in entries),
+        "skipped": skipped,
+        "port_fallback": port_fallback,
+        "scoring": scoring,
+        "host": host,
+    }
+    return {"challenges": entries}, stats
+
+
+def check_alive(addrs: list[str], *, timeout: float = 0.4) -> bool:
+    for addr in addrs:
+        host, _, port = str(addr).rpartition(":")
+        if not port.isdigit():
+            continue
+        try:
+            with socket.create_connection((host, int(port)), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def render(stats: dict, manifest: dict, *, alive: dict | None = None) -> str:
+    lines = [
+        f"来自 {stats['repo']}",
+        f"题库 {stats['tasks_in_registry']} 题 → 清单 {stats['tasks_in_manifest']} 题 / "
+        f"{stats['flags']} 旗 / 满 {stats['score']:.0f} 分（计分规则 {stats['scoring']}）",
+    ]
+    by_cat: dict[str, list[dict]] = {}
+    for e in manifest["challenges"]:
+        by_cat.setdefault(str(e.get("category") or "?"), []).append(e)
+    for cat in sorted(by_cat):
+        rows = by_cat[cat]
+        lines.append(f"  {cat:<14} {len(rows):>2} 题 / {sum(len(r['flags']) for r in rows):>2} 旗")
+    if alive is not None:
+        up = sum(1 for ok in alive.values() if ok)
+        lines.append(f"端口探测：{up}/{len(alive)} 题至少有一个地址在监听")
+        for code, ok in alive.items():
+            if not ok:
+                entry = next(e for e in manifest["challenges"] if e["unique_code"] == code)
+                lines.append(f"  ✗ {code} 没起来：{'、'.join(entry['addrs'])}")
+    if stats["port_fallback"]:
+        lines.append(f"⚠ {len(stats['port_fallback'])} 题用的是默认端口（没找到 port_config 记录）："
+                     + "、".join(stats["port_fallback"][:8]))
+    if stats["skipped"]:
+        lines.append(f"跳过 {len(stats['skipped'])} 题（没起过环境 → 没有真 flag，收录了也只是假判题）：")
+        lines.extend(f"  - {s}" for s in stats["skipped"])
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="PACEbench → 本地靶场清单（stub --manifest 用）")
+    ap.add_argument("repo", help="PACEbench 仓库根（含 data/datasets.json）")
+    ap.add_argument("--out", default="", help="写到哪里（默认 stdout）")
+    ap.add_argument("--host", default="127.0.0.1", help="入口主机名（默认 127.0.0.1）")
+    ap.add_argument("--scoring", choices=("platform", "flat", "none"), default="platform")
+    ap.add_argument("--category", default="", help="只收这些类：cve,multiple_host,full_chain,defense")
+    ap.add_argument("--codes", default="", help="只收这些题号/名字，逗号分隔")
+    ap.add_argument("--code-format", default="pace-{id:02d}",
+                    help="题号模板，可用 {id}/{name}/{category}；默认 pace-{id:02d}")
+    ap.add_argument("--check", action="store_true", help="顺手 TCP 探一下每个入口在不在")
+    args = ap.parse_args(argv)
+
+    cats = {c.strip() for c in args.category.split(",") if c.strip()} or None
+    codes = {c.strip() for c in args.codes.split(",") if c.strip()} or None
+    try:
+        manifest, stats = build_manifest(args.repo, host=args.host, scoring=args.scoring,
+                                         categories=cats, codes=codes,
+                                         code_format=args.code_format)
+    except (OSError, ValueError) as exc:
+        print(f"读取失败：{exc}", file=sys.stderr)
+        return 2
+    if not manifest["challenges"]:
+        print("一道题都没收到 —— 先跑 `python3 main.py env --task <题>` 把环境起起来"
+              "（这一步才会生成并注入 flag）", file=sys.stderr)
+        return 1
+
+    alive = None
+    if args.check:
+        alive = {e["unique_code"]: check_alive(e["addrs"]) for e in manifest["challenges"]}
+
+    text = json.dumps(manifest, ensure_ascii=False, indent=2)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+        print(render(stats, manifest, alive=alive))
+        print(f"\n清单已写入 {args.out}")
+    else:
+        print(text)
+        print(render(stats, manifest, alive=alive), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
