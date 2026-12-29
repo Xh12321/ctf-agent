@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from typing import Any
 
@@ -41,6 +42,42 @@ SURFACE_MAX = 32
 def value_hash(value: str) -> str:
     """值哈希，只留 10 位 —— 账本要能对账，但不必把旗原文再存一份。"""
     return hashlib.sha1(str(value or "").strip().encode("utf-8", "replace")).hexdigest()[:10]
+
+
+_PATHY = re.compile(r"[/\\]")
+_SUFFIXY = re.compile(r"\.(zip|tar|gz|tgz|7z|rar|pdf|csv|xlsx?|docx?|pptx?|log|bak|sql|json|ya?ml|txt|conf|ini|db|env|php|java|py)$", re.I)
+
+
+def looks_like_extraction_artifact(value: str) -> str:
+    """判错时先审「值边界」：这多半不是诱饵，是我们从长串里截错了一段。
+
+    ## 为什么（CourseCrack 实测）
+
+    参照解里 flag4 就是 `ListMultipartUploads` 返回的**对象键名**
+    `backup/cred-backup-flag{...}.zip`，flag6 是 `students-full-2026.csv` 末行
+    `# export-verify-key=flag{...}`。我们两次都摸到了正确来源，但提交被判错，
+    然后台账里写成「平台已判错=诱饵」，**整面冻结 40 分钟**（`6059225#2`、`6064912#2`）。
+    判错否证的是那个字符串，不是那一面；而字符串最常见的错法是边界：
+    带上了 `backup/cred-backup-` 前缀、`.zip` 后缀、(`# `) 或 `export-verify-key=`
+    这一段、或者把整行 399 字节当成旗。
+
+    返回空串表示"形状看起来正常"，否则返回一句人话理由。
+    """
+    v = str(value or "").strip()
+    if not v:
+        return ""
+    body = v[5:-1] if (v.startswith("flag{") and v.endswith("}")) else v
+    if _PATHY.search(body):
+        return "含路径分隔符（很可能连目录名/文件名一起交了）"
+    if _SUFFIXY.search(body):
+        return "结尾像文件名/扩展名（很可能把 `.zip`/`.csv` 之类一起交了）"
+    if "=" in body or "#" in body:
+        return "含 `=` 或 `#`（很可能把 `key=` 前缀或注释前缀一起交了）"
+    if " " in body:
+        return "含空格（很可能把整行/整段话当成了旗）"
+    if len(body) > 96:
+        return "过长（很可能把整行当成了旗）"
+    return ""
 
 
 def surface_of(node_key: object = "", host: object = "", evidence: object = "") -> str:

@@ -3799,9 +3799,22 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                     "停本题：不要再交旗，把已还原结论写成 note 后结束。" + _burst_line + _decoy_line,
                     is_error=True,
                 )
+            _shape_line = ""
+            try:
+                from ..flag_ledger import looks_like_extraction_artifact as _artifact
+                _why = _artifact(flag)
+            except Exception:
+                _why = ""
+            if _why:
+                _shape_line = (
+                    f"\n【值边界自检】{_why}。回原文把那一行的**原始字节**再取一次，"
+                    "只交 `flag{...}` 这一段（不要带 key 名、目录、扩展名或 `xxx=` 前缀），"
+                    "然后再交。这次判错只否证这个字符串，不否证这个来源面。"
+                )
             return _text(
                 f"平台判定该 flag 不正确（不同错误值 {wrong_n}/{WRONG_FLAG_CAP}）。"
-                "连续错误 flag 否证的是该次提交的值，不代表整条利用链已死。" + _burst_line + _decoy_line,
+                "连续错误 flag 否证的是该次提交的值，不代表整条利用链已死。"
+                + _shape_line + _burst_line + _decoy_line,
                 is_error=True,
             )
         platform_completed = False

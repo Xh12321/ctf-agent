@@ -139,6 +139,9 @@ def findings_digest(workspace: str | None, *, limit: int = _FINDINGS_MAX_LINES) 
         "\n## 共享事实台账（同一题所有会话/工人共用，禁止重新验证）\n"
         f"来源 `{workspace}/FINDINGS.md`，共 {len(keep)} 条，显示最近 {len(shown)} 条。\n"
         "本轮不得再验证下列结论；要推翻请在台账里追加一条带新证据的反例。\n"
+        "（`[REJECTED]` 只否证**那一个值/那一次请求**，不否证整面：同面换了观测通道、"
+        "或当初只是值边界取错（带上了 key 名/扩展名/`xxx=` 前缀），必须重测；"
+        "同面连续判错先审值边界，再考虑判死。）\n"
     )
     return head + "\n".join(shown) + "\n"
 

@@ -173,3 +173,53 @@ def test_login_injection_family_is_rate_limited_not_banned():
     assert "同一族一轮最多 1 次" in src
     # lead 与 worker 两份提示都要改，不能只改一份
     assert src.count("登录/找回/注册这三个认证入口") == 2
+
+
+# ---------------------------------------------------------------- 6) 值边界（对照参照解）
+
+def test_reference_flag_shapes_are_clean():
+    """参照解里真正被判对的那些值，形状都该是"干净"的。"""
+    for good in ("flag{e03aabaf-2323-4dbc-a72b-8c9d2f1e0a11}", "flag{95149118}", "flag{853c2c26}"):
+        assert L.looks_like_extraction_artifact(good) == "", good
+
+
+def test_key_name_taken_whole_is_flagged():
+    """flag4 是 `backup/cred-backup-flag{...}.zip` 这个**键名里**的旗；整键搬过去必判错。"""
+    why = L.looks_like_extraction_artifact("backup/cred-backup-flag{e03aabaf}.zip")
+    assert "路径分隔符" in why or "文件名" in why
+
+
+def test_csv_line_prefixed_value_is_flagged():
+    """flag6 是 `# export-verify-key=flag{...}` 这一段；带上前缀/等号必判错。"""
+    why = L.looks_like_extraction_artifact("export-verify-key=flag{48639ed6}")
+    assert "=" in why or "空格" in why
+
+
+def test_whole_line_is_flagged():
+    why = L.looks_like_extraction_artifact("# export-verify-key=flag{48639ed6} 尾注")
+    assert why
+
+
+def test_overlong_value_is_flagged():
+    assert "过长" in L.looks_like_extraction_artifact("flag{" + "a" * 120 + "}")
+
+
+def test_rejection_receipt_carries_boundary_audit():
+    """判错回执必须提示"只交 flag{...} 这一段"，否则模型会一直重交同一个错值。"""
+    src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
+    assert "【值边界自检】" in src
+    assert "只交 `flag{...}` 这一段" in src
+
+
+def test_ledger_digest_rejection_is_value_level_only(tmp_path):
+    """台账摘要不能把 [REJECTED] 说成整面判死 —— 实测就是这样冻掉两面旗的。"""
+    from backend.ctfagent.agents.findings_ledger import append_finding
+    from backend.ctfagent.agents.prompts import findings_digest
+
+    ws = str(tmp_path)
+    append_finding(ws, kind="REJECTED", fact="backup CSV 的 export-verify-key 是诱饵",
+                   evidence="平台判错 1 次")
+    digest = findings_digest(ws)
+    assert "本轮不得再验证" in digest
+    assert "只否证" in digest and "不否证整面" in digest
+    assert "先审值边界" in digest
