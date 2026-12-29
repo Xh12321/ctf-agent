@@ -145,3 +145,126 @@ def test_captcha_loop_discipline_present():
     assert "webprobe/authloop.py run" in src
     assert "每发一枪解一个新码" in src
     assert "认证入口带图形码 ≠ 不能打注入" in src
+
+
+# ---------------------------------------------------------------- 5) 覆盖证明（死路必须带数）
+
+CP_PATH = REPO / "tools/webprobe/coverproof.py"
+CP = _load(CP_PATH, "coverproof_under_test")
+
+
+def test_coverproof_preset_is_the_reference_39():
+    """参照解写的是「39 条 actuator 全 404」——预设必须真是 39 条且去重。"""
+    assert len(CP.ACTUATOR_PRESET) == 39
+    assert len(set(CP.ACTUATOR_PRESET)) == 39
+    assert "/actuator/env" in CP.ACTUATOR_PRESET
+
+
+def test_coverproof_classify():
+    absent = CP.parse_absent("404")
+    assert CP.classify_item(404, 9, absent) == "absent"
+    assert CP.classify_item(200, 4, absent) == "present"
+    assert CP.classify_item(302, 0, absent) == "present"
+    assert CP.classify_item(0, 0, absent) == "error"      # 没测到 ≠ 缺席
+
+
+def test_coverproof_only_promotes_to_rejected_with_enough_absent_rows():
+    absent = CP.parse_absent("404")
+    rows = [{"item": f"/p{i}", "status": 404, "length": 9, "kind": "absent", "error": ""}
+            for i in range(39)]
+    s = CP.summarize(rows, label="actuator", absent=absent, proof_path="proof.json")
+    assert s["complete"] and s["all_absent"]
+    assert s["claim"] == "- [REJECTED] actuator×39 全 404（proof: proof.json）"
+
+    # 只有 3 条 → 低置信，且话说清楚"覆盖不足≠打不通"
+    s3 = CP.summarize(rows[:3], label="actuator", absent=absent)
+    assert not s3["complete"] and s3["claim"].startswith("- [LOW-CONF]")
+    assert "覆盖不足" in s3["claim"] and "不能判死" in s3["claim"]
+
+    # 有超时条目 → 不算覆盖完整
+    rows_to = rows[:7] + [{"item": "/x", "status": 0, "length": 0, "kind": "error", "error": "timed out"}]
+    s_to = CP.summarize(rows_to, label="actuator", absent=absent)
+    assert not s_to["complete"] and "未测到" in s_to["claim"]
+
+    # 出现 2xx → 这面多半没死
+    rows_live = rows + [{"item": "/actuator/env", "status": 200, "length": 40, "kind": "present", "error": ""}]
+    s_live = CP.summarize(rows_live, label="actuator", absent=absent)
+    assert s_live["complete"] and not s_live["all_absent"]
+    assert "很可能没死" in s_live["claim"]
+
+
+def test_coverproof_check_gate():
+    absent = CP.parse_absent("404")
+    rows = [{"item": f"/p{i}", "status": 404, "length": 9, "kind": "absent", "error": ""}
+            for i in range(39)]
+    ok, why = CP.check_proof({"label": "actuator", "absent": [404], "min_items": 8, "rows": rows})
+    assert ok and "[REJECTED]" in why
+    bad, why2 = CP.check_proof({"label": "actuator", "absent": [404], "min_items": 100, "rows": rows})
+    assert not bad and "覆盖" in why2
+
+
+def test_coverproof_selftest_passes():
+    proc = subprocess.run([sys.executable, str(CP_PATH), "--selftest"],
+                          capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, (proc.stdout + proc.stderr)[-800:]
+    assert "selftest OK" in proc.stdout
+
+
+# ---------------------------------------------------------------- 6) 台账侧的覆盖门
+
+def test_ledger_reads_coverage_count_from_line():
+    from backend.ctfagent.agents.findings_ledger import coverage_count, has_coverage
+
+    assert coverage_count("actuator×39 全 404") == 39
+    assert coverage_count("1890 个键名全 401") == 1890
+    assert coverage_count("900 个邮箱候选全未注册") == 900
+    assert coverage_count("试了一次 404") == 0
+    assert has_coverage("actuator×39 全 404") is True
+    assert has_coverage("x9 全 404") is True           # 9 条 ≥ 阈值 8
+    assert has_coverage("覆盖: 未证明（<8 条 → 低置信）") is False   # 标注不给自己凑数
+    assert has_coverage("x7 全 404") is False
+
+
+def test_ledger_tags_rejected_without_coverage(tmp_path):
+    """一次请求的否证必须被标成低置信，否则整面会被冻掉（第 4、6 面原样重演）。"""
+    from backend.ctfagent.agents.findings_ledger import append_finding
+
+    ws = str(tmp_path)
+    append_finding(ws, kind="REJECTED", fact="备份面 export-verify-key 是诱饵",
+                   evidence="平台判错 1 次")
+    append_finding(ws, kind="REJECTED", fact="actuator 面已否证", evidence="39 条路径全 404")
+    text = (tmp_path / "FINDINGS.md").read_text(encoding="utf-8")
+    tagged = [ln for ln in text.splitlines() if "备份面" in ln][0]
+    clean = [ln for ln in text.splitlines() if "actuator 面已否证" in ln][0]
+    assert "低置信" in tagged and "不得据此冻结整面" in tagged
+    assert "低置信" not in clean
+
+
+def test_digest_counts_low_confidence_rejections(tmp_path):
+    from backend.ctfagent.agents.findings_ledger import append_finding
+    from backend.ctfagent.agents.prompts import findings_digest
+
+    ws = str(tmp_path)
+    append_finding(ws, kind="REJECTED", fact="备份面 export-verify-key 是诱饵")
+    append_finding(ws, kind="REJECTED", fact="actuator 面已否证", evidence="×39 全 404")
+    digest = findings_digest(ws)
+    assert "没有覆盖面数字" in digest and "1 条" in digest
+    assert "coverproof.py run" in digest
+
+
+def test_digest_reads_low_conf_lines(tmp_path):
+    from backend.ctfagent.agents.prompts import findings_digest
+
+    ws = str(tmp_path)
+    (tmp_path / "FINDINGS.md").write_text(
+        "- [LOW-CONF] key 只试了 3 条 | 时刻: 01:01\n"
+        "- [CONFIRMED] 登录忽略密码 | 时刻: 01:02\n", encoding="utf-8")
+    out = findings_digest(ws)
+    assert "key 只试了 3 条" in out
+    assert "不冻结任何面" in out
+
+
+def test_xxe_surface_discipline_present():
+    src = _prompts_src()
+    assert "XXE 先把生效面钉死再谈变体" in src
+    assert "21 种全负" in src

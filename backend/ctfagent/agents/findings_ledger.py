@@ -158,6 +158,9 @@ def append_finding(
         line = f"- [{kind}] {fact}"
         if evidence:
             line += f" | 证据: {evidence}"
+        tag = low_confidence_tag(kind, fact, evidence)
+        if tag:
+            line += f" | {tag}"
         line += f" | 时刻: {stamp or _now_hhmm()}"
         bucket = sections.setdefault(kind, [])
         # 幂等：同内容不重复写（细节字段不同也算重复 → 比较事实主体）
@@ -171,6 +174,57 @@ def append_finding(
         return _write_sections(path, sections)
     except Exception:
         return False
+
+
+# 「覆盖面」取证：一行里要能读出「面×条数」这种数（39 条 actuator、×39、1890 条 key）
+_COVER_PATTERNS = (
+    re.compile(r"[×xX*]\s*(\d{1,5})"),                 # actuator×39 / x39
+    re.compile(r"(\d{1,5})\s*条"),                      # 39 条 / 1890 条
+    re.compile(r"(\d{1,5})\s*(?:个)?(?:候选|变体|路径|端点|键名|邮箱)"),
+)
+COVERAGE_MIN = 8          # 少于这个数只能叫"试了一下"，不能叫"打完了"
+
+
+def coverage_count(text: str) -> int:
+    """从一条台账事实里读出「这次覆盖了多少条」。读不到返回 0。"""
+    raw = str(text or "")
+    # 我们自己加的标注（`覆盖: 未证明（<8 条 …）`）不算覆盖面，否则它会把阈值自己凑满
+    for marker in ("覆盖:", "覆盖："):
+        if marker in raw:
+            raw = raw.split(marker, 1)[0]
+    best = 0
+    for pat in _COVER_PATTERNS:
+        for m in pat.finditer(raw):
+            try:
+                best = max(best, int(m.group(1)))
+            except (TypeError, ValueError):
+                continue
+    return best
+
+
+def has_coverage(text: str, minimum: int = COVERAGE_MIN) -> bool:
+    return coverage_count(text) >= minimum
+
+
+def low_confidence_tag(kind: str, fact: str, evidence: str = "") -> str:
+    """`[REJECTED]` 没带覆盖面数字时返回一句标注，带了就返回空串。
+
+    ## 为什么（CourseCrack 第 4、6 面）
+
+    参照解里每句"不通"都跟着一个数（39 条 actuator 全 404、1890 条 key 猜名、
+    900 个邮箱候选）；我们的 `[REJECTED]` 常常只有一次请求，然后整面冻结。
+    这条标注的作用不是拦下写入，而是**让"低置信"在台账里看得见** —— 摘要
+    每轮会数出还有几条这样的行，催着去补覆盖。
+    """
+    if str(kind or "").upper() != "REJECTED":
+        return ""
+    blob = f"{fact} {evidence}"
+    if has_coverage(blob):
+        return ""
+    got = coverage_count(blob)
+    return (f"覆盖: {got or '未证明'}"
+            f"（<{COVERAGE_MIN} 条 → 低置信，只能否证这一次请求，不得据此冻结整面；"
+            "补 `coverproof.py run` 后再改判）")
 
 
 def infer_kind(text: str, *, verified: bool | None = None) -> str:

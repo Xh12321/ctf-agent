@@ -151,6 +151,11 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/webprobe/method_matrix.py versions --url {U} --path {OK} --versions v1,v2,v3",
      "版本 × 方法分别差分：GET 404 不代表 PUT 404，只写不读的孤儿路由最可疑"),
 
+    ("准备把某个面写进台账当死路（actuator/备份/邮件枚举/字段猜名），或想说“这条路不通”",
+     "tools/webprobe/coverproof.py",
+     "python3 {T}/tools/webprobe/coverproof.py run --url {U} --items-file {SRC_DIR}/items.txt --label {F} --min-items 20",
+     "死路必须带覆盖面：少于阈值或有超时条目只算低置信；`check proof.json` 复核"),
+
     ("登录/找回/注册前面有图形验证码（一次性、错一次换图）",
      "tools/webprobe/authloop.py",
      "python3 {T}/tools/webprobe/authloop.py run --captcha-url {U} --login-url {U} --data '{JSON}'",

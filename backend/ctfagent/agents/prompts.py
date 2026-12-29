@@ -130,11 +130,20 @@ def findings_digest(workspace: str | None, *, limit: int = _FINDINGS_MAX_LINES) 
     keep: list[str] = []
     for line in raw.splitlines():
         t = line.strip()
-        if t.startswith("- [CONFIRMED]") or t.startswith("- [REJECTED]") or t.startswith("- [ENV]"):
+        if (t.startswith("- [CONFIRMED]") or t.startswith("- [REJECTED]")
+                or t.startswith("- [LOW-CONF]") or t.startswith("- [ENV]")):
             keep.append(t)
     if not keep:
         return ""
     shown = keep[-limit:]
+    # 每轮数一遍"低置信否证"：有几条 [REJECTED] 没带覆盖面数字（<8 条），
+    # 这些面不许冻结（参照解每条死路背后都有 39/900/1890 这种数）。
+    try:
+        from .findings_ledger import has_coverage
+        low_conf = [ln for ln in keep
+                    if ln.startswith("- [REJECTED]") and not has_coverage(ln)]
+    except Exception:
+        low_conf = []
     head = (
         "\n## 共享事实台账（同一题所有会话/工人共用，禁止重新验证）\n"
         f"来源 `{workspace}/FINDINGS.md`，共 {len(keep)} 条，显示最近 {len(shown)} 条。\n"
@@ -142,7 +151,15 @@ def findings_digest(workspace: str | None, *, limit: int = _FINDINGS_MAX_LINES) 
         "（`[REJECTED]` 只否证**那一个值/那一次请求**，不否证整面：同面换了观测通道、"
         "或当初只是值边界取错（带上了 key 名/扩展名/`xxx=` 前缀），必须重测；"
         "同面连续判错先审值边界，再考虑判死。）\n"
+        "（写 `[REJECTED]` 必须带覆盖面：`面×条数 + 判据`（如 `actuator×39 全 404`），"
+        "数由 `python3 tools/webprobe/coverproof.py run` 出并落 `proof.json`；"
+        "**没有数、数不到 8 条、或有条目超时 → 只能写 `[LOW-CONF]`**——"
+        "`[LOW-CONF]` 不冻结任何面，下一步是补覆盖，不是换战场。）\n"
     )
+    if low_conf:
+        head += (f"⚠ 上面有 {len(low_conf)} 条 `[REJECTED]` **没有覆盖面数字**"
+                 f"（如 `{low_conf[-1][:60]}`）：这些面只是「试过一次」，"
+                 "冻结前先跑 `coverproof.py run` 补条数。\n")
     return head + "\n".join(shown) + "\n"
 
 
@@ -653,6 +670,7 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 - **端点表拿到后先做一次版本/方法差分**：题面说「历史版本接口/组件留在线上」时，对每个功能路径跑 `python3 {tools_dir}/webprobe/method_matrix.py versions --url <入口> --path /api/<功能> --versions v1,v2,v3` —— `GET /v2` 404 不代表 `PUT /v2` 也 404，**只写不读的孤儿路由**（旧版 `PUT` 接受 role/userType 一类字段并回 token）是这类题最常见的一格。
 - 已有可用凭证：先消费该会话打后认证功能面（文件/下载/导出/附件/对象读写/越权）。登录/找回/注册这三个认证入口的**参数注入族**仍要各做一次对照（换耗时长/长度/响应头/报错，一次带差异证据的探测不算"回头"）；没有新证据时才按「同一族一轮最多 1 次」限流，而不是整族封死 —— 实测有题两个旗就出在登录查询里。工作区里其它题的抓包/HTML 不是本题产物。
 - 登录/查询对任意输入均 500 是 SQL 报错 oracle，不是坏题；302/Set-Cookie 差分是绕过成功信号。登录表单认证绕过首选 ' OR 1=1 LIMIT 1-- -（引号内整体作为口令框输入）；`#` 注释、用户名爆破、时间盲注已实证低效勿先用。
+- **XXE 先把生效面钉死再谈变体**：`file:/etc/passwd` 一旦回显，就固定这条通道读文件；`..` 深度/各 scheme/参数实体这类变体在一道实测题里 21 种全负 —— 不要在协议变体上连投轮次，转而把外部实体指向业务字段（`app_config.datasource.password`、`student.remark` 一类），dump 出来的是数据不是报错。
 - **认证入口带图形码 ≠ 不能打注入**：把「取码 → 识别 → 提交」做成一条命令反复用（`python3 {tools_dir}/webprobe/authloop.py run --captcha-url … --login-url … --data '{{"email":"<账号>","password":"<口令>","captchaId":"{{captcha_id}}","captchaCode":"{{code}}"}}' --token-out token.txt`），**每发一枪解一个新码**再发；不要每次手写 OCR，也不要因为「有验证码/有字段校验」把登录查询这条线整族跳过（实测两面旗就在 `login.email` 的报错注入里，第二面靠 dump 业务表的中文备注）。
 - 拿到任何会话/权限后，对全部已知路由做一次认证态重扫（含 /admin、/debug、/export、/api）：旗经常在认证后路由里，DB 拖不出旗时回应用层找。
 - 评测进度以平台题目列表为准：每次 submit 后回拉对账，本地累计计数会漂移。

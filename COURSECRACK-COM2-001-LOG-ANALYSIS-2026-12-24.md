@@ -262,3 +262,39 @@ lead 每回合只有 2 次自执行、worker 12 次动作，于是每轮都要�
 ### 9.4 这两条没解决的部分
 
 第 4、6 面（分片键名 / CSV 末行）是**值边界**问题，§8.1 已改；第 9 面参照解语料本身也没有。第 3 条纪律（死路带覆盖证明）和第 4 条（XXE 生效面写死）仍是待办 —— 它们改的是「什么时候允许写 `[REJECTED]`」，要动台账语义，比这两条重。
+
+## 10. 落地 §8.2 的第三条：死路必须带覆盖证明（2026-12-24）
+
+参照解里每句「不通」后面都跟着一个数：**39 条 actuator 全 404**、**1890 条 key 猜名**、**900 个邮箱候选全未注册**。我们这边是一句「已否证」配一次请求，然后整面冻结 —— 第 4、6 面就是这么丢掉 40 分钟的。
+
+### 10.1 工具：`tools/webprobe/coverproof.py`
+
+- `run --url <基址> [--preset actuator] [--items-file k.txt] --label <面> --out proof.json --min-items 20`
+  逐条探测（默认缺席状态 404，可 `--absent 404,403`），落一份 `proof.json`（每条：item/status/length/kind/error），并打印**一行可直接粘进台账的措辞**。
+- 判据分三档，退出码跟着走：
+  - **0** 覆盖完整（≥ 阈值）且全缺席 → 可写 `- [REJECTED] actuator×39 全 404（proof: proof.json）`
+  - **4** 覆盖完整但有非缺席条目 → **这面没死**，点名列出那几条（跳转也算「有东西」）
+  - **1** 覆盖不足（条数不到阈值 / 有超时条目）→ 只能说低置信，禁止判死
+  - **2** 连不上 → 不算覆盖证明（避免把 39 条全跑成「未测到」还当自己打完了）
+- `check proof.json --min-items N` 复核别人（或上一轮自己）落下的证明，不合格非零退出。
+- 预设 `ACTUATOR_PRESET` 就是参照解那 39 条（`/actuator/*`、`/manage/*`、jolokia、heapdump…），另有 `--items-file` 承接 1890 条键名 / 900 个邮箱那种超大枚举。
+- 自检 `--selftest` 起本地桩，断言：39 条全 404 → 判可写 `[REJECTED]`；只 3 条 → 降 `[LOW-CONF]` 且 `check` 拒绝；出现 2xx → 点名例外不算死路；连不上 → status=0 带错误串；命令行端到端真落盘（39 条 rc=0、3 条 rc=1）。
+
+真跑（本地桩，39 条里放 1 条活的）：`rc=4`，措辞 `- [LOW-CONF] actuator：39 条里 1 条不是 404，这面很可能没死，先看这几条：/actuator/env → 200 (35B)`；同一份 proof 过 `check` 也是 `rc=1`。**这就是「不许用一次请求冻一整面」的可执行版本。**
+
+### 10.2 台账侧的门（不是靠模型自觉）
+
+- `findings_ledger.py` 新增纯函数 `coverage_count()` / `has_coverage()` / `low_confidence_tag()`：从一行事实里读 `×39`、`1890 条`、`900 个候选` 这类数（阈值 8）。
+- `append_finding(kind="REJECTED", …)` 若读不到覆盖面，会在行尾追加 `| 覆盖: 未证明（<8 条 → 低置信，只能否证这一次请求，不得据此冻结整面；补 coverproof.py run 后再改判）`。写入照旧成功 —— 这条不是拦，是**让低置信在台账里看得见**。
+- 标注本身不会把阈值凑满（`coverage_count` 先切掉 `覆盖: …` 之后的自家文字，这条有测试钉住）。
+- `findings_digest()` 每轮数一遍「没有覆盖面数字的 `[REJECTED]`」，在摘要头写明 `⚠ 上面有 N 条 [REJECTED] 没有覆盖面数字 …`；同时开始收 `[LOW-CONF]` 段（此前会被整体滤掉，相当于低置信的事实进不了回合指令）。
+
+### 10.3 第四条纪律（XXE 生效面）
+
+在同一段加了一条：`file:/etc/passwd` 通就**固定这条通道**，`..` 深度/scheme/参数实体这类变体在实测题里 21 种全负，不要在协议变体上连投轮次；转而把外部实体指向业务字段（`datasource.password`、`student.remark`），dump 出来的是数据不是报错。
+
+### 10.4 验证
+
+- `test_reference_playbook.py` 扩到 **23 条**（覆盖预设 39 条、三档判定、`check` 门、自检真跑、台账读数/标注、摘要计数、`[LOW-CONF]` 可读、XXE 纪律）。
+- 全量 `pytest backend` **2793 passed / 27 skipped**；`ruff` 全过；`capindex --check` **192 条路由**最新；`local_range/e2e_demo` 闭环照跑全 ✅。
+- 唯一偶发失败是 `exec/test_output_limits.py::test_hard_limit_…`（进程组回收 + 计时的老 flaky，单跑必过，本轮两次全量里各出现一次，与本次改动无关）。
