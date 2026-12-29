@@ -3685,6 +3685,24 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                     pass
         else:
             correct = True
+        if submitted:
+            # 提交账本（COURSECRACK 复盘）：同一个「已拿 N/9」数字，说不清是哪一面出的旗，
+            # 于是 43 份日志里 90 处 thinking 在重新对账。这里把「哪一面 / 什么回执」落下来，
+            # 简报直接读账本，不再靠模型记忆。
+            try:
+                from .. import flag_ledger as _ledger
+                await _ledger.record(
+                    ctx.project_id,
+                    value=flag,
+                    verdict=("duplicate" if duplicate else "accepted" if correct else "rejected"),
+                    awarded=awarded,
+                    surface=_ledger.surface_of(
+                        args.get("node_key"), args.get("host"), args.get("evidence")
+                    ),
+                    source=str(args.get("node_key") or args.get("host") or "report_flag"),
+                )
+            except Exception:
+                pass
         if not has_bm and correct:
             ctx.flags_correct += 1
         if duplicate:
@@ -3696,6 +3714,9 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             return _text(
                 f"该 flag 此前已被平台接受；本次为重复（+0），未新增本地进度。"
                 f"当前 {ctx.flags_correct}/{ctx.flags_needed}。"
+                "\n注意：`+0` 只说明**这个值不新**，不说明**这一面采完了** —— "
+                "同一面上还没枚举完的对象/参数（列表里还有没读的 key、还有没试的端点）要继续；"
+                "面的关闭条件是「枚举到空」（列表返回 0 项 / 接口 404），不是「某个值被拒」。"
                 + (f"\n{waf_warning}" if waf_warning else "")
             )
         if not correct:

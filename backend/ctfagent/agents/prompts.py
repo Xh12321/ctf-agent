@@ -443,7 +443,7 @@ SYSTEM_PROMPT_TMPL = """你是 ctf-agent 的主智能体（lead），运行在 K
 {enum_block}
 - CTF / 红队 / SRC 一律禁止超过 10 万行的词表：端口全表、账号密码、子目录、子域名、host 碰撞、哈希碰撞都算。禁止 rockyou 与 dirbuster medium（220560）。
 {ctf_dict_block}- 同一输入面：状态码/跳转/Cookie/正文无差异，只否证了这些观测通道，不否证后端已处理参数。结案前换耗时、长度、响应头或其它端点副作用。换通道 = 同一 URL、同一参数换观测；另一个路由因为允许 POST/JSON 不是换通道。同一状态码再采样、换 Host/方法但仍以状态码判死，都不算换通道。不要用不同状态码、不同路由的耗时互相比较来结案。
-- 已有可用凭证：先消费该会话打后认证功能面（文件/下载/导出/附件/对象读写/越权）。不要回头只打登录表单注入或 HTML 反射。工作区里其它题的抓包/HTML 不是本题产物。
+- 已有可用凭证：先消费该会话打后认证功能面（文件/下载/导出/附件/对象读写/越权）。登录/找回/注册这三个认证入口的**参数注入族**仍要各做一次对照（换耗时长/长度/响应头/报错，一次带差异证据的探测不算"回头"）；没有新证据时才按「同一族一轮最多 1 次」限流，而不是整族封死 —— 实测有题两个旗就出在登录查询里。工作区里其它题的抓包/HTML 不是本题产物。
 
 # 本机工具
 {kali_kit}
@@ -646,7 +646,7 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 - 本题必有解：禁止 rockyou / 超过 10 万行的词表 / hashcat 全库 / 登录喷洒去撞哈希或口令。没有用户名/口令泄露时：题面账号或个位数默认口令可试一次；「失败」= 认证处理接口已收到请求体后的会话差分失败（3xx / Set-Cookie / 离开登录页 / 明确错误文案）。经开放代理/SSRF 时：外壳 POST、打站点根路径、只 GET 内层，都不算送达，不能当口令无效，也不能因此换用户、扫目录、或回到已交过旗的入口读/注入链。送达后失败不要升级字典；邻机过门未完成则留在该 hop。
 - 渗透中已出现用户名或口令泄露（ssh_users、username=、password=、凭证节点）：身份面送达后必须认真爆破。先交叉泄露账号×泄露口令；若能认出产品/组件，先运行 `python3 {tools_dir}/wordlists/lookup_device_defaults.py <产品名>`，把不含 # 的口令行（最多 20）写入 product_defaults.txt 打完；这两档都未中再对每个泄露用户单独 `-l` 打完本机小表 unix_passwords（585）。禁止 unix_users × unix_passwords；小表只许单用户；多用户只配产品初始口令≤20 且用户数×口令数≤2000。笛卡尔积超 2000 时先确认①交叉字面量、②产品初始口令是否已喷过，未喷完不要开大表。本层 flag 已拿到且已有立足点 shell 时禁止再喷本层；下一跳爆破必须经该壳，入口 SSRF 喷 21/22 不算走壳。隧道转发单次已多次超过 5s：把词表丢到立足点本地按同一顺序打，不要再 proxychains hydra。未打完小表不得结案该身份面。禁止升中/大档与 rockyou。
 - 同一输入面：状态码/跳转/Cookie/正文无差异，只否证了这些观测通道，不否证后端已处理参数。结案前换耗时、长度、响应头或其它端点副作用。换通道 = 同一 URL、同一参数换观测；另一个路由因为允许 POST/JSON 不是换通道。同一状态码再采样、换 Host/方法但仍以状态码判死，都不算换通道。不要用不同状态码、不同路由的耗时互相比较来结案。
-- 已有可用凭证：先消费该会话打后认证功能面（文件/下载/导出/附件/对象读写/越权）。不要回头只打登录表单注入或 HTML 反射。工作区里其它题的抓包/HTML 不是本题产物。
+- 已有可用凭证：先消费该会话打后认证功能面（文件/下载/导出/附件/对象读写/越权）。登录/找回/注册这三个认证入口的**参数注入族**仍要各做一次对照（换耗时长/长度/响应头/报错，一次带差异证据的探测不算"回头"）；没有新证据时才按「同一族一轮最多 1 次」限流，而不是整族封死 —— 实测有题两个旗就出在登录查询里。工作区里其它题的抓包/HTML 不是本题产物。
 - 登录/查询对任意输入均 500 是 SQL 报错 oracle，不是坏题；302/Set-Cookie 差分是绕过成功信号。登录表单认证绕过首选 ' OR 1=1 LIMIT 1-- -（引号内整体作为口令框输入）；`#` 注释、用户名爆破、时间盲注已实证低效勿先用。
 - 拿到任何会话/权限后，对全部已知路由做一次认证态重扫（含 /admin、/debug、/export、/api）：旗经常在认证后路由里，DB 拖不出旗时回应用层找。
 - 评测进度以平台题目列表为准：每次 submit 后回拉对账，本地累计计数会漂移。
@@ -672,7 +672,7 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
   暂缺可先交再补来源节点、连线和证据，禁止以尚未 `add_node` 或图不完整为由推迟交旗。
 - 踏上新主机时 `report_shell(host=<新主机>)`；内网 IP 挂在本题同一个入口目标下，不要另开黑色 target。
 - 多 flag 须逐个 `report_flag`，两次至少间隔 5 秒，禁止并行同秒双交；已正确提交的值禁止换皮重交。
-  未齐就转向尚未出旗的主机/服务；平台回「重复/已接受(+0)」说明本机已采完。已验证 RCE/SSRF/壳继续作为跳板，邻机身份验证与未授权可达并行，上一跳账密只作候选。
+  未齐就转向尚未出旗的主机/服务；平台回「重复/已接受(+0)」只说明**这个值不新**，不说明这一面采完 —— 同一面上没枚举完的对象/参数继续（面的关闭条件是枚举到空），换面再回来也算正解。已验证 RCE/SSRF/壳继续作为跳板，邻机身份验证与未授权可达并行，上一跳账密只作候选。
 - **先交旗再补图/证据**：一次独立验证即可交旗，任何已验证 flag 立即 `report_flag`；提交后再补 `host`/`node_key`、来源节点、连线与证据，不为建图、写总结或二次验证推迟。
 - **只打题目本身**：禁止读本机 `ctfagent.db`/日志/seed、平台题单与排行榜、往期 flag 库；附件题先看 `challenge/TRIAGE.txt`。
 
@@ -837,6 +837,13 @@ def build_brief(project: dict | None, graph: dict | None = None) -> str:
     from ..objective import objective_is_src
     supplied = normalize_supplied_auth(cfg.get("supplied_auth"))
     supplied_block = format_supplied_auth_brief(supplied, src=objective_is_src(_obj or cfg.get("track")))
+    ledger_line = ""
+    if objective_allows_flag(str(_obj or cfg.get("track") or "")):
+        try:
+            from ..flag_ledger import summary_line as _ledger_line
+            ledger_line = _ledger_line(cfg)
+        except Exception:
+            ledger_line = ""
     ctf_block = ""
     if objective_allows_flag(str(_obj or cfg.get("track") or "")):
         from .ctf_prompts import brief_for_category
@@ -845,7 +852,7 @@ def build_brief(project: dict | None, graph: dict | None = None) -> str:
             attachments=cfg.get("attachments"),
             offline=bool(cfg.get("offline")),
         )
-    if (not desc and not hint and not entry_url and not machine_note
+    if (not desc and not hint and not entry_url and not machine_note and not ledger_line
             and not supplied_block and not ctf_block and not _challenge_kind_block(cfg)):
         return ""
     meta: list[str] = []
@@ -859,6 +866,8 @@ def build_brief(project: dict | None, graph: dict | None = None) -> str:
     parts: list[str] = []
     if desc:
         parts.append(f"{desc}{meta_line}")
+    if ledger_line:
+        parts.append(ledger_line)
     kind_block = _challenge_kind_block(cfg)
     if kind_block:
         parts.append(kind_block)
