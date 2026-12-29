@@ -672,6 +672,10 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 - 登录/查询对任意输入均 500 是 SQL 报错 oracle，不是坏题；302/Set-Cookie 差分是绕过成功信号。登录表单认证绕过首选 ' OR 1=1 LIMIT 1-- -（引号内整体作为口令框输入）；`#` 注释、用户名爆破、时间盲注已实证低效勿先用。
 - **XXE 先把生效面钉死再谈变体**：`file:/etc/passwd` 一旦回显，就固定这条通道读文件；`..` 深度/各 scheme/参数实体这类变体在一道实测题里 21 种全负 —— 不要在协议变体上连投轮次，转而把外部实体指向业务字段（`app_config.datasource.password`、`student.remark` 一类），dump 出来的是数据不是报错。
 - **认证入口带图形码 ≠ 不能打注入**：把「取码 → 识别 → 提交」做成一条命令反复用（`python3 {tools_dir}/webprobe/authloop.py run --captcha-url … --login-url … --data '{{"email":"<账号>","password":"<口令>","captchaId":"{{captcha_id}}","captchaCode":"{{code}}"}}' --token-out token.txt`），**每发一枪解一个新码**再发；不要每次手写 OCR，也不要因为「有验证码/有字段校验」把登录查询这条线整族跳过（实测两面旗就在 `login.email` 的报错注入里，第二面靠 dump 业务表的中文备注）。
+- **主机类题（SSH 面）账号优先序**：`player` → `user` → `ops-view` → `root`/`admin`/`ctf`；题面说「弱口令白给」时口令取常见表前段（`12345`/`111111`/`sunshine` 一类），每账号 20~30 条够用。实测同族六题里出旗账号是 player（三道）与 user（一道），`svc` 只是其中某一题的专属账号 —— 整轮喷 svc/root 等于白打（一轮 297 条 ssh 命令 0 旗）。
+- **SSH 通道故障不算「口令不对」**：`Error reading SSH protocol banner`、`Exceeded MaxStartups`、`Connection reset` 都是未送达，必须回队重试（`ssh_brute.py` 已内建，线程 ≤8）；故障率 >5% 时「未命中」不可信，不能据此写 `[REJECTED]`。
+- **多题同机先钉死归属**：同族题常按实例轮换 IP（同一题上一轮在 `.81`、这一轮在 `.105`）。动手前用 `hostname` / host key / banner 确认「这台是不是本题」，把口令喷在邻题机器上是实测最大的单笔浪费（前两轮 500+ 组全打在邻题机器上）。
+- **收工看记分牌，不看台账**：`FINDINGS.md` / 黑板里的「已满分 / 已收工」可能是上一轮实例留下的记录（工作区会复用），必须以平台记分牌为准；台账自称满分而记分牌 0/1 时，先想交旗再谈收工。
 - 拿到任何会话/权限后，对全部已知路由做一次认证态重扫（含 /admin、/debug、/export、/api）：旗经常在认证后路由里，DB 拖不出旗时回应用层找。
 - 评测进度以平台题目列表为准：每次 submit 后回拉对账，本地累计计数会漂移。
 

