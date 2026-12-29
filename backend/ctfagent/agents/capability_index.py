@@ -445,6 +445,12 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/oob/listen.py --port 8888",
      "记录每个请求的 IP/方法/路径/请求体，响应恒 200 ok"),
 
+    ("只拿到部分旗（k<n）就要收工/交接，下一面旗的入口还没写清",
+     "backend/ctfagent/flag_ledger.py",
+     "交接里补 `remaining_entry` + `remaining_judgement` 两行"
+     "（`write_handoff` 会跑 partial_close_warning 检查）",
+     "k<n 收口必须写明下一面旗从哪个入口拿、手里已有哪条判据；只写「未拿到第二面」不算"),
+
     ("同一个 IP 上结论突然全失效 / 怀疑靶场换装或换实例",
      "tools/hostid.py",
      "python3 {T}/tools/hostid.py rotation --host 10.0.0.5 --port 80",

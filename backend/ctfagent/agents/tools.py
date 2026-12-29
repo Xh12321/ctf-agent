@@ -3517,6 +3517,14 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             _rc_note = ""
         if _rc_note:
             _h_note += "\n" + _rc_note
+        # 部分旗收口单（2026-12-24）：k<n 时必须写 remaining_entry / remaining_judgement。
+        try:
+            from ..flag_ledger import partial_close_warning as _partial_warning
+            _pc_note = _partial_warning(text, _ledger_summary(ctx.project or {}))
+        except Exception:
+            _pc_note = ""
+        if _pc_note:
+            _h_note += "\n" + _pc_note
         if _h_missing:
             _h_note += (
                 f"\n⚠ 这份交接缺「{'、'.join(_h_missing)}」"

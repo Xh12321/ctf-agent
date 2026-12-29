@@ -116,6 +116,156 @@ def closing_claim_warning(text: str, ledger: dict, *, surface: str = "") -> str:
             "（`tsecbench_status`）或直接交旗，再写收尾。")
 
 
+# ---------------------------------------------------------------- 部分旗收口单（2026-12-24）
+#
+# T-Vuls 2026-12-08 那轮，四道 2 旗题都停在 1/2 或 0/2，而交接里**没有一处**写清
+# 「下一面旗从哪个入口拿、手里已经握着哪条判据」：
+#
+#   6052343（0/2）：「唯一活体入口：http://10.0.181.144/ … 已知 admin/密保问题」——
+#                    有现状、有恢复步骤，却没有一句「第二面旗在哪」；
+#   6052959（005，0/2）：「两个 flag 均未拿到 … 唯一真实路由 GET /api/preview?url=」——
+#                    把 relay 型 SSRF 判得很清楚，但没写成「下一面旗的入口」；
+#   6053896（008，1/2）：「第二阶段 flag 仍缺」+ 内网邻居 .20/.30 —— 这条最接近合格。
+#
+# 后果是下一片会话从零重建入口。所以收口时两个字段必须显式存在：
+#   remaining_entry    下一面旗从哪个入口拿（带地址/路径/链式命令）
+#   remaining_judgement 已经握着哪条判据（"为什么相信它就在那儿"）
+# 只写"未拿到第二面旗"不算 —— 那只是把事实抄了一遍。
+
+_PARTIAL_NUM = re.compile(r"(?<![\d./])(\d{1,2})\s*/\s*(\d{1,2})(?![\d.])")
+_PARTIAL_WORDS = re.compile(
+    r"仍缺|还差|还剩|尚缺|未拿到|未夺|无\s*flag|没拿到|partial|仍\s*未\s*拿\s*到", re.I)
+# 「入口」必须是**具名**的：`remaining_entry:` / 「下一面旗入口」这类标签。
+# 只写「第二阶段 flag 在内部缓存节点（拿到壳之后从 10.0.181.144 去访问）」不算 ——
+# 那是条件计划，不是这一片能立刻打的入口（001 就是这样停的）。
+_ENTRY_LABEL = re.compile(
+    r"(remaining[\s_]?entry|下一面旗?的?入口|下一面入口|下一阶段入口|第二面旗?的?入口|"
+    r"下一个?\s*flag\s*的?入口)", re.I)
+_REMAIN_LABEL = re.compile(
+    r"(下一面|下一阶段|第二阶段|第二面|剩余\s*旗?|remaining[\s_]?entry|下一个?\s*flag|"
+    r"flag\s*[2-9]|下一面\s*flag|下一步\s*(目标|入口))", re.I)
+_ADDR = re.compile(
+    r"https?://\S+|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b|"
+    r"\b[a-z0-9][a-z0-9-]{1,30}(?:\.[a-z0-9-]{1,30}){1,3}\b|"
+    r"/[\w.\-]+/[\w.\-/]+|\bport\s*:?\s*\d{2,5}\b|/\w+\.(?:php|jsp|aspx?)\b",
+    re.I)
+_JUDGE_WORDS = re.compile(
+    r"判据|依据|CONFIRMED|已确认|已验证|证据|回执|命中|泄露|未授权|NOPASSWD|sudo|"
+    r"版本|CVE-\d{4}|指纹|可写|可读|回显|未过滤|缺失|默认口令|弱口令", re.I)
+
+
+def partial_state(text: str) -> tuple[int, int, str]:
+    """这段交接是不是在说「拿了一部分旗」。返回 `(k, n, 原话)`；不是部分则为 `(0, 0, "")`。"""
+    blob = str(text or "")
+    if not blob:
+        return 0, 0, ""
+    pairs = [(int(m.group(1)), int(m.group(2)), m.group(0)) for m in _PARTIAL_NUM.finditer(blob)]
+    for k, n, raw in pairs:
+        if 0 < n and k < n:
+            return k, n, raw
+    if pairs:                                  # 写了完整的 k/n（k>=n）以数字为准，别看话术
+        return 0, 0, ""
+    hit = _PARTIAL_WORDS.search(blob)
+    if hit:
+        return 0, 2, hit.group(0)          # 只说"仍缺/未拿到"，n 未知，按 2 旗题的最小假设
+    return 0, 0, ""
+
+
+def _concrete(addr: str) -> bool:
+    """算不算"能立刻打的地址"。
+
+    - 主机部分是 `<端口>` / `{P}` 这类占位符 → 不算（那是下一步的草稿）；
+      但 `http://10.0.0.5/api/fetch?url={P}` 这种**基址具体、只有参数是变量**的算；
+    - `127.1` 这种缺段数字 → 不算（真要用就写全 `http://127.1:8080/`，别让人猜端口）。
+    """
+    a = str(addr or "").strip()
+    if not a:
+        return False
+    core = re.sub(r"\{[^}]*\}|<[^>]*>", "", a).strip()
+    m = re.match(r"(?i)^https?://([^/\s:]+)", core)
+    host = m.group(1) if m else ""
+    if host:
+        if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
+            return True
+        if re.fullmatch(r"[\d.]+", host):
+            return False
+        return bool(re.search(r"[a-z]", host, re.I))
+    if re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b", core):
+        return True
+    if re.search(r"/[\w.\-]+/[\w.\-/]+|/\w+\.(?:php|jsp|aspx?)\b", core, re.I):
+        return True
+    return bool(re.search(r"\bport\s*:?\s*\d{2,5}\b", core, re.I))
+
+
+def _first_addr(window: str) -> str:
+    for m in _ADDR.finditer(window):
+        if _concrete(m.group(0)):
+            return m.group(0)
+    return ""
+
+
+def remaining_fields(text: str) -> tuple[str, str]:
+    """返回交接里写下的 `(remaining_entry, remaining_judgement)`；缺哪个就是空串。"""
+    blob = str(text or "")
+    entry = ""
+    # ① 具名标签（`remaining_entry:` / 「下一面旗入口」）后面跟着地址/路径
+    for m in _ENTRY_LABEL.finditer(blob):
+        window = blob[m.start(): m.start() + 220]
+        if _first_addr(window):
+            entry = window.split("\n")[0].strip()[:120]
+            break
+    # ② 「入口：<地址>」且这一行自己就提到 第二/剩余/仍缺/下一。
+    #    只认短行：真交接里「现状」是一整段压成一行（600+ 字），在那种行长里
+    #    "入口" 与 "未拿到" 同处一行纯属巧合，不能算写了下一面入口。
+    if not entry:
+        for line in blob.splitlines():
+            if len(line.strip()) > 220:
+                continue
+            if not _first_addr(line) or not re.search(r"入口|entry|打点|落脚", line, re.I):
+                continue
+            if re.search(r"下一|第二|剩余|仍缺|还差|未拿", line):
+                entry = line.strip()[:120]
+                break
+    judge = ""
+    for line in blob.splitlines():
+        if re.search(r"remaining[\s_]?judgement|判据[:：]", line, re.I):
+            judge = line.strip()[:120]
+            break
+        if _JUDGE_WORDS.search(line) and len(line.strip()) >= 12:
+            judge = line.strip()[:120]
+            break
+    return entry, judge
+
+
+def partial_close_warning(text: str, ledger: dict | None = None) -> str:
+    """k<n 收口时，`remaining_entry` / `remaining_judgement` 缺失就提醒。"""
+    k, n, phrase = partial_state(text)
+    if not n or k >= n:
+        return ""
+    entry, judge = remaining_fields(text)
+    try:
+        accepted = int((ledger or {}).get("accepted") or 0)
+    except (TypeError, ValueError):
+        accepted = 0
+    if not phrase:
+        phrase = f"{k}/{n}"
+    elif accepted > k:
+        k = accepted                          # 台账比交接新：以台账为准
+    miss = []
+    if not entry:
+        miss.append("`remaining_entry`（下一面旗从哪个入口拿：地址/路径/端口/链式命令）")
+    if not judge:
+        miss.append("`remaining_judgement`（手里已经握着哪条判据，凭什么相信它在那儿）")
+    if not miss:
+        return ""
+    return ("⚠ 部分旗收口（交接写的是「" + phrase + f"」，本题 {n} 面）：缺 " + "、".join(miss) + "。"
+            "实测 T-Vuls 那轮四道 2 旗题全部停在 1/2 或 0/2，交接里只有「现状 + 恢复步骤」，"
+            "下一片会话只能从零重建入口。收口时补两行即可：\n"
+            "  - remaining_entry：例如 `GET http://H/api/fetch?url={P}` / `192.168.203.20:8080`；\n"
+            "  - remaining_judgement：例如「relay 型 SSRF 已 CONFIRMED，内层 4096 截断但不影响读文本页」。\n"
+            "只写「第二面旗未拿到」不算 —— 那只是把事实抄了一遍。")
+
+
 def surface_of(node_key: object = "", host: object = "", evidence: object = "") -> str:
     """旗是哪个面出的：优先节点，其次主机，最后证据首段。"""
     for raw in (node_key, host, evidence):
