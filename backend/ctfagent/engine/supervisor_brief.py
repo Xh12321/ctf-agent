@@ -74,6 +74,9 @@ class SupervisorFacts:
     # 题目级时间盒（2026-12-24）：按 分数×难度 算的"这一题到点该交账"一行。
     # 由调用方用 `timebox.line_for_project()` 填；空串=不是评测题或还没到 80%。
     timebox_line: str = ""
+    # 端口形态闸（2026-12-24）：台账里出现"受管端口开了"但无协议级证据时的一行。
+    # 由调用方用 `portform.line(findings_digest(ws))` 填；空串=没有问题。
+    portform_line: str = ""
 
 
 _CLAIM_RE = re.compile(
@@ -1013,6 +1016,8 @@ def _facts_block(facts: SupervisorFacts) -> str:
     ]
     if (facts.timebox_line or "").strip():
         lines.append(facts.timebox_line.strip())
+    if (facts.portform_line or "").strip():
+        lines.append(facts.portform_line.strip())
     lines += [
         f"- 当前入口：{facts.current_entry or '（未填）'}"
         + (

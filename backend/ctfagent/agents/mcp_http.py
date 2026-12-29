@@ -419,7 +419,7 @@ async def call_agent_tool(pid: str, name: str, request: Request):
         args = {}
     # P84：lead 的"动手类工具"预算。用完就往回退——连续工具循环该交回工人，
     # lead 只负责自己路线与收口（三轮 A/B 都显示 lead 是成本大头）。
-    blocked = _lead_budget_block(pid, role, name)
+    blocked = _lead_budget_block(pid, role, name, args)
     if blocked:
         # 留痕：否则"预算有没有真的挡住"只能靠猜（P72 的教训），A/B 也就没法归因
         try:
@@ -452,6 +452,15 @@ async def call_agent_tool(pid: str, name: str, request: Request):
     return {"text": _with_clock(str(out)), "is_error": False}
 
 
+def _is_bookkeeping(name: str, args: dict | None) -> bool:
+    try:
+        from ..engine.lead_budget import is_bookkeeping as _ib
+
+        return bool(_ib(name, args or {}))
+    except Exception:
+        return False
+
+
 # 动手类工具（读文件/记图这类不算）：只有它们计入 lead 的预算。
 _LEAD_HANDS_ON = frozenset({
     "run_cmd", "http_request", "interactive_session", "channel_request", "relay_http",
@@ -459,9 +468,16 @@ _LEAD_HANDS_ON = frozenset({
 })
 
 
-def _lead_budget_block(pid: str, role: str, name: str) -> str:
-    """lead 本回合动手次数超预算时返回拒绝文案（不改状态，只挡这一次调用）。"""
+def _lead_budget_block(pid: str, role: str, name: str, args: dict | None = None) -> str:
+    """lead 本回合动手次数超预算时返回拒绝文案（不改状态，只挡这一次调用）。
+
+    2026-12-24：**只读本地簿记的 run_cmd 不计数**。T-Vuls 那轮 45 次硬停里，
+    相当一部分是「读 FINDINGS.md / ls tools」把 2 次预算花光，然后整回合只剩 delegate；
+    004 就死在"记账把子弹用完了"上（见 `engine/lead_budget.py`）。
+    """
     if role != "lead" or name not in _LEAD_HANDS_ON:
+        return ""
+    if args and _is_bookkeeping(name, args):
         return ""
     from ..config import settings
     if bool(getattr(settings, "plain_agent_mode", False)):

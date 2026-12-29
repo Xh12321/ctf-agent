@@ -16,7 +16,7 @@
 这一轮不是「打不动」，是**四件事把进攻面掐住了**，每条都能指着日志说：
 
 1. **靶场是按槽位轮转的，我们按「常驻靶机」打。** `.144:80` 在 31 分钟里换装了五次：Logic Vault（13:56）→ VM Maze（13:59）→ 百秀 baixiu（14:03）→ 广电视听（14:09）→ Loader Labyrinth（14:15 起）。10 题只摊在 **3 个 IP**（`.144/.145/.146`）上，谁先开的会话都不保证还在打自己那题。（§4）
-2. **预算是「每回合 2 次自有动作 + 每工人 12 次动作」，而它被记账动作吃掉了。** 45 次「本回合你自己动手的预算（2 次）已经用完」，其中典型是编排器把仅有的 2 次花在读台账/盘点上；工人 12 次里有 **96 次 read_file 是在回读被摘要过滤掉的原始终端输出**（"输出摘要" 156 次）。004 就是这么死的：**工人刚写好 `diagfuzz.py`（就是参照解那条路），13:59:26 发出 fuzz 命令后整题静默 8 分 47 秒；另一个工人把 12 次预算花在回读摘要上，被判 12/12 耗尽后收尾，没有下一轮。**（§3、§8-F9）
+2. **预算是「每回合 2 次自有动作 + 每工人 12 次动作」，而回合大半花在确认与回读上。** 45 次「本回合你自己动手的预算（2 次）已经用完」；另有 **96 次 `read_file` 是在回读被摘要过滤掉的原始输出**（"输出摘要" 156 次，`read_file` 本身不占动作预算，但占回合与上下文）。004 就是这么死的：**工人刚写好 `diagfuzz.py`（就是参照解那条路），13:59:26 发出 fuzz 命令后整题静默 8 分 47 秒；另一个工人把 12 次预算花在回读摘要上，被判 12/12 耗尽后收尾，没有下一轮。**（§3、§8-F9）
 3. **「端口开但形态没判」直接弃题两次。** 007 与 009 都扫到 `9000/tcp open`，都写成「形态符合 php-fpm/FastCGI 的候选」，然后**两题都没试 FastCGI**。而参照解里 009 的整条链就是「未授权 php-fpm:9000 → `auto_prepend_file=php://input` 任意 PHP 执行 → flag1 → Redis flag2」。（§6、§8-F8）
 4. **拿到 1/2 就停了。** 001（13:57:10 拿旗1，13:58:08 收工）、002（13:57:46 拿旗1，13:58:08 收工，最后一句是"发现隐藏共享 `sql`"）——两次都停在「第二面旗的入口刚亮」的位置，且没有接班人。（§5、§8-F11）
 
@@ -62,7 +62,7 @@
 
 - 工具分布：`run_cmd` 640、`read_file` 205、`http_request` 157、`add_node` 135、`add_edge` 65、`delegate` 34、`intel_read` 29、`write_file` 22、`note` 19、`kb_search` 13、`intel_share` 13、`submit_methods` 7、`propose_intents` 7、`resolve_intent` 6、`edit_file` 6。
 - 预算类硬停：`本回合你自己动手的预算（2 次）已经用完` 出现 **45 次**（含同一回执重复展示）；`研究工具预算已用完（12 次）` **22 次**；`动作工具预算已用完（12/12）` **7 次**。
-- **回读税**：`输出摘要`（筛选视图）156 次、`不要重跑命令` 155 次、`read_file` 打向 `raw/*` 摘录 **96 次**（= read_file 的 47%）。典型台词：`"The output summarization hid the details. Let me read the raw file."`
+- **回读税**：`输出摘要`（筛选视图）156 次、`不要重跑命令` 155 次、`read_file` 打向 `raw/*` 摘录 **96 次**（= read_file 的 47%）。注意口径：`read_file` **不在** `ACTION_TOOL_NAMES` 里、不吃动作预算，它吃的是**回合墙钟与上下文**；动作预算被真实动作与追 trace 吃掉。典型台词：`"The output summarization hid the details. Let me read the raw file."`
 - `【重复请求】60s 内已打过` **87 次**（去重门在正常工作，但也把「换箱后重测」记成了重复——见 §8-F10）。
 - 图拒写回环地址 **16 次**：`⛔ 不要把本机控制台 127.0.0.1 写入攻击图`——004 的 worker 因此多花 2 次动作改文案。
 - `delegate` **34 次全部只回执**：`已排给 web-exploit，本回合会尽快派工：…`，**不回结果**；编排器侧没有 join，只能靠下一轮读黑板。
@@ -156,7 +156,7 @@
 - 判定：`open → 形态待判` 不是结论；`9000` 的形态判据是 FCGI `GET_VALUES` ping / 空 params 基线 / `PHP_VALUE` 注入三连，工具仓库里本来就有（`tools/webprobe/fastcgi.py`）。
 
 ### F9 预算被"回读摘要"与"动作口断轮"吃掉（调度账）
-- 证据：`输出摘要` 156 次、`read_file → raw/*` 96 次；004 的两个工人分别以两种方式断在同一处：一个 13:59:26 发出 `diagfuzz.py` 后无结果、整题静默 527s；另一个在 12 次预算里的后半段全用来「读摘要 → 回读 raw → 再回读」（`The output summarization hid the details`），14:00:13 被判 12/12 耗尽后才写结论。全局 18/96 会话以未执行 `tool_call` 结束。
+- 证据：`输出摘要` 156 次、`read_file → raw/*` 96 次（`read_file` 不占动作预算，占回合与上下文）；004 的两个工人分别以两种方式断在同一处：一个 13:59:26 发出 `diagfuzz.py` 后无结果、整题静默 527s；另一个在 12 次预算里的后半段全用来「读摘要 → 回读 raw → 再回读」（`The output summarization hid the details`），14:00:13 被判 12/12 耗尽后才写结论。全局 18/96 会话以未执行 `tool_call` 结束。
 - 后果：赢面最大的那一步恰好是没跑成的那一步。
 
 ### F10 换箱后「重复请求」门与守卫双向误伤（环境账）
@@ -226,3 +226,121 @@ grep -l "该 flag 已记录" /tmp/tvul/self-log/*.json
 ```
 
 > flag 全文、evidence 哈希、`vpn_config`/`接入提示词` 一类配置**不在本文件记录**；本复盘只引用判据与原话。
+
+---
+
+## 11. 建议 #1 已落地：端口形态闸（2026-12-24）
+
+### 11.1 为什么是这一条
+
+007 与 009 的两句台账原话，是同一轮里最便宜的两个满分缺口：
+
+```
+007：9000/tcp open cslistener?（curl 打 9000 无任何 HTTP 状态行，符合 PHP-FPM FastCGI 监听特征）
+009：top-1000 仅 80 与 9000（HTTP 请求直接 Connection reset by peer，形态符合 php-fpm/FastCGI…）
+```
+
+两题都写成「形态符合」，都没有下一步；而参照解里 009 的整条链起点就是这一步
+（未授权 php-fpm:9000 → `PHP_VALUE: auto_prepend_file=php://input` → 任意 PHP → flag1 → Redis flag2）。
+`open` 是扫描回执，「符合/疑似」是猜测——**两者都不是结论**。
+
+### 11.2 口径（`backend/ctfagent/portform.py`）
+
+- 只管**受管非 Web 端口**：`9000 6379 3306 11211 27017 5432 2375 9200`（80/443/8080 一律不管，避免噪声）。
+- `open_ports()`：只认已经判定为开的回执（`9000/tcp open`、`OPEN: [9000]`、`9000 端口开放`）。
+- `candidate_ports()`：宽一档——扫描语境行（含 `端口` / `top-1000` / `nmap` / `open`）里出现的受管端口也算，
+  专门兜 009 那种「top-1000 仅 80 与 9000」的写法。
+- 形态证据必须**落在同一行**且与端口同族接上：`fastcgi.py baseline|fuzz`、`FCGI_*`、`auto_prepend_file`、
+  `+PONG`、`redis-cli`、`mysql_native_password`、`ismaster`、`STAT pid`……同一行只有「符合/疑似」不算。
+- **还要分「回执」与「计划」**：真台账里这两者贴得极近 —— 置顶的 KB 提示（`→ python3 …/fastcgi.py baseline <rpc>`）、
+  模型自己写的 `Plan: use fastcgi.py to baseline, then read /etc/passwd`、以及真的执行回执
+  （`fastcgi.py baseline 10.0.181.144:9000 -> canned 200`）。判定要求**有结果/确认标记**（`rc=`、`->`、`canned`、
+  `+PONG`、`uid=`、`已确认`…）且**不含意图标记**（`禁止/下一步/计划/Plan/建议/→`）。
+  没有这一条，笔记本里写着「下一步该跑 fastcgi.py」就能把闸骗过去——这是回放时踩出来的第一个假阴性。
+- 输出恒为一行；无问题返回空串（不制造噪声）。
+
+### 11.3 真数据回放
+
+```
+$ python3 tools/portform.py --file /tmp/007-ledger.md --line   # 从 self-log 里抠出的 007 真台账
+⚠ 端口形态未判：9000（FastCGI/php-fpm） 已判 `open`，但台账里没有协议级证据——「符合/疑似」不是结论。
+先跑一次形态基线再写死路：tools/webprobe/fastcgi.py baseline|fuzz；未授权 = 任意 PHP（auto_prepend_file=php://input）。  rc=4
+
+$ python3 tools/portform.py --file /tmp/009-ledger.md --line   # 009 的真实片段（含 KB 提示与 Plan 各一条）
+（同上，rc=4）                                                # 提示/计划没有被当成回执
+
+$ # 把参照解那一步的执行回执补进台账后
+$ python3 tools/portform.py --file 009-ledger-fixed.md --line
+（空）  rc=0
+```
+
+跨端口串行污染也挡住了：`9000/tcp open` 行上没有证据、`6379` 行上有 `+PONG` 时，只报 9000。
+
+### 11.4 接线（四处，不是只加一个模块）
+
+| 位置 | 改了什么 |
+|---|---|
+| `agents/tools.py` `write_handoff` | 收工门旁边多一句：交接/台账里「开了但没判」的端口当场顶回来 |
+| `engine/supervisor_brief.py` | `SupervisorFacts.portform_line`，`_facts_block()` 只在非空时插一行 |
+| `engine/supervise.py` | 组 facts 时 `portform.line(findings_digest(ws))` |
+| `agents/prompts.py` | 一条纪律：`open` 之后必须判形态，附 9000/6379/3306/11211 的形态基线命令 |
+| `tools/portform.py` | CLI，`--line` 输出一行、rc=4 表示还有未判；`--selftest` 5 例 |
+| `agents/capability_index.py` | 新路由（193 → **194** 条），`tools/CAPABILITIES.md` 已重生成 |
+
+### 11.5 验证
+
+`backend/ctfagent/test_portform.py` **15 条**（含 007/009 原话回放、提示/计划 vs 回执、补证据归零、串行污染、接线与提示词）。
+`pytest backend` **2856 passed / 30 skipped**（唯一失败 `test_capability_discovery.py::real_repo` 是沙箱缺
+`requests` 给**系统** python3，与本改动无关）；`ruff` 全过；`capindex --check` 194 条。
+
+### 11.6 这一条没解决什么
+
+它只保证「不会再拿『符合』当结论收工」，**不保证模型真去跑 FastCGI**——那是提示词与预算的事。
+另外它读的是台账/交接文本；台账本身不写端口时（比如只在 raw 输出里扫到）它看不见。
+
+---
+
+## 12. 建议 #2 已落地：动作口续跑（2026-12-24）
+
+### 12.1 精确口径（比我 §3 里那版更准）
+
+原来我按「最后一条 item 是不是 `tool_call`」数出 **18/96**。按**序号配对**（调用数 > 结果数）重数：
+
+- **21/96 会话有一发调用没有结果**（其中 18 份最后一条就是 `tool_call`，另 3 份是「同一回合并发两发、只回了一发」，
+  例如 008 的 14:30:53 `run_cmd` + `report_shell` 只回了前者）；
+- **3 份**是「结果回来了但收尾前静默 >180s」；
+- 合计 **24/96 = 25%** 的会话有尾巴问题。004 那次静默是 **527 秒**。
+
+### 12.2 模块与入口
+
+`backend/ctfagent/engine/tail_resume.py`（纯函数）：`pending_call()` / `silent_tail()` / `verdict()` / `line()`。
+`line()` 只产出一行，形状与 `timebox` 一致：
+
+```
+⏱ 上一回合停在动作口：`run_cmd python3 diagfuzz.py` 发出后没有结果。本回合第一条动作必须是
+**原样重放它**（不改参数、不重新规划）；若它已知会慢，先降超时/分片，再写结论。
+```
+
+`tools/tailresume.py`：`--session` / `--dir` 批扫 self-log，`--only-bad` 只列有问题的，`--lines` 出可粘的一行；
+`--selftest` 4 项。对 96 份日志真跑：`24/96 份会话有尾巴问题`。
+
+### 12.3 记账不吃动手预算（`engine/lead_budget.py`，如实写的"小账"）
+
+那 45 次「2 次预算已用完」里，有多少是记账吃掉的？**用真数据量了一遍：lead 的 `run_cmd` 共 463 次，
+其中只读本地簿记的 22 次（5%）**。所以这条闸是**小账**：它把 `cat FINDINGS.md | head`、`ls tools`、
+`cat BRIEF.md chain.json` 这类从预算里摘出去（绝对路径只豁免工作区与 `/tmp`；出现 curl/nmap/ssh/`http://` 一律不豁免），
+省下的是每次 1 发子弹，不是结构性问题。
+
+**结构性问题在别处**：`read_file` 本来就不在 `ACTION_TOOL_NAMES` 里，它不吃预算但吃回合与上下文；
+004 的第二个工人是把 12 次真实动作花在「追 `.http_trace.jsonl` + 回读 raw」上。
+
+### 12.4 验证
+
+`test_tail_resume.py` 9 条 + `test_lead_budget_bookkeeping.py` 4 条（含不豁免的边界：`cat /etc/passwd`、
+`ls /usr/share/wordlists`、`curl`、`python3 ... fastcgi.py` 都不豁免）。
+
+### 12.5 这一条没解决什么（下次接线的位置）
+
+`tail_resume` 目前只是**判定 + 一行话 + CLI**，运行时还没有插入点：
+它需要「新回合开始时能读到上一回合的调用/结果序列」。可行的位置是 `engine/loop.py` 开轮时读上一轮事件，
+把 `line()` 塞进回合指令第一行——这一步没做，别当成已经生效。

@@ -3499,6 +3499,16 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             _close_note = ""
         if _close_note:
             _h_note += "\n" + _close_note
+        # 端口形态闸（2026-12-24）：交接里说"9000/6379 形态符合…"却拿不出协议级证据时，
+        # 把话顶回去。T-Vuls 那轮 007 与 009 都是这样停在 php-fpm 门口的。
+        try:
+            from ..portform import warning as _portform_warning
+            from .prompts import findings_digest as _findings_digest
+            _pf_note = _portform_warning(text, _findings_digest(ctx.workspace_dir))
+        except Exception:
+            _pf_note = ""
+        if _pf_note:
+            _h_note += "\n" + _pf_note
         if _h_missing:
             _h_note += (
                 f"\n⚠ 这份交接缺「{'、'.join(_h_missing)}」"

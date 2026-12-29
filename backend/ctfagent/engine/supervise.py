@@ -1878,6 +1878,15 @@ class LoopSupervisor:
             _tbox = _timebox_line(project or {}, no_progress=self.no_progress)
         except Exception:
             _tbox = ""
+        # 端口形态闸（2026-12-24）：T-Vuls 那轮 007/009 都写了"9000 形态符合 php-fpm"就收工，
+        # 而参照解的整条链起点正是这一步。台账里"开了但没判形态"的端口，简报要挂一句。
+        try:
+            from pathlib import Path as _Path
+            from ..portform import line as _portform_line
+            from ..agents.prompts import findings_digest as _findings_digest
+            _pform = _portform_line(_findings_digest(str(_Path(settings.workspaces_dir) / self.project_id)))
+        except Exception:
+            _pform = ""
         facts = SupervisorFacts(
             quality=quality,
             infra=infra,
@@ -1903,6 +1912,7 @@ class LoopSupervisor:
             correct_flags=correct_flags,
             wrong_flags=wrong_flags,
             timebox_line=_tbox,
+            portform_line=_pform,
         )
         brief_kw = dict(
             project_id=self.project_id, run_id=self.run_id, objective=self.objective,

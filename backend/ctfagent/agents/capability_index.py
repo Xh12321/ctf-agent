@@ -445,6 +445,11 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/oob/listen.py --port 8888",
      "记录每个请求的 IP/方法/路径/请求体，响应恒 200 ok"),
 
+    ("台账/交接里写了「9000/6379 形态符合…」但拿不出协议级证据",
+     "tools/portform.py",
+     "python3 {T}/tools/portform.py --file FINDINGS.md",
+     "open 不是结论：rc=4 表示还有「开了但没判」的端口；先跑形态基线再写死路"),
+
     ("端口扫出 9000 等非 Web 端口，直连像 php-fpm",
      "tools/webprobe/fastcgi.py",
      "python3 {T}/tools/webprobe/fastcgi.py baseline {RPC}",
