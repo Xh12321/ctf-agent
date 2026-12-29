@@ -5586,29 +5586,39 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 except Exception:
                     _turn_marks = {}
                 _turn_t0 = time.monotonic()
-                result = await _run_turn_guarded(
-                    agent, instruction, turn_timeout, hang_sec=hang_sec,
-                    project_id=project_id, worker_splits=worker_splits,
-                    worker_instruction=worker_instruction,
-                )
-                # 「耗时长的零动作回合」在事件流里本来是隐形的（没跑工具 → 没有 tool 事件），
-                # 于是下一回合的空转检测看到的和上一回合一模一样。这里落一条 turn_stat，
-                # 让 engine/antispin.detect_dead_turn 有据可判（23 个零动作会话烧掉 121,390 tok）。
+                result: dict = {}
+                _turn_cut = False
                 try:
-                    _secs = max(0.0, time.monotonic() - _turn_t0)
-                    _r = result if isinstance(result, dict) else {}
-                    await emit(project_id, "turn_stat",
-                               {"tool_uses": int(_r.get("tool_uses") or 0),
-                                "secs": round(_secs, 1),
-                                "text_chars": len(str(_r.get("text") or "")),
-                                # 被墙钟/调度砍断的回合要能和"模型自己收尾"区分开：
-                                # 96 份日志里 30 个会话以 timeout 关，跨度合计 161 分钟（占全程 70%）。
-                                "forced_close": bool(_r.get("forced_close")),
-                                "error": str(_r.get("error") or "")[:80],
-                                "goal_reached": bool(_r.get("goal_reached"))},
-                               run_id=rid)
-                except Exception:
-                    pass
+                    result = await _run_turn_guarded(
+                        agent, instruction, turn_timeout, hang_sec=hang_sec,
+                        project_id=project_id, worker_splits=worker_splits,
+                        worker_instruction=worker_instruction,
+                    )
+                except asyncio.TimeoutError:
+                    # 墙钟到点：_run_turn_guarded 抛异常而不是返回，所以回合统计要放在
+                    # finally 里 —— 否则"被砍断"恰好是唯一量不到的那一类。
+                    _turn_cut = True
+                    raise
+                finally:
+                    # 「耗时长的零动作回合」在事件流里本来是隐形的（没跑工具 → 没有 tool 事件），
+                    # 于是下一回合的空转检测看到的和上一回合一模一样。这里落一条 turn_stat，
+                    # 让 engine/antispin.detect_dead_turn 有据可判（23 个零动作会话烧掉 121,390 tok）。
+                    try:
+                        _secs = max(0.0, time.monotonic() - _turn_t0)
+                        _r = result if isinstance(result, dict) else {}
+                        await emit(project_id, "turn_stat",
+                                   {"tool_uses": (-1 if _turn_cut
+                                                  else int(_r.get("tool_uses") or 0)),
+                                    "secs": round(_secs, 1),
+                                    "text_chars": len(str(_r.get("text") or "")),
+                                    # 被墙钟/调度砍断的回合要能和"模型自己收尾"区分开：
+                                    # 96 份日志里 30 个会话以 timeout 关，跨度合计 161 分钟（占全程 70%）。
+                                    "forced_close": bool(_turn_cut or _r.get("forced_close")),
+                                    "error": str(_r.get("error") or "")[:80],
+                                    "goal_reached": bool(_r.get("goal_reached"))},
+                                   run_id=rid)
+                    except BaseException:      # 含 CancelledError：统计失败绝不能盖掉原异常
+                        pass
                 # P67-F2：主手本回合结论落黑板（压缩 + 持久化，下一回合可读）。
                 try:
                     _persist_turn_digest(agent, result)
@@ -7527,7 +7537,9 @@ async def _tail_resume_note(project_id: str, *, min_age: float = 20.0) -> str:
 
         rows = await _db.fetchall(
             "SELECT type, payload, ts FROM events WHERE project_id=? "
-            "AND type IN ('tool','tool_result') ORDER BY id DESC LIMIT 14",
+            # turn_stat 也读：`forced_close` 是"这一回合被墙钟砍断"的直接证据，
+            # 有它才能在结果文本没写超时时也判出来（30/96 个会话就是这么关的）。
+            "AND type IN ('tool','tool_result','turn_stat') ORDER BY id DESC LIMIT 15",
             (pid,),
         )
     except Exception:
@@ -7537,19 +7549,38 @@ async def _tail_resume_note(project_id: str, *, min_age: float = 20.0) -> str:
     import time as _time
 
     items = []
+    # 只认**最后一条事件就是 turn_stat** 的情况：tool 事件在它之后就说明这是旧回合的标记，
+    # 不能拿来判"上一回合被砍"。
+    forced = False
+    if str(rows[0].get("type") or "") == "turn_stat":
+        try:
+            _fp = rows[0].get("payload")
+            _fp = json.loads(_fp or "{}") if isinstance(_fp, str) else (_fp or {})
+            forced = bool((_fp or {}).get("forced_close"))
+        except Exception:
+            forced = False
     for r in reversed(rows):
         try:
             pl = json.loads(r["payload"] or "{}") if isinstance(r["payload"], str) else (r["payload"] or {})
         except Exception:
             pl = {}
+        kind = str(r.get("type") or "")
+        if kind == "turn_stat":
+            continue
         args = pl.get("args") if isinstance(pl.get("args"), dict) else {
             k: pl.get(k) for k in ("command", "url", "path", "text") if pl.get(k)
         }
         items.append({
-            "kind": "tool_call" if str(r.get("type")) == "tool" else "tool_result",
+            "kind": "tool_call" if kind == "tool" else "tool_result",
             "name": str(pl.get("tool") or pl.get("name") or ""),
             "args": args or {},
             "at": r.get("ts"),
+            # 「被砍断」要看结果本身说了什么：超时/被杀/进程组结束。
+            "text": str(pl.get("stdout_preview") or pl.get("text") or "")[:600],
+            "reason": str(pl.get("reason") or ""),
+            "exit_code": pl.get("exit_code"),
+            "category": str(pl.get("category") or ""),
+            "stderr": str(pl.get("stderr_preview") or "")[:300],
         })
     try:
         from . import tail_resume
@@ -7561,9 +7592,9 @@ async def _tail_resume_note(project_id: str, *, min_age: float = 20.0) -> str:
             last_age = cur - float(items[-1].get("at") or 0)
         except (TypeError, ValueError):
             last_age = min_age
-        if last_age < min_age:
+        if last_age < min_age and not forced:
             return ""
-        v = tail_resume.verdict(items)
+        v = tail_resume.verdict(items, forced=forced)
         note = tail_resume.line(v)
     except Exception:
         return ""

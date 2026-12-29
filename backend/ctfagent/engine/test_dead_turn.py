@@ -100,3 +100,10 @@ def test_turn_stat_carries_whether_the_turn_was_cut():
     block = src[i:i + 900]
     for key in ('"forced_close"', '"error"', '"goal_reached"'):
         assert key in block, key
+
+
+def test_cut_turn_is_not_a_dead_turn():
+    """被墙钟砍断的回合工具数是 -1（未知），不能算成"只思考没动作"。"""
+    rows = [{"type": "turn_stat", "payload": {"tool_uses": -1, "secs": 420, "forced_close": True}}]
+    assert detect_dead_turn(rows) is None
+    # 而被砍的标记本身要被 tail_resume 用上 —— 那边由 test_tail_resume 锁着

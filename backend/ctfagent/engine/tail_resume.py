@@ -15,6 +15,11 @@
 ## 口径
 
 - `pending_call`：最后一个 `tool_call` 之后没有配对的 `tool_result`（按序号配对，容错重试）。
+- `cut_mid_action`：结果回来了，但回的是**执行器把它砍了**（`exit_code=-1` 或
+  `reason` 属于 timeout/no_activity/killed）—— 或回合被 `turn_stat.forced_close` 标成强制收口。
+  这是"被墙钟砍断"那条路；T-Vuls 96 份日志里 30 个会话以 timeout 关、占全部会话时间 70%。
+  **只认执行器证据，不认文本**：`curl timed out`、`timeout 15s …`（exit 124）是目标慢/自己设的超时，
+  要换手法而不是重放。
 - `silent_tail`：最后一步与 session 收尾之间超过 `min_silence` 秒。
 - 只回"该重放什么"，不判"为什么断"——断因可能是墙钟、可能是 abort、可能是挂死。
 """
@@ -22,9 +27,85 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import re
 from typing import Any, Iterable
 
 DEFAULT_MIN_SILENCE = 180.0
+
+# 「这一发不是失败了，是被砍了」的标记。普通失败（connection refused / exit 1）不算 ——
+# 那种要换手法，不是要重放。
+_CUT_REASONS = {"timeout", "no_activity", "killed", "cancelled", "aborted", "forced"}
+
+
+def _result_of(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for it in reversed(items):
+        if str(it.get("kind") or "") == "tool_result":
+            return it
+    return None
+
+
+def _last_call_of(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    for it in reversed(items):
+        if str(it.get("kind") or "") == "tool_call":
+            return it
+    return None
+
+
+def _cut_error(res: dict[str, Any] | None) -> str:
+    """结果里能证明"这一发是被执行器砍的"的标签（空串=不像被砍）。
+
+    **判据只有两条**（都不能靠"文本里出现 timeout"）：
+
+    1. `exit_code == -1`：执行器的超时/硬限路径就是 `exit_code=-1` + stderr
+       `timeout after Ns … process group killed`（`exec/runner.py`）；
+    2. `reason` 属于执行器自己的分类（timeout / no_activity / killed …）。
+
+    为什么不用文本：`curl: (7) timed out`、`timeout 15s curl …`（exit 124）都是
+    **目标慢**或**模型自己设的超时**，那是要换手法/调参数，不是"回合被砍，
+    下一回合接着打"。误报一次，模型就会把整段推理重做一遍。
+    """
+    if not isinstance(res, dict):
+        return ""
+    reason = str(res.get("reason") or "").strip().lower()
+    if reason in _CUT_REASONS:
+        return reason
+    try:
+        code = res.get("exit_code")
+        if code is not None and int(code) == -1:
+            return "killed(exit=-1)"
+    except (TypeError, ValueError):
+        pass
+    return ""
+
+
+def cut_at(items: list[dict[str, Any]], *, forced: bool = False) -> dict[str, Any] | None:
+    """回合是否"干到一半被砍断"（结果回来了，但回的是超时/被杀）。
+
+    ## 为什么单列这一种
+
+    `pending_call` 只覆盖"结果根本没回来"。但墙钟砍断更常见的形状是**结果回来了**，
+    内容是 timeout / killed / 进程组已结束 —— 这时 `pending_call` 是 None，
+    `silent_tail` 也未必够 180s，于是下一回合**一句提示都没有**，模型只能重读日志。
+    T-Vuls 96 份日志里 30 个会话以 timeout 关、占全部会话时间 70%，就是这一类。
+
+    `forced=True`（回合被 `turn_stat.forced_close` 标成强制收口）时同样命中：
+    即便结果文本没写超时，只要"最后一条动作之后没有新动作"就按被砍处理。
+    """
+    if not items:
+        return None
+    call = _last_call_of(items)
+    if call is None:
+        return None
+    res = _result_of(items)
+    err = _cut_error(res)
+    if not err and not forced:
+        return None
+    return {
+        "name": str(call.get("name") or ""),
+        "args": call.get("args") if isinstance(call.get("args"), dict) else {},
+        "error": err or "forced_close",
+        "forced": bool(forced),
+    }
 
 
 def _items(steps: Iterable[Any]) -> list[dict[str, Any]]:
@@ -101,11 +182,16 @@ def verdict(
     closed_at: Any = None,
     *,
     min_silence: float = DEFAULT_MIN_SILENCE,
+    forced: bool = False,
 ) -> dict[str, Any]:
-    """这一回合的尾巴形状：`pending_call` / `silent_tail` / 空。"""
+    """这一回合的尾巴形状：`pending_call` / `cut_mid_action` / `silent_tail` / 空。"""
     pend = pending_call(steps)
     if pend is not None:
         return {"reason": "pending_call", "pending": pend, "silence": silent_tail(steps, closed_at, min_silence=min_silence)}
+    cut = cut_at(_items(steps), forced=forced)
+    if cut is not None:
+        return {"reason": "cut_mid_action", "pending": cut,
+                "silence": silent_tail(steps, closed_at, min_silence=min_silence)}
     gap = silent_tail(steps, closed_at, min_silence=min_silence)
     if gap:
         return {"reason": "silent_tail", "pending": None, "silence": gap}
@@ -140,6 +226,16 @@ def line(v: dict[str, Any]) -> str:
             "本回合第一条动作必须是**原样重放它**（不改参数、不重新规划）；"
             "若它已知会慢，先降超时/分片，再写结论。"
         )
+    if reason == "cut_mid_action":
+        pend = (v or {}).get("pending") or {}
+        name = str(pend.get("name") or "tool")
+        err = str(pend.get("error") or "")
+        return (
+            f"⏱ 上一回合**干到一半被砍断**（`{name} {_brief_args(name, pend.get('args') or {})}`"
+            f"，结果：{err or '强制收口'}，不是它本身失败）。"
+            "本回合第一条动作是**接着这一发往下**：慢命令先降超时/分片/加 `timeout 15s`，"
+            "长输出先落盘再 `read_file` 指定行；不要从题面重新规划一遍。"
+        )
     if reason == "silent_tail":
         sec = float((v or {}).get("silence") or 0)
         return (
@@ -149,4 +245,4 @@ def line(v: dict[str, Any]) -> str:
     return ""
 
 
-__all__ = ["DEFAULT_MIN_SILENCE", "pending_call", "silent_tail", "verdict", "line"]
+__all__ = ["DEFAULT_MIN_SILENCE", "pending_call", "cut_at", "silent_tail", "verdict", "line"]

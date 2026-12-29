@@ -212,3 +212,66 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
    可量的验收：`timeout_min` 占比下降 + 被砍后的首个回合 `out_tok` 下降。
 2. **零动作回合**（已上刹车）—— 复跑后看 `zero_action` 是否从 23 降下来。
 3. 尾巴这条从清单里划掉（它是量测假象，不存在这个浪费）。
+
+---
+
+## 11. 被砍断的回合怎么续上（§10 第 1 项）
+
+### 11.1 先说一个接线级 bug：被砍断的回合**一条统计都没有**
+
+上一轮的 `turn_stat` 写在 `await _run_turn_guarded(...)` 之后。但墙钟到点时
+`_run_turn_guarded` **抛 `asyncio.TimeoutError`**（`loop.py:2763` 附近的 `raise`），
+不是返回 —— 于是"被砍断"恰好是唯一量不到的那一类，占 70% 会话时间的那一类。
+
+改成 `try / except asyncio.TimeoutError: raise / finally: emit(turn_stat)`：
+
+- 被砍断时 `tool_uses = -1`（**未知**，不是 0）。这一点很关键：如果记成 0，
+  `detect_dead_turn` 会把"干了 7 分钟被砍"误判成"想了一回合没动手"；
+- `forced_close = True`；`except BaseException` 兜住 `CancelledError`，统计失败绝不盖掉原异常。
+
+### 11.2 续跑提示补出第三种形状：`cut_mid_action`
+
+`tail_resume` 原来只认两种尾巴：`pending_call`（结果没回来）和 `silent_tail`（静默 ≥180s）。
+**墙钟砍断最常见的形状两者都不是**：结果回来了，内容是 `timeout after 600s … process group killed`
+（`exit_code=-1`）。这时一句提示都不会有，模型只能重读日志重新规划。
+
+新增 `cut_at()`：判据**只认执行器证据**，不看文本 ——
+
+| 证据 | 判定 |
+|---|---|
+| `exit_code == -1`（执行器超时/硬限路径） | 被砍 ✅ |
+| `reason ∈ {timeout, no_activity, killed, cancelled, aborted, forced}` | 被砍 ✅ |
+| 回合被 `turn_stat.forced_close` 标成强制收口 | 被砍 ✅ |
+| 文本里出现 `timed out` / `SIGKILL` / `进程组已结束`，但 exit 是 124/28/0 | **不算** ❌ |
+
+最后一行是这次最费劲的决定：`curl: (28) timed out` 和 `timeout 15s curl …`（exit 124）
+都是**目标慢**或**模型自己设的超时**，正确反应是换手法/调参数，不是"接着上一发往下打"。
+误报一次，模型就会把整段推理重做一遍，等于用提示去制造浪费。
+
+下一回合看到的是：
+
+> ⏱ 上一回合**干到一半被砍断**（`run_cmd python3 diagfuzz.py`，结果：killed(exit=-1)，不是它本身失败）。
+> 本回合第一条动作是**接着这一发往下**：慢命令先降超时/分片/加 `timeout 15s`，长输出先落盘再
+> `read_file` 指定行；不要从题面重新规划一遍。
+
+接线（`loop.py::_tail_resume_note`）：SQL 多读 `turn_stat`；`turn_stat` 只当**最新一条事件**时才采信
+（否则会把旧回合的 `forced_close` 套到当前），并把 `exit_code / reason / category / stderr_preview`
+带进 `items` 供判定。
+
+### 11.3 能不能验证
+
+- 单测：`test_tail_resume.py` 17 条（超时判定、文本不算砍、`forced` 兜底、`pending` 优先级、
+  旧 forced 不沿用、loop 接线）；
+- **不能**用现有 96 份日志验证：那批数据是 12-08 的，而 `tail_resume` 与 `turn_stat` 都是 12-24 才接的，
+  日志里根本不会有这两行（`⏱ 上一回合` 命中 0 次 —— 什么都不证明）。
+- 下一场跑完后，用 `runmetrics --baseline` 看两件事：`timeout_min` 占比是否下降、
+  被砍后首个回合的 `out_tok` 是否下降。
+
+### 11.4 已知不足
+
+1. **提示只投一次**（`broadcast_gate`）：同一条命令被连砍两次不会升级措辞。要升级得加"同一条命令
+   第 N 次被砍"的状态 —— 现在没有。
+2. `forced` 路径会跳过 20 秒 `min_age` 守卫：被砍的回合工具已终止，不会有结果再来，跳过是安全的；
+   但如果 `turn_stat` 与下一条 `tool` 事件挨得很近（新回合已开打），就可能误判成"还在赶来的路上"。
+   已用"只认最新事件"做了粗保护，不彻底。
+3. 无法离线验证 —— 见 §11.3。

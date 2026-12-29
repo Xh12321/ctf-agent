@@ -94,3 +94,70 @@ def test_empty_input_is_silent():
     assert tr.verdict([])["reason"] == ""
     assert tr.pending_call([]) is None
     assert tr.silent_tail([], None) == 0.0
+
+
+# ---------------------------------------------------------------- 5) 被砍断（剪枝：结果回来了，但回的是超时）
+
+def _to(name="run_cmd", at="2026-12-08T14:09:30Z", text="", reason="", exit_code=-1):
+    # 执行器的超时/硬限路径：exit_code=-1 + stderr "timeout after Ns … process group killed"
+    return {"kind": "tool_result", "name": name, "text": text, "reason": reason,
+            "exit_code": exit_code, "at": at}
+
+
+def test_cut_mid_action_is_detected_when_the_result_says_timeout():
+    v = tr.verdict([_call(), _to()])
+    assert v["reason"] == "cut_mid_action"
+    assert v["pending"]["error"] == "killed(exit=-1)"
+    line = tr.line(v)
+    assert "干到一半被砍断" in line and "不是它本身失败" in line
+    assert "降超时/分片" in line
+
+
+def test_ordinary_failure_is_not_a_cut():
+    refused = _to(text="curl: (7) Failed to connect to 10.0.181.144 port 80", exit_code=7)
+    v = tr.verdict([_call(), refused])
+    assert v["reason"] == ""          # 连不上是要换手法，不是要重放
+    assert tr.line(v) == ""
+
+
+def test_text_alone_is_never_a_cut():
+    """目标慢（curl timed out）或模型自己设的 `timeout 15s`（exit 124）都不是"回合被砍"：
+    那种要换手法/调参数，误报一次就要把整段推理重做。"""
+    for text, code in (("curl: (28) Operation timed out", 28),
+                       ("Command timed out after 600s", 124),
+                       ("进程组已结束", 0),
+                       ("SIGKILL", 0)):
+        assert tr.verdict([_call(), _to(text=text, exit_code=code)])["reason"] == "", text
+
+
+def test_executor_kill_is_a_cut_however_the_text_reads():
+    for text in ("", "timeout after 600s (wall-clock hard limit: activity cannot extend it; "
+                     "process group killed)"):
+        assert tr.verdict([_call(), _to(text=text)])["reason"] == "cut_mid_action", text
+    assert tr.verdict([_call(), _to(exit_code=0, reason="no_activity")])["reason"] == "cut_mid_action"
+
+
+def test_forced_close_counts_even_without_error_text():
+    ok = _res(text="200 OK")
+    v = tr.verdict([_call(), ok], forced=True)
+    assert v["reason"] == "cut_mid_action"
+    assert v["pending"]["error"] == "forced_close"
+
+
+def test_forced_close_with_no_action_is_not_a_cut():
+    assert tr.verdict([], forced=True)["reason"] == ""
+
+
+def test_pending_call_still_wins_over_cut():
+    # 有调用没结果 → 仍然是 pending_call（更具体），不要被 cut 抢走
+    two_calls_one_result = [_call(), _call(command="python3 -c 'print(1)'"), _to()]
+    assert tr.verdict(two_calls_one_result)["reason"] == "pending_call"
+
+
+def test_loop_passes_forced_close_into_the_verdict():
+    src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
+    i = src.index("async def _tail_resume_note")
+    block = src[i:i + 4200]
+    assert "'turn_stat'" in block                    # SQL 里要读 turn_stat
+    assert "tail_resume.verdict(items, forced=forced)" in block
+    assert 'rows[0].get("type")' in block            # 旧回合的 forced 不能沿用
