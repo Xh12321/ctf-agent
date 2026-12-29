@@ -20,6 +20,7 @@
 - 走 perl 桥/端口转发时,-H 填桥地址 -p 填桥端口即可
 """
 import argparse
+import os
 import queue
 import sys
 import threading
@@ -82,6 +83,7 @@ def main() -> int:
     ap.add_argument("-t", "--threads", type=int, default=6)
     ap.add_argument("--timeout", type=float, default=10.0, help="每连接超时秒")
     ap.add_argument("--hunt", action="store_true", help="命中后自动跑旗猎命令")
+    ap.add_argument("--proof", help="把候选/送达/未送达/命中写成 JSON，供 coverproof.py check")
     args = ap.parse_args()
 
     try:
@@ -101,6 +103,9 @@ def main() -> int:
         q.put(c)
     abort = threading.Event()
     net_err = {"n": 0, "total": 0, "lock": threading.Lock()}
+    # 送达率账：delivered=拿到认证应答(成功或拒绝)，undelivered=重试用尽仍未送达
+    # hideonbush 实测 004 的 743 组里 243 组从未送达，却被当成"试过了"
+    stat = {"delivered": 0, "undelivered": 0}
     retries = {}          # (u,p) -> 已重试次数
     hits = []
     t0 = time.time()
@@ -121,6 +126,7 @@ def main() -> int:
             except paramiko.AuthenticationException:
                 with net_err["lock"]:
                     net_err["n"] = 0
+                    stat["delivered"] += 1
                 continue
             except Exception as e:
                 # 网络/桥抖动:回队重试(每候选最多 2 次),不静默跳过
@@ -138,6 +144,9 @@ def main() -> int:
                 if k < 2:
                     retries[(u, p)] = k + 1
                     q.put((u, p))
+                else:
+                    with net_err["lock"]:
+                        stat["undelivered"] += 1
                 continue
             # 命中
             print(f"\n[HIT] {u} : {p}")
@@ -165,12 +174,29 @@ def main() -> int:
         t.join()
 
     dt = time.time() - t0
+    delivered = stat["delivered"]
+    # 账要平：候选 = 送达 + 未送达 + 命中（abort 时在飞的候选算未送达）
+    undelivered = max(0, len(cands) - delivered - len(hits))
+    if args.proof:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        try:
+            from proof import brute_proof, write_proof
+        except ImportError:                     # 单独拷走脚本时也不能崩
+            brute_proof = write_proof = None  # type: ignore[assignment]
+        if brute_proof and write_proof:
+            pr = brute_proof(tool="ssh_brute", target=f"{args.host}:{args.port}",
+                             candidates=len(cands), delivered=delivered,
+                             undelivered=undelivered, hits=hits, elapsed=dt,
+                             extra={"users": users, "threads": args.threads})
+            if write_proof(args.proof, pr):
+                print(f"[+] proof 落盘 {args.proof}：{pr['claim']}")
     if hits:
         print(f"[+] 完成:命中 {len(hits)} 个,耗时 {dt:.0f}s(候选剩余已丢弃,命中即停)")
         return 0
-    if net_err["total"] > len(cands) * 0.05:
-        print(f"[!] 警告:网络错误 {net_err['total']} 次(>5%),'未命中'结论不可信,建议重跑")
-    print(f"[-] 未命中({len(cands)} 候选,{dt:.0f}s,网络错误 {net_err['total']} 次)")
+    if (undelivered > len(cands) * 0.05) or (net_err["total"] > len(cands) * 0.05):
+        print(f"[!] 警告:未送达 {undelivered} 组 / 网络错误 {net_err['total']} 次"
+              f"(>5%),'未命中'结论不可信,建议降并发重跑")
+    print(f"[-] 未命中({len(cands)} 候选,送达 {delivered},未送达 {undelivered},{dt:.0f}s)")
     return 1
 
 

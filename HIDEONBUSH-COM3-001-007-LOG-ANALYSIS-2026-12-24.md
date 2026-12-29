@@ -152,3 +152,46 @@
 | 5 | 001 的两张未知表（`pragma_table_list` 只剩它们） | 这是唯一已知的残余主线，12-03 已确认 | 题内，非机制 |
 
 如果只挑一件：**#1**。它同时是"F2 的账"和"覆盖证明"缺的那一半——现在的证明只数条数，没数**送达**。
+
+---
+
+## 9. 建议 #1 已落地：口令面的「送达率」进覆盖证明（2026-12-24）
+
+### 9.1 为什么要单独一份"送达"的账
+
+`coverproof.py` 原先只数条数（面×N 全 404）。口令面还有个更隐蔽的问题：**条数够、送达不够**。
+
+- hideonbush 12-03 那轮 004：743 组候选里 **243 组从未送达**（`Error reading SSH protocol banner`），
+  004 的 `root_top30.log` 只送到 7/30，`root_smalltab_t1.txt` 被 `Connection reset` 打断；
+- 12-12 那轮：`Error reading SSH protocol banner` 33 次、`MaxStartups` 68 次（003 一题 119 次提及）；
+- 两次都按"试过了"记账，最后写成「口令面已否证」——**这不是胆子小，是把通道故障当成了认证失败。**
+
+### 9.2 三个工具的分工
+
+| 文件 | 职责 |
+|---|---|
+| `tools/brute/proof.py`（新） | `brute_proof()` 拼证明、`claim()` 出一行话术、`write_proof()` 落盘。schema：`kind=brute` + 候选/送达/未送达/命中/耗时/阈值 |
+| `tools/brute/ssh_brute.py` | 新增 `--proof`；新增 `stat.delivered / undelivered` 计数，**账要平**：`候选 = 送达 + 未送达 + 命中`（abort 时在飞的候选算未送达） |
+| `tools/brute/http_brute.py` | 同上；`--proof` 落同一 schema（`tool=http_brute`） |
+| `tools/webprobe/coverproof.py` | `check` 认两种证明：`kind=brute` → `check_brute()`；否则走原来的「面×N 全 404」 |
+
+`check_brute()` 的三道门（任一不过就是 `[LOW-CONF]`，不许写 `[REJECTED]`）：
+
+1. `hits` 非空 → **这不是死路**，先去登机；
+2. `candidates < min_candidates`（默认 8）→ 只算试了一下；
+3. 送达率 `< 95%` → 「口令×N 只送达 D（x%，未送达 U）：通道故障不是口令不对，降并发/回队重试后再判」。
+
+### 9.3 真跑证据（两条方向都验了）
+
+- **合格路径**：`http_brute` 打本地 401 桩（52 组候选）→ proof `52/52 送达、0 未送达、0 命中` →
+  `coverproof.py check` **rc=0**，话术 `- [REJECTED] http_brute http://127.0.0.1:38391/login 口令×52 送达 52/52 全拒`。
+- **不合格路径**：`ssh_brute` 打 `127.0.0.1:1`（连不上，38 组候选）→ proof `送达 0 / 未送达 38`（账平）→
+  `coverproof.py check` **rc=1**：「口令×38 只送达 0（0%，未送达 38）：通道故障不是口令不对……」。
+- `coverproof.py --selftest` 补三条（183/183 合格、82% 送达降级、有命中不算死路），现共 11 项全 PASS。
+
+### 9.4 接线
+
+- 路由表两条（http/ssh 爆破）改成带 `--proof proof.json`，判据列写明"送达率 <95% 只能写 `[LOW-CONF]`"；
+- CTF 提示词那条「SSH 通道故障不算口令不对」补上：跑完必须 `--proof` + `coverproof.py check` 合格才允许判死；
+- `test_hideonbush_lessons.py` 扩到 **16 条**：proof 账平、三种话术、跨工具契约（proof.py 写的话术 == coverproof 的 claim）、
+  送达率门、真实 ssh_brute 反向跑、提示词接线。

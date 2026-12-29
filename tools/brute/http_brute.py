@@ -15,6 +15,7 @@
 """
 import argparse
 import difflib
+import os
 import queue
 import re
 import sys
@@ -176,6 +177,7 @@ def main() -> int:
     ap.add_argument("-t", "--threads", type=int, default=8)
     ap.add_argument("--timeout", type=float, default=12.0)
     ap.add_argument("--start-line", type=int, default=0, help="跳过前 N 个候选(断点续跑)")
+    ap.add_argument("--proof", help="把候选/送达/未送达/命中写成 JSON，供 coverproof.py check")
     args = ap.parse_args()
     if args.selftest:
         return selftest()
@@ -272,12 +274,28 @@ def main() -> int:
         t.join()
 
     dt = time.time() - t0
+    delivered = max(0, tried[0] - neterr[0])
+    # 账要平：候选 = 送达 + 未送达 + 命中
+    undelivered = max(0, len(cands) - delivered - len(hits))
+    if args.proof:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        try:
+            from proof import brute_proof, write_proof
+        except ImportError:                     # 单独拷走脚本时也不能崩
+            brute_proof = write_proof = None  # type: ignore[assignment]
+        if brute_proof and write_proof:
+            pr = brute_proof(tool="http_brute", target=args.url, candidates=len(cands),
+                             delivered=delivered, undelivered=undelivered,
+                             hits=[(u, p) for u, p, *_ in hits], elapsed=dt,
+                             extra={"users": users, "threads": args.threads})
+            if write_proof(args.proof, pr):
+                print(f"[+] proof 落盘 {args.proof}：{pr['claim']}")
     if hits:
         print(f"[+] 完成:命中 {len(hits)}({tried[0]}/{len(cands)} 已试,{dt:.0f}s)")
         return 0
-    if neterr[0] > len(cands) * 0.05:
-        print(f"[!] 警告:网络错误 {neterr[0]} 次(>{'5%'}),本次'未命中'结论不可信,建议重跑/加 --timeout")
-    print(f"[-] 未命中({tried[0]}/{len(cands)} 已试,{dt:.0f}s,网络错误 {neterr[0]} 次)")
+    if undelivered > len(cands) * 0.05:
+        print(f"[!] 警告:未送达 {undelivered} 组(>5%),本次'未命中'结论不可信,建议重跑/加 --timeout")
+    print(f"[-] 未命中({tried[0]}/{len(cands)} 已试,送达 {delivered},未送达 {undelivered},{dt:.0f}s)")
     return 1
 
 

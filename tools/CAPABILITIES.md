@@ -85,8 +85,8 @@
 | 时间盲注全在 0.03s 返回，或反序列化任意 cookie 都放行 | `python3 {T}/tools/webprobe/sinkpreflight.py timing --url <url>` | 先判「没漏洞」还是「依赖没起来」：差异 < 0.5×预期 = NO_DB，别再换函数 |
 | 要证明 SSRF/盲注/RCE 真的打通（带外回调） | `python3 {T}/tools/oob/listen.py --port 8888` | 记录每个请求的 IP/方法/路径/请求体，响应恒 200 ok |
 | 端口扫出 9000 等非 Web 端口，直连像 php-fpm | `python3 {T}/tools/webprobe/fastcgi.py baseline <rpc>` | 禁止从零手搓 FastCGI 协议；baseline→fuzz→bypass→attr→rce 全套 |
-| 有 HTTP 表单登录面且已确认凭据泄露 | `python3 {T}/tools/brute/http_brute.py --url <url> --users admin,devops --mirror` | 镜像对 + 同名变体 + 小表；静默漏报已固化处理 |
-| 有 SSH 面且已出现用户名/口令泄露 | `python3 {T}/tools/brute/ssh_brute.py -H <url> --mirror` | 网络错误回队、超时纪律；镜像对 + 同名单 + 小表 |
+| 有 HTTP 表单登录面且已确认凭据泄露 | `python3 {T}/tools/brute/http_brute.py --url <url> --users admin,devops,player --mirror --proof proof.json` | 镜像对 + 同名变体 + 小表；`--proof` 落送达率，交 `coverproof.py check` 才算打完 |
+| 有 SSH 面且已出现用户名/口令泄露；或题面说“弱口令白给” | `python3 {T}/tools/brute/ssh_brute.py -H <url> --mirror --proof proof.json` | 默认账号序 player→user→ops-view→root；网络错误回队；送达率 <95% 只能写 [LOW-CONF] |
 | 有 telnet 面（23）且已出现泄露 | `python3 {T}/tools/brute/telnet_brute.py -H <url> --mirror` | 单用户小表；禁止 unix_users × unix_passwords |
 | 认出产品/组件，需要它的默认口令 | `python3 {T}/tools/wordlists/lookup_device_defaults.py <field>` | 按完整影响产品精确匹配；不以 # 开头的行就是口令（最多 20） |
 | 回调/开放接口带 sign/signature/authorization，服务端对称校验 | `python3 {T}/tools/sigaudit.py mac --params <values> --sign <values>` | 审计「密钥是否来自手头材料」并离线复算；顺带测作用域复用 |
@@ -200,10 +200,11 @@
 | 题目给了多架构 libc / 需要交叉调试（ARM/MIPS 固件） | `python3 {T}/tools/pwnkit.py info <firmware-binary>` | qemu-user-static + gdb-multiarch 已在镜像里；先 `info` 认架构再选 qemu 参数 |
 | 需要符号执行/约束求解才有解（迷宫、校验、VM 题） | `python3 {T}/tools/deskb.py doc CTF实战配方` | z3 已在 venv（`import z3`）；把校验逻辑翻成约束，别暴力枚举 |
 
-## 未收录路由的工具（161 个，需补触发形状）
+## 未收录路由的工具（162 个，需补触发形状）
 
 - `tools/ab_partition.py`
 - `tools/backfill_hints.py`
+- `tools/brute/proof.py`
 - `tools/capindex.py`
 - `tools/curate_lessons.py`
 - `tools/dedupe_lessons.py`

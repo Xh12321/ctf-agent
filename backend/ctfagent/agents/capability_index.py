@@ -447,13 +447,13 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
 
     ("有 HTTP 表单登录面且已确认凭据泄露",
      "tools/brute/http_brute.py",
-     "python3 {T}/tools/brute/http_brute.py --url {U} --users admin,devops --mirror",
-     "镜像对 + 同名变体 + 小表；静默漏报已固化处理"),
+     "python3 {T}/tools/brute/http_brute.py --url {U} --users admin,devops,player --mirror --proof proof.json",
+     "镜像对 + 同名变体 + 小表；`--proof` 落送达率，交 `coverproof.py check` 才算打完"),
 
-    ("有 SSH 面且已出现用户名/口令泄露",
+    ("有 SSH 面且已出现用户名/口令泄露；或题面说“弱口令白给”",
      "tools/brute/ssh_brute.py",
-     "python3 {T}/tools/brute/ssh_brute.py -H {U} --mirror",
-     "网络错误回队、超时纪律；镜像对 + 同名单 + 小表"),
+     "python3 {T}/tools/brute/ssh_brute.py -H {U} --mirror --proof proof.json",
+     "默认账号序 player→user→ops-view→root；网络错误回队；送达率 <95% 只能写 [LOW-CONF]"),
 
     ("有 telnet 面（23）且已出现泄露",
      "tools/brute/telnet_brute.py",

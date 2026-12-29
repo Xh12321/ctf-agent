@@ -13,11 +13,15 @@
     "低置信"，禁止据此冻结整面。`check` 会对这种情况非零退出。
   · **有条目不是缺席状态** → 反而说明这一面很可能没死（`run` 退出码 4 并列出那几条）。
   · 输出一行可粘进台账的措辞：`- [REJECTED] actuator×39 全 404（proof: proof.json）`。
+  · **口令面要认「送达率」**：`ssh_brute.py`/`http_brute.py --proof` 落的 JSON
+    （`kind=brute`）同样交给 `check`：送达率 <95% 或有未送达组数，一律判
+    `[LOW-CONF]` —— 通道故障不是口令不对（实测 743 组里 243 组从未送达）。
 
 用法:
   coverproof.py run --url http://h:8080 --preset actuator --out proof.json
   coverproof.py run --url 'http://h/api/{item}' --items-file keys.txt --label key --absent 404
   coverproof.py check proof.json --min-items 20
+  coverproof.py check brute-proof.json    # 口令面的证明：认「候选/送达/未送达/命中」
   coverproof.py --selftest
 退出码: run: 0 覆盖完整且全缺席 / 4 覆盖完整但有例外（这面没死）/ 1 覆盖不足 / 2 连通失败
         check: 0 合格 / 1 不合格
@@ -113,8 +117,41 @@ def summarize(rows: list[dict], *, label: str, absent: set[int],
             "absent": sorted(absent), "claim": claim}
 
 
+MIN_DELIVERED_RATIO = 0.95
+
+
+def deliver_ratio(proof: dict) -> float:
+    cand = int(proof.get("candidates") or 0)
+    return (int(proof.get("delivered") or 0) / cand) if cand > 0 else 0.0
+
+
+def check_brute(proof: dict, *, min_items: int | None = None) -> tuple[bool, str]:
+    """核一份口令面的 proof：条数够 + 送达率够 + 没命中，才算"打完且全拒"。"""
+    label = f"{proof.get('tool') or 'brute'} {proof.get('target') or '?'}"
+    cand = int(proof.get("candidates") or 0)
+    dlv = int(proof.get("delivered") or 0)
+    und = int(proof.get("undelivered") or max(0, cand - dlv))
+    hits = proof.get("hits") or []
+    need = int(min_items if min_items is not None
+               else proof.get("min_candidates") or MIN_ITEMS_DEFAULT)
+    ratio_need = float(proof.get("min_delivered_ratio") or MIN_DELIVERED_RATIO)
+    if hits:
+        head = "；".join(":".join(str(x) for x in h[:2]) for h in hits[:3])
+        return False, f"有命中 {len(hits)} 组（{head}）：这不是死路，先去登机"
+    if cand <= 0:
+        return False, "空 proof：一组口令都没试"
+    if cand < need:
+        return False, f"只试了 {cand} 组，未到阈值 {need}；覆盖不足 ≠ 打不通"
+    if deliver_ratio(proof) < ratio_need:
+        return False, (f"口令×{cand} 只送达 {dlv}（{deliver_ratio(proof) * 100:.0f}%，"
+                       f"未送达 {und}）：通道故障不是口令不对，降并发/回队重试后再判")
+    return True, f"- [REJECTED] {label} 口令×{cand} 送达 {dlv}/{cand} 全拒"
+
+
 def check_proof(proof: dict, *, min_items: int | None = None) -> tuple[bool, str]:
     """核一份已落盘的 proof：够不够格当"死路证明"。返回 (合格, 一句人话)。"""
+    if str(proof.get("kind") or "") == "brute":
+        return check_brute(proof, min_items=min_items)
     rows = proof.get("rows") or []
     if not isinstance(rows, list) or not rows:
         return False, "空 proof：一条都没有"
@@ -299,6 +336,22 @@ def selftest() -> int:
         # 4) 连不上 → 退出码 2（不能把"没测到"当覆盖）
         bad_st, _l, bad_err = probe("http://127.0.0.1:1/none", timeout=2)
         checks.append(("连不上 → status=0 且带错误串", bad_st == 0 and bool(bad_err), bad_err[:60]))
+
+        # 4.5) 口令面：送达率不够就不许判死（hideonbush 743 组里 243 组未送达）
+        okb, whyb = check_proof({"kind": "brute", "tool": "ssh_brute", "target": "h:22",
+                                 "candidates": 183, "delivered": 183, "undelivered": 0,
+                                 "hits": [], "min_candidates": 8})
+        checks.append(("口令面 183/183 全送达全拒 → 判可写 [REJECTED]",
+                       okb and "送达 183/183" in whyb, whyb[:80]))
+        badb, whybad = check_proof({"kind": "brute", "tool": "ssh_brute", "target": "h:22",
+                                    "candidates": 183, "delivered": 150, "undelivered": 33,
+                                    "hits": [], "min_candidates": 8})
+        checks.append(("送达率 82% → 判 LOW-CONF（通道故障≠口令不对）",
+                       (not badb) and "未送达 33" in whybad, whybad[:80]))
+        hitb, whyhit = check_proof({"kind": "brute", "tool": "ssh_brute", "target": "h:22",
+                                    "candidates": 183, "delivered": 183, "undelivered": 0,
+                                    "hits": [["player", "12345"]]})
+        checks.append(("有命中 → 这不是死路", (not hitb) and "命中" in whyhit, whyhit[:80]))
 
         # 5) 命令行端到端：真的落盘一份 proof
         import tempfile
