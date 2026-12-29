@@ -190,3 +190,70 @@ def test_prompt_mentions_quote_discipline_and_gate():
     text = build_system_prompt(Scope(targets=["10.0.0.5"], ips=["10.0.0.5"]), "/tmp/ws", "flag")
     assert "按未核对收下" in text
     assert "引文" in text
+
+
+# ---------------------------------------------------------------- 6) 动作口续跑接线（§12.5 补上）
+
+def test_tail_resume_note_reads_events(monkeypatch):
+    """./engine/loop.py::_tail_resume_note：events 里最后一个 tool 没有 tool_result 时要插一行。"""
+    import asyncio
+    import time
+
+    from backend.ctfagent.engine import loop as L
+
+    old = time.time() - 300
+    rows = [
+        {"type": "tool", "ts": old, "payload": '{"tool": "run_cmd", "command": "python3 diagfuzz.py"}',
+         "run_id": "r1"},
+    ]
+
+    class FakeDB:
+        async def fetchall(self, *_a, **_k):
+            return rows
+
+    monkeypatch.setattr("backend.ctfagent.db.db", FakeDB(), raising=False)
+    note = asyncio.run(L._tail_resume_note("p1"))
+    assert "停在动作口" in note and "diagfuzz.py" in note
+
+    # 结果回来了 → 不吵
+    rows.append({"type": "tool_result", "ts": old + 5, "payload": "{}", "run_id": "r1"})
+    assert asyncio.run(L._tail_resume_note("p1")) == ""
+
+
+def test_tail_resume_note_ignores_fresh_calls(monkeypatch):
+    """刚发出去的调用结果可能还在路上：<20s 的不算断点。"""
+    import asyncio
+    import time
+
+    from backend.ctfagent.engine import loop as L
+
+    rows = [{"type": "tool", "ts": time.time() - 2,
+             "payload": '{"tool": "http_request", "url": "http://h/"}'}]
+
+    class FakeDB:
+        async def fetchall(self, *_a, **_k):
+            return rows
+
+    monkeypatch.setattr("backend.ctfagent.db.db", FakeDB(), raising=False)
+    assert asyncio.run(L._tail_resume_note("p1")) == ""
+
+
+def test_tail_resume_note_is_not_repeated(monkeypatch):
+    """同一份断点提示只投一次（否则每回合复读）。"""
+    import asyncio
+    import time
+
+    from backend.ctfagent.engine import loop as L
+
+    rows = [{"type": "tool", "ts": time.time() - 600,
+             "payload": '{"tool": "run_cmd", "command": "nmap -p- 10.0.0.5"}'}]
+
+    class FakeDB:
+        async def fetchall(self, *_a, **_k):
+            return rows
+
+    monkeypatch.setattr("backend.ctfagent.db.db", FakeDB(), raising=False)
+    first = asyncio.run(L._tail_resume_note("p2"))
+    second = asyncio.run(L._tail_resume_note("p2"))
+    assert "停在动作口" in first
+    assert "未重复投递" in second

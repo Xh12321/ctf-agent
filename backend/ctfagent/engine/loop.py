@@ -5348,6 +5348,13 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             if hang_note:
                 instruction = f"{hang_note}\n\n{instruction}"
                 hang_note = ""
+            # 动作口续跑（2026-12-24 接线）：上一回合停在「调用发出、结果没回来」就先重放它。
+            try:
+                _tail_note = await _tail_resume_note(project_id)
+            except Exception:
+                _tail_note = ""
+            if _tail_note:
+                instruction = f"{_tail_note}\n\n{instruction}"
 
             await emit(project_id, "status", {"status": "running", "turn": turn}, run_id=rid)
             yield_to_advisor = False
@@ -5564,6 +5571,13 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     )
                 except Exception:
                     worker_instruction = ""
+                if worker_instruction:
+                    try:
+                        _wtail = await _tail_resume_note(project_id)
+                    except Exception:
+                        _wtail = ""
+                    if _wtail:
+                        worker_instruction = f"{_wtail}\n\n{worker_instruction}"
                 # P37-6：回合起点最高水位，回合结束只回收这一回合的新增
                 _turn_marks: dict = {}
                 try:
@@ -7476,6 +7490,72 @@ async def _restore_flag_progress(agent, project_id: str) -> int:
         return n
     except Exception:
         return 0
+
+
+async def _tail_resume_note(project_id: str, *, min_age: float = 20.0) -> str:
+    """上一回合是否停在动作口：是就返回「原样重放它」的一行，否则空串。
+
+    2026-12-24 接线（§12.5 里一直写着"没接运行时"的那一条）。数据源是 events：
+    `tool` = 调用，`tool_result` = 结果。只看 `min_age` 秒以前的调用 —— 刚发出的那一发
+    结果可能还在路上，不能一上来就说"它没回来"。
+    同一份提示只投一次（复用广播闸），否则它会每回合复读。
+    """
+    pid = str(project_id or "")
+    if not pid:
+        return ""
+    try:
+        from ..db import db as _db
+
+        rows = await _db.fetchall(
+            "SELECT type, payload, ts FROM events WHERE project_id=? "
+            "AND type IN ('tool','tool_result') ORDER BY id DESC LIMIT 14",
+            (pid,),
+        )
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    import time as _time
+
+    items = []
+    for r in reversed(rows):
+        try:
+            pl = json.loads(r["payload"] or "{}") if isinstance(r["payload"], str) else (r["payload"] or {})
+        except Exception:
+            pl = {}
+        args = pl.get("args") if isinstance(pl.get("args"), dict) else {
+            k: pl.get(k) for k in ("command", "url", "path", "text") if pl.get(k)
+        }
+        items.append({
+            "kind": "tool_call" if str(r.get("type")) == "tool" else "tool_result",
+            "name": str(pl.get("tool") or pl.get("name") or ""),
+            "args": args or {},
+            "at": r.get("ts"),
+        })
+    try:
+        from . import tail_resume
+
+        cur = _time.time()
+        # 只看「最后一条事件也已经放了一会儿」的情况：结果可能还在路上，
+        # 刚发出几秒的调用不能一上来就判成没回来。
+        try:
+            last_age = cur - float(items[-1].get("at") or 0)
+        except (TypeError, ValueError):
+            last_age = min_age
+        if last_age < min_age:
+            return ""
+        v = tail_resume.verdict(items)
+        note = tail_resume.line(v)
+    except Exception:
+        return ""
+    if not note:
+        return ""
+    try:
+        from ..broadcast_gate import gate as _bgate
+
+        return _bgate(("tail", pid), note, label="断点提示")
+    except Exception:
+        return note
 
 
 def _board_text(agent, *, for_worker: bool = False) -> str:

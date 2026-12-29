@@ -634,3 +634,34 @@ remaining_judgement: relay 型 SSRF 已 CONFIRMED，内层 4096 截断但不影�
 （`verified` 对不上 → `accepted == []`）。这次按新口径改写成：
 「卡片进库、`verified is False`、`downgraded` 带原因、`rejected == []`」，
 并在测试文件里写明变更是 2026-12-24 因 T-Vuls F12 而做的。
+
+---
+
+## 18. §12.5 那个缺口补上了：动作口续跑接进运行时（2026-12-24）
+
+§12.5 当时写得很明确：`tail_resume` 只有「判定 + 一行话 + CLI」，运行时没有插入点，
+**别当成已经生效**。现在接上了。
+
+### 18.1 插在哪
+
+`engine/loop.py::_tail_resume_note(project_id)` + 两处指令前插：
+
+- lead 的回合指令：紧跟 `hang_note` 之后（`instruction = f"{note}\n\n{instruction}"`）；
+- worker 的回合指令：在 `_build_instruction` 之后、`_run_turn_guarded` 之前。
+
+数据源是 `events` 表：`type='tool'` 是调用，`type='tool_result'` 是结果，配对由
+`tail_resume.pending_call()` 做（它的口径本来就是这个）。
+
+### 18.2 两道防误报（都是实测必需的）
+
+1. **新调用不算断点**：只处理「最后一条事件也已经放了 ≥20 秒」的情形。
+   结果可能还在路上，刚发出三秒的调用不能一上来就判"没回来"。
+2. **同一份断点提示只投一次**：复用 §17 的广播闸（`broadcast_gate`），
+   否则它会在每个回合复读同一句话，变成新的噪声源。
+
+### 18.3 这一条现在的状态
+
+- 有判定、有接线、有单测（`test_broadcast_tax.py` 里 3 条：events 里 pending → 插行；
+  结果回来 → 不吵；刚发出的 → 不吵；同提示不复发）；
+- **但没有在真实战场上跑过** —— 没有第二次 T-Vuls 那样的 96 份日志可以回放接线效果。
+  所以准确的说法是："插入点已存在且可测"，不是"断轮问题已经解决"。
