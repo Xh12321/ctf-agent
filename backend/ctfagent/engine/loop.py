@@ -5585,11 +5585,24 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     _turn_marks = await _cap_marks(project_id)
                 except Exception:
                     _turn_marks = {}
+                _turn_t0 = time.monotonic()
                 result = await _run_turn_guarded(
                     agent, instruction, turn_timeout, hang_sec=hang_sec,
                     project_id=project_id, worker_splits=worker_splits,
                     worker_instruction=worker_instruction,
                 )
+                # 「耗时长的零动作回合」在事件流里本来是隐形的（没跑工具 → 没有 tool 事件），
+                # 于是下一回合的空转检测看到的和上一回合一模一样。这里落一条 turn_stat，
+                # 让 engine/antispin.detect_dead_turn 有据可判（23 个零动作会话烧掉 121,390 tok）。
+                try:
+                    _secs = max(0.0, time.monotonic() - _turn_t0)
+                    await emit(project_id, "turn_stat",
+                               {"tool_uses": int((result or {}).get("tool_uses") or 0),
+                                "secs": round(_secs, 1),
+                                "text_chars": len(str((result or {}).get("text") or ""))},
+                               run_id=rid)
+                except Exception:
+                    pass
                 # P67-F2：主手本回合结论落黑板（压缩 + 持久化，下一回合可读）。
                 try:
                     _persist_turn_digest(agent, result)

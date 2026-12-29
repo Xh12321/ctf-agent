@@ -457,6 +457,12 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "按 title/Server/X-Powered-By 出换装表；跨键同名同指纹标「中转/共用靶面」；"
      "observe 记账、changed=旧结论作废；`brief_line()` 已进监督简报、`stale_warning()` 已进收工门"),
 
+    ("换了一场题/一轮跑完，想知道这次比上次快还是慢、钱花在哪",
+     "tools/runmetrics.py",
+     "python3 {T}/tools/runmetrics.py --dir <self-log> --json /tmp/run.json",
+     "同一把尺子量每场：out tok / 重复调用 / 0 动作会话 / 静默尾巴 / 闸门触发；"
+     "下一场加 --baseline /tmp/run.json 逐项判好或坏"),
+
     ("中继/预览把响应截在 4096，台账写成「取不到/不可复原」",
      "tools/relayclip.py",
      "python3 {T}/tools/relayclip.py --file FINDINGS.md",

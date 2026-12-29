@@ -94,6 +94,53 @@ def detect_soliloquy(recent: list[dict], *, min_turns: int = 2) -> dict | None:
     }
 
 
+def detect_dead_turn(
+    recent: list[dict], *, min_secs: float = 120.0, tail: int = 6,
+    newest_first: bool = True,
+) -> dict | None:
+    """「耗时长、零动作」的回合 → 命中。
+
+    ## 为什么（T-Vuls 96 份日志实测）
+
+    23 个会话一条工具都没调，合计烧掉 121,390 out tok（占全部输出的 13.7%）；
+    其中最大那个一回合思考了 18,476 tok / 61,898 字，正文只有 1,204 字，`stop_reason=stop`。
+    这类回合在**事件流里完全隐形**：没跑工具 → 没有 tool 事件 → 下一回合的
+    `_recent_events_rows` 看到的和上一回合一模一样，`detect_spin` 的
+    "最近 N 轮没 tool" 也就永远等不到第 3 轮。
+
+    所以要有 `turn_stat` 事件（`{tool_uses, secs, text_chars}`，每回合收口时写一条），
+    这里只认它：**0 个动作 + 耗时 ≥ min_secs** 才算，连续几条就累计。
+
+    注意顺序：`_recent_events_rows` 是 `ORDER BY ts DESC`（最新在前），所以默认
+    `newest_first=True`；测试想按时间顺序传就设 False。
+    """
+    stats = [ev for ev in (recent or []) if str(ev.get("type") or "") == "turn_stat"]
+    if not stats:
+        return None
+    window = max(1, int(tail))
+    stats = stats[:window] if newest_first else list(reversed(stats[-window:]))
+    dead = 0
+    secs = 0.0
+    for ev in stats:
+        p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+        try:
+            t = float(p.get("secs") or 0)
+        except (TypeError, ValueError):
+            t = 0.0
+        try:
+            uses = int(p.get("tool_uses") or 0)
+        except (TypeError, ValueError):
+            uses = 0
+        if uses == 0 and t >= float(min_secs):
+            dead += 1
+            secs += t
+        else:
+            break
+    if not dead:
+        return None
+    return {"kind": "dead_turn", "turns": dead, "secs": secs}
+
+
 def detect_spin(
     recent: list[dict], *, stalled_turns: int = 0, repeat_threshold: int = 3,
     min_stalled_turns: int = 4,
@@ -140,6 +187,20 @@ def anti_spin_block(
     spin = detect_spin(recent, stalled_turns=stalled_turns,
                        min_stalled_turns=min_stalled_turns)
     lines: list[str] = []
+    dead = detect_dead_turn(recent)
+    if dead:
+        mins = dead["secs"] / 60.0
+        if dead["turns"] >= 2:
+            lines.append(
+                f"⚠ 空转：已连续 {dead['turns']} 个回合只有思考、没有动作（合计 {mins:.1f} 分钟）。"
+                "**本回合不许再写报告/复盘**：第一条消息必须是一个工具调用，"
+                "正文 ≤ 120 字；要写总结就写进工作区文件，别写进回复。"
+            )
+        else:
+            lines.append(
+                f"⚠ 上一回合 0 个动作、耗时 {mins:.1f} 分钟：本回合第一件事是**动手**"
+                "（一条命令或一个请求），说明文字 ≤ 120 字。"
+            )
     if sol:
         lines.append(
             f"⚠ 自造观测嫌疑：最近 {sol['thoughts_without_tool']} 轮你没有调用任何工具，"
