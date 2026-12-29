@@ -1972,6 +1972,13 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         except Exception:
             _trace_p = None
         res = await ctx.run_command(command, timeout=timeout)
+        # 跑通了就把"这条命令被砍过 N 次"的账清掉（不是被砍的退出码都算跑通）。
+        try:
+            from ..engine import cut_streak as _cs
+            if int(getattr(res, "exit_code", 0) or 0) != -1:
+                _cs.reset(ctx.workspace_dir, command)
+        except Exception:
+            pass
         _response_auth_change = bool(re.search(
             r"(?im)^\s*set-cookie\s*:", res.stdout or "",
         ))

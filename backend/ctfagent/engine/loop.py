@@ -7596,6 +7596,21 @@ async def _tail_resume_note(project_id: str, *, min_age: float = 20.0) -> str:
             return ""
         v = tail_resume.verdict(items, forced=forced)
         note = tail_resume.line(v)
+        # 同一条命令反复被砍：第 2 次起必须升级（否则就是每回合再等一个完整超时）。
+        if note and str(v.get("reason") or "") == "cut_mid_action":
+            try:
+                from . import cut_streak as _cs
+                from pathlib import Path as _P
+                from ..config import settings as _st
+                _ws = str(_P(str(_st.workspaces_dir)) / pid)
+                _cmd = ((v.get("pending") or {}).get("args") or {}).get("command") or ""
+                if _cmd:
+                    _n = _cs.note(_ws, _cmd, str((v.get("pending") or {}).get("error") or ""))
+                    _esc = _cs.escalation(_n, _cmd)
+                    if _esc:
+                        note = note + "\n" + _esc
+            except Exception:
+                pass
     except Exception:
         return ""
     if not note:

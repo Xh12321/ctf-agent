@@ -463,6 +463,11 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "同一把尺子量每场：out tok / 重复调用 / 0 动作会话 / 静默尾巴 / 闸门触发；"
      "下一场加 --baseline /tmp/run.json 逐项判好或坏"),
 
+    ("同一条命令反复被墙钟砍断（长扫描/大字典），每回合都在原样重放",
+     "backend/ctfagent/engine/cut_streak.py",
+     "工作区 cut_streaks.json 自动记；第 2 次起提示切成 ≤15s 采样，第 3 次禁止再跑",
+     "跑通即清账；改参数算另一条命令；`tail_resume.cut_mid_action` 负责第 1 次那句话"),
+
     ("中继/预览把响应截在 4096，台账写成「取不到/不可复原」",
      "tools/relayclip.py",
      "python3 {T}/tools/relayclip.py --file FINDINGS.md",
