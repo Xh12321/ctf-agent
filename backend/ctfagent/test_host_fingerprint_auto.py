@@ -158,3 +158,46 @@ def test_stack_change_reports_immediately(tmp_path):
     hi.auto_note(tmp_path, URL, headers=PHP81, body=BAIXIU, now=now)
     note = hi.auto_note(tmp_path, URL, headers=PHP74, body=GDTV, now=now + 60)
     assert note.startswith("⚠ 入口换装（自动记账）")
+
+
+# ---------------------------------------------------------------- 6) 命令行里的 curl
+
+LOOP_CMD = "for p in / /flag /diag; do curl -si http://10.0.181.144$p; done"
+CURL_OUT = ("HTTP/1.1 200 OK\nServer: nginx/1.18.0\nX-Powered-By: PHP/8.1.33\n\n"
+            "<html><head><title>融媒体新闻采编发布系统</title></head></html>")
+
+
+def test_urls_in_command_strips_shell_variables():
+    assert hi.urls_in_command("curl -si http://h:8080$p") == ["http://h:8080"]
+    assert hi.urls_in_command("wget http://x.test/a?b=1; curl https://y.test/") == [
+        "http://x.test/a?b=1", "https://y.test/"]
+    assert hi.urls_in_command("nmap -p- 10.0.0.5") == []
+
+
+def test_curl_output_registers_the_entry(tmp_path):
+    now = time.time()
+    assert hi.auto_note_from_command(tmp_path, LOOP_CMD, CURL_OUT, now=now) == ""
+    store = _store(tmp_path)["hosts"]
+    assert "10.0.181.144:80" in store            # `$p` 被剥掉，记的是入口本身
+    assert store["10.0.181.144:80"]["parts"]["page-title"] == "融媒体新闻采编发布系统"
+
+
+def test_curl_swap_is_reported_and_shell_noise_is_not_recorded(tmp_path):
+    now = time.time()
+    hi.auto_note_from_command(tmp_path, LOOP_CMD, CURL_OUT, now=now)
+    swapped = CURL_OUT.replace("PHP/8.1.33", "PHP/7.4.33").replace(
+        "融媒体新闻采编发布系统", "广电视听内容运营平台")
+    note = hi.auto_note_from_command(tmp_path, LOOP_CMD, swapped, now=now + 900)
+    assert note.startswith("⚠ 入口换装（自动记账）")
+
+    # 报错输出 / 本地命令都不记
+    assert hi.auto_note_from_command(tmp_path, "curl -s http://10.0.181.9/",
+                                     "curl: (7) Failed to connect", now=now + 1000) == ""
+    assert hi.auto_note_from_command(tmp_path, "ls -la", CURL_OUT, now=now + 1100) == ""
+    assert "10.0.181.9:80" not in _store(tmp_path)["hosts"]
+
+
+def test_run_cmd_calls_the_command_collector():
+    src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
+    assert "auto_note_from_command as _host_auto_cmd" in src
+    assert src.count("_host_auto_cmd(") >= 1

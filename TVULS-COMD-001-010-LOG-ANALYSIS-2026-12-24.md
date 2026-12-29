@@ -782,3 +782,62 @@ remaining_judgement: relay 型 SSRF 已 CONFIRMED，内层 4096 截断但不影�
   （那轮 96 份日志里多半的 HTTP 都是这么打的）**还不会自动记账** —— 要接得先做"这段 stdout
   是不是一次 HTTP 响应"的判定，`outsum._is_http_output()` 已经有一半，但没接进来。
 - 自动记账只在**工作区**下账：跨题的父工作区（`intel` 那种）不共享，防止把邻题的靶面记成本题的入口。
+
+---
+
+## 21. §20.5 那条也补上了：命令行里的 curl 也记账（2026-12-24）
+
+§20.5 写的是「`run_cmd` 里手搓的 `curl` 还不会自动记账 —— 而那轮多数的 HTTP 都是这么打的」。
+现在接了。
+
+### 21.1 判定（两道，都不看工具名）
+
+`host_identity.auto_note_from_command(workspace_dir, command, output)`：
+
+1. 命令里出现 `curl` / `wget` / `http` / `httpie`（按词边界，不是子串）；
+2. 输出里有 **HTTP 证据**：`^HTTP/1.x 3xx` 状态行，或 `Server:` / `X-Powered-By:` 响应头。
+
+两条都满足才把命令里的 URL 逐个记账。URL 提取特意剥掉 shell 变量：
+
+```
+for p in / /flag; do curl -si http://10.0.181.144$p; done
+                                   └── 记成 http://10.0.181.144，不是 ...144$p
+```
+
+### 21.2 覆盖率的真数据观察（并说明为什么这个数字偏低）
+
+96 份日志里 `run_cmd` 共 **554** 次，其中含 `curl` 的 **117** 次；而这 117 次里
+**只有 21 次**的输出还能看出 HTTP 证据。
+
+原因不是判据太严，而是**归档的 `tool_result` 已是摘要**（`读出 1-29 行`、`关键行` 那种），
+状态行与响应头在摘要阶段就没了；运行时我们拿到的是 `res.stdout` 原文，判据面对的是完整输出。
+所以 21/117 是**归档文本上的下界**，不是这条判据的真实命中率 —— 这一点必须写清楚，
+否则下次会有人拿这个数字说"这条没用"。
+
+在叠加了 `http_request` 路径、按时间重排之后（72 条可判定观察）：
+
+```
+5 个入口记账，5 次换装提示
+  14:03:21 (http)  logic vault → vm maze
+  14:09:47 (http)  → 融媒体新闻采编发布系统（php/8.1.33）
+  14:15:56 (cmd)   广电视听内容运营平台 → loader labyrinth
+  14:15:59 (http)  （同一台，两条路径都记到，说明幂等）
+  14:29:58 (cmd)   loader labyrinth → nginx/php 8.1.33（只有响应头的那次换装）
+```
+
+同一台机器被两条路径各记一次是预期行为（都过同一道 60 秒节流 + 同形判定），
+所以不会重复刷提示。
+
+### 21.3 验证
+
+`test_host_fingerprint_auto.py` 15 条（新增 4 条：`$p` 被剥掉、curl 输出登记入口、
+换装当场报、报错/本地命令不记、`run_cmd` 真的调了采集器）；
+`pytest backend` = **2940 passed / 30 skipped**（`exec/test_output_limits.py` 两例是既有的
+沙箱/pytest 抖动：单跑该文件 5 passed）；`ruff` 全过。
+
+### 21.4 仍然没做到的
+
+- `nmap`/`nc` 一类**非 HTTP** 输出的端口形态判据仍归 `portform` 那条线，两条账不交叉 ——
+  `host_identity` 只认 HTTP 指纹（title/Server/X-Powered-By）。
+- 归档日志里摘要已经把证据吃掉，所以这条判据的**实战命中率**无法从现有 96 份日志里量出来；
+  要让数字可信，得在下一次真跑时统计 `auto_note_from_command` 的调用次数与记账次数。

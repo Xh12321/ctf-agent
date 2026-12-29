@@ -729,3 +729,50 @@ def _age_seconds(recorded_at: object, now: float | None = None) -> float | None:
         return None
     cur = now if now is not None else time.time()
     return max(0.0, cur - got.timestamp())
+
+
+# ---------------------------------------------------------------- 命令行里的 curl 也算（2026-12-24）
+#
+# 那轮 96 份日志里，多数 HTTP 是 `run_cmd` 里手搓的 `curl -si` 打的，
+# 只接 `http_request` 等于漏掉了大半入口观察。这里补上：
+# 命令里出现 curl/wget/httpie 且输出里能看到状态行/响应头，就把其中的 URL 逐个记账。
+
+# `$p` / `${p}` 是 shell 变量：URL 在变量之前就断了（`http://h$p` → `http://h`）
+_CMD_URL = re.compile(r"https?://[^\s'\"<>|;&)`$\\{}]+", re.I)
+_CMD_TOOL = re.compile(r"(?:^|[\s;&|(])(curl|wget|http|httpie)(?:\s|$)", re.I)
+_HTTP_EVIDENCE = re.compile(r"(?mi)^(?:HTTP/\d(?:\.\d)?\s+\d{3}\b|server\s*:|x-powered-by\s*:)")
+
+
+def urls_in_command(command: object, *, limit: int = 3) -> list[str]:
+    """命令里出现过的 http(s) URL（去重、限量）。"""
+    out: list[str] = []
+    for m in _CMD_URL.finditer(str(command or "")):
+        url = m.group(0).rstrip(".,;\\")
+        if url not in out:
+            out.append(url)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def auto_note_from_command(
+    workspace_dir: object, command: object, output: object, *, now: float | None = None,
+) -> str:
+    """命令行的 HTTP 输出也记一笔；返回换装提示（没有就空串）。"""
+    cmd = str(command or "")
+    text = str(output or "")
+    if not cmd or not text:
+        return ""
+    if not _CMD_TOOL.search(cmd):
+        return ""
+    if not _HTTP_EVIDENCE.search(text):
+        return ""                     # 只是报错/空响应，别当成入口观察
+    notes: list[str] = []
+    for url in urls_in_command(cmd):
+        try:
+            note = auto_note(workspace_dir, url, headers=None, body=text, now=now)
+        except Exception:
+            note = ""
+        if note and note not in notes:
+            notes.append(note)
+    return "\n".join(notes)

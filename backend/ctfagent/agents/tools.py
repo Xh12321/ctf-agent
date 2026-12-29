@@ -2186,6 +2186,17 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                 body = body + _fn
         except Exception:
             pass
+        # 实例指纹自动记账（2026-12-24）：命令里手搓的 curl 也算 —— 那轮 96 份日志里
+        # 多数 HTTP 是这么打的，只接 http_request 会漏掉大半入口观察。
+        try:
+            from ..host_identity import auto_note_from_command as _host_auto_cmd
+            _hostcmd_note = _host_auto_cmd(
+                ctx.workspace_dir, command, f"{res.stdout or ''}\n{res.stderr or ''}",
+            )
+            if _hostcmd_note:
+                body = body + "\n" + _hostcmd_note
+        except Exception:
+            pass
         # P50：ID 区间扫描零命中 ≠ 没有对象 —— 提示扩段/换同族端点（同区间只提示一次）
         try:
             from .scanstop import sweep_gap_note
