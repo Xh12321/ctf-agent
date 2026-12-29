@@ -5596,10 +5596,16 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 # 让 engine/antispin.detect_dead_turn 有据可判（23 个零动作会话烧掉 121,390 tok）。
                 try:
                     _secs = max(0.0, time.monotonic() - _turn_t0)
+                    _r = result if isinstance(result, dict) else {}
                     await emit(project_id, "turn_stat",
-                               {"tool_uses": int((result or {}).get("tool_uses") or 0),
+                               {"tool_uses": int(_r.get("tool_uses") or 0),
                                 "secs": round(_secs, 1),
-                                "text_chars": len(str((result or {}).get("text") or ""))},
+                                "text_chars": len(str(_r.get("text") or "")),
+                                # 被墙钟/调度砍断的回合要能和"模型自己收尾"区分开：
+                                # 96 份日志里 30 个会话以 timeout 关，跨度合计 161 分钟（占全程 70%）。
+                                "forced_close": bool(_r.get("forced_close")),
+                                "error": str(_r.get("error") or "")[:80],
+                                "goal_reached": bool(_r.get("goal_reached"))},
                                run_id=rid)
                 except Exception:
                     pass

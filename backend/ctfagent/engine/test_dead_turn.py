@@ -91,3 +91,12 @@ def test_loop_emits_turn_stat_after_every_guarded_turn():
     head = src[max(0, i - 900):i]
     assert "_run_turn_guarded" in head            # 落点紧跟回合调用
     assert "time.monotonic() - _turn_t0" in head  # 耗时是真量的，不是估的
+
+
+def test_turn_stat_carries_whether_the_turn_was_cut():
+    """被墙钟砍断 vs 模型自己收尾，必须能分开：30/96 个会话以 timeout 关，占 70% 时间。"""
+    src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
+    i = src.index('"turn_stat"')
+    block = src[i:i + 900]
+    for key in ('"forced_close"', '"error"', '"goal_reached"'):
+        assert key in block, key

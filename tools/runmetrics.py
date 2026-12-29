@@ -69,10 +69,12 @@ MARKERS = {
 # 变好/变坏的方向：-1 越小越好，+1 越大越好，0 不判
 DIRECTION = {
     "out_tok": -1, "reas_tok": -1, "in_tok": -1, "calls": -1, "dup_calls": -1,
-    "dup_ratio": -1, "dup_loose": -1, "dup_target": -1, "zero_action": -1, "zero_action_tok": -1, "wall_min": -1,
+    "dup_ratio": -1, "dup_loose": -1, "dup_target": -1, "timeout_sessions": -1, "zero_action": -1, "zero_action_tok": -1, "wall_min": -1,
     "active_min": -1, "dead_min": -1, "tail_min": -1, "err_steps": -1,
     "flag_seen": +1, "sessions": 0, "cache_read": 0, "tools_distinct": 0,
-    "paginated_sessions": 0,
+    "paginated_sessions": 0, "tail_blind_sessions": 0,
+    "span_min": 0, "timeout_sessions": 0, "timeout_min": 0,
+    "steps_total": 0, "steps_captured": 0,
 }
 
 _FLAG_RE = re.compile(r"flag\{", re.I)
@@ -187,6 +189,12 @@ def summarize(logs: list[dict]) -> dict:
         if last and (g_last is None or last > g_last):
             g_last = last
 
+        _span = (last - first) / 60.0 if (first and last) else 0.0
+        totals["span_min"] += _span
+        if str(sess.get("closed_reason") or "").lower() in ("timeout", "cut", "forced"):
+            totals["timeout_sessions"] += 1
+            totals["timeout_min"] += _span
+
         steps = d.get("steps") or []
         step_times = [_ts(s.get("captured_at")) for s in steps if _ts(s.get("captured_at"))]
         step_times.sort()
@@ -195,7 +203,18 @@ def summarize(logs: list[dict]) -> dict:
             for a, b in zip(step_times, step_times[1:]):
                 if b - a > _GAP_SEC:
                     totals["dead_min"] += (b - a) / 60.0
-        if step_times and last:
+        # 尾巴只统计**完整抓取**的会话：分页只抓到第 1 页时，"末次活动"落在页边界上，
+        # 算出来的尾巴是假象（实测 T-Vuls 的 111.5 分钟全部来自这 20 个会话，
+        # 完整抓取的那些会话尾巴合计 0.0 分钟）。
+        _pg = d.get("pagination") if isinstance(d.get("pagination"), dict) else {}
+        try:
+            _total = int(_pg.get("total") or 0)
+        except (TypeError, ValueError):
+            _total = 0
+        _blind = _total > len(steps)
+        if _blind:
+            totals["tail_blind_sessions"] += 1
+        elif step_times and last:
             totals["tail_min"] += max(0.0, (last - step_times[-1]) / 60.0)
 
         calls_here = 0
@@ -241,12 +260,10 @@ def summarize(logs: list[dict]) -> dict:
             use[k_dst] = int(v) if isinstance(v, (int, float)) else int(step_usage.get(k_src, 0))
             totals[k_dst] += use[k_dst]
         out_here = use["out_tok"]
-        pg = d.get("pagination") if isinstance(d.get("pagination"), dict) else {}
-        try:
-            if int(pg.get("total") or 0) > len(steps):
-                totals["paginated_sessions"] += 1
-        except (TypeError, ValueError):
-            pass
+        if _blind:
+            totals["paginated_sessions"] += 1
+        totals["steps_total"] += max(len(steps), _total)
+        totals["steps_captured"] += len(steps)
         if sess_flags:
             _flag_sessions += 1
         t["calls"] += calls_here
@@ -313,12 +330,19 @@ def render(res: dict, flags: int | None = None, top: int = 10) -> str:
     L.append(f"0 动作会话 {res['zero_action']} 个（烧掉 {res['zero_action_tok']:,} tok）· "
              f"见过 flag 的会话 {res.get('sessions_with_flags', 0)} 个")
     if res.get("paginated_sessions"):
-        L.append(f"⚠ 有 {res['paginated_sessions']} 个会话的日志被分页截断（只抓到第 1 页）："
-                 "token 取会话级合计仍准，**调用数/重复/闸门计数是下界**")
+        cov = (res["steps_captured"] / res["steps_total"] * 100) if res.get("steps_total") else 0
+        L.append(f"⚠ {res['paginated_sessions']} 个会话被分页截断（只抓到第 1 页）：步骤覆盖 "
+                 f"{res['steps_captured']}/{res['steps_total']}（{cov:.0f}%）→ "
+                 "**调用数/重复/闸门计数只是下界**；这些会话的尾巴不进 tail_min（页边界不是静默）")
     L.append(f"墙上 {res.get('wall_min', 0)} 分钟 · 活跃 {res.get('active_min', 0)} 分钟 · "
              f"空隙 {res.get('dead_min', 0)} 分钟 · 静默尾巴 {res.get('tail_min', 0)} 分钟")
     if flags:
         L.append(f"记分牌给的真旗 {flags} 面 → {res['out_tok'] / flags:,.0f} tok/旗")
+    if res.get("span_min"):
+        share = res["timeout_min"] / res["span_min"] * 100
+        L.append(f"回合被砍 {res['timeout_sessions']} 个会话（{res['timeout_min']:.0f} 分钟 / "
+                 f"全程 {res['span_min']:.0f} 分钟 = {share:.0f}%）：这部分是"
+                 "「干到一半被墙钟关掉」，下一回合要重新拿到现场")
     if res.get("gates"):
         g = " · ".join(f"{k} {v}" for k, v in sorted(res["gates"].items(), key=lambda kv: -kv[1]))
         L.append(f"闸门触发：{g}")

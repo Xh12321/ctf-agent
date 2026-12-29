@@ -129,3 +129,27 @@ def test_http_target_duplicates_are_counted_even_when_headers_differ(tmp_path):
     res = _run(tmp_path, logs)
     assert res["dup_calls"] == 0                # 严格签名：参数不同
     assert res["dup_target"] == 1               # 但打的是同一个目标
+
+
+def test_paginated_sessions_do_not_inflate_the_silent_tail(tmp_path):
+    """T-Vuls 的「111.5 分钟静默尾巴」全是页边界假象：完整抓取的会话尾巴都是 0。"""
+    blind = _log(first="2026-12-08T10:00:00Z", last="2026-12-08T10:30:00Z")
+    blind["pagination"] = {"page": 1, "page_size": 50, "total": 300}
+    whole = _log(first="2026-12-08T11:00:00Z", last="2026-12-08T11:30:00Z")
+    whole["steps"][-1]["captured_at"] = "2026-12-08T11:30:00Z"   # 末步就是收尾时刻
+    res = _run(tmp_path, [blind, whole])
+    assert res["tail_min"] == 0.0               # 不许把页边界算成静默
+    assert res["tail_blind_sessions"] == 1
+    assert res["paginated_sessions"] == 1
+    assert res["steps_total"] == 301 and res["steps_captured"] == 2
+
+
+def test_timeout_share_is_reported(tmp_path):
+    cut = _log(first="2026-12-08T10:00:00Z", last="2026-12-08T10:12:00Z")
+    cut["session"]["closed_reason"] = "timeout"
+    ok = _log(first="2026-12-08T11:00:00Z", last="2026-12-08T11:02:00Z")
+    ok["session"]["closed_reason"] = "compacted"
+    res = _run(tmp_path, [cut, ok])
+    assert res["timeout_sessions"] == 1
+    assert res["timeout_min"] == 12.0
+    assert res["span_min"] == 14.0
