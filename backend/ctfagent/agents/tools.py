@@ -2396,6 +2396,17 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                 body = body + f"\n[exchange_id={eid}]"
         except Exception:
             pass
+        # 实例指纹自动记账（2026-12-24）：每次响应顺手记 title/Server/X-Powered-By，
+        # 换装就在这条回执里直接说，别等监督者下一轮才看见。
+        try:
+            from ..host_identity import auto_note as _host_auto
+            _host_note = _host_auto(
+                ctx.workspace_dir, url, headers=res.get("headers"), body=res.get("body") or "",
+            )
+            if _host_note:
+                body = body + "\n" + _host_note
+        except Exception:
+            pass
         return _text(body)
 
     @tool(
@@ -2446,6 +2457,7 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
 
         rows: list[dict] = []
         flags: list[str] = []
+        _host_hits: list[str] = []
         for target in targets:
             try:
                 res = await ctx.http(target, method="GET", session=session)
@@ -2469,8 +2481,20 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                     )
                 except Exception:
                     pass
+                # 实例指纹自动记账（2026-12-24）：entry_probe 是开局第一发，正好把入口登记进账。
+                try:
+                    from ..host_identity import auto_note as _host_auto
+                    _host_hits.append(_host_auto(
+                        ctx.workspace_dir, target,
+                        headers=res.get("headers"), body=body,
+                    ))
+                except Exception:
+                    pass
 
         text = ED.render(rows, entry=entry, flags=flags)
+        hits = [h for h in _host_hits if h]
+        if hits:
+            text = text + "\n" + "\n".join(hits)
         return _text(text)
 
     @tool(

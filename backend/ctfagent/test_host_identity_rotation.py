@@ -210,11 +210,16 @@ def test_brief_line_is_silent_without_swaps_and_for_old_ones():
     import time
 
     now = time.time()
-    store, _v, _s, _d = hi.observe({}, host="h", port=80, parts={"page-title": "一次就好"}, now=now - 60)
+    store, _v, _s, _d = hi.observe({}, host="h", port=80,
+                                   parts={"page-title": "一次就好", "http-banner": "nginx/1.18.0",
+                                          "x-powered-by": "php/8.1.33"},
+                                   now=now - 60)
     assert hi.brief_line(store, now=now) == ""          # 没换过装
 
     store, _v, _s, _d = hi.observe(store, host="h", port=80,
-                                   parts={"page-title": "换过了"}, now=now - 600)
+                                   parts={"page-title": "换过了", "http-banner": "nginx/1.18.0",
+                                          "x-powered-by": "php/7.4.33"},
+                                   now=now - 600)
     assert hi.brief_line(store, now=now)                # 换过装
     assert hi.brief_line(store, now=now + 2 * 24 * 3600) == ""   # 两天前的事，别再唠叨
 
@@ -223,8 +228,14 @@ def test_stale_warning_needs_a_live_claim():
     import time
 
     now = time.time()
-    store, _v, _s, _d = hi.observe({}, host=HOST, port=80, parts={"page-title": "百秀"}, now=now - 3600)
-    store, _v, _s, _d = hi.observe(store, host=HOST, port=80, parts={"page-title": "广电视听"}, now=now - 600)
+    store, _v, _s, _d = hi.observe({}, host=HOST, port=80,
+                                   parts={"page-title": "百秀", "http-banner": "nginx/1.18.0",
+                                          "x-powered-by": "php/8.1.33"},
+                                   now=now - 3600)
+    store, _v, _s, _d = hi.observe(store, host=HOST, port=80,
+                                   parts={"page-title": "广电视听", "http-banner": "nginx/1.18.0",
+                                          "x-powered-by": "php/7.4.33"},
+                                   now=now - 600)
 
     live = "入口已完全打通，PHPSESSID=abcdef123 提权到 root，已读 /root/flag1.txt"
     warn = hi.stale_warning(live, store, now=now)
@@ -248,8 +259,14 @@ def test_supervise_helper_reads_the_store(tmp_path, monkeypatch):
     from backend.ctfagent.engine import supervise as SV
 
     now = time.time()
-    store, _v, _s, _d = hi.observe({}, host=HOST, port=80, parts={"page-title": "百秀"}, now=now - 3600)
-    store, _v, _s, _d = hi.observe(store, host=HOST, port=80, parts={"page-title": "广电视听"}, now=now - 600)
+    store, _v, _s, _d = hi.observe({}, host=HOST, port=80,
+                                   parts={"page-title": "百秀", "http-banner": "nginx/1.18.0",
+                                          "x-powered-by": "php/8.1.33"},
+                                   now=now - 3600)
+    store, _v, _s, _d = hi.observe(store, host=HOST, port=80,
+                                   parts={"page-title": "广电视听", "http-banner": "nginx/1.18.0",
+                                          "x-powered-by": "php/7.4.33"},
+                                   now=now - 600)
     ws = tmp_path / "p1"
     ws.mkdir()
     (ws / "host_identity.json").write_text(

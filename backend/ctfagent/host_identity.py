@@ -334,6 +334,33 @@ def observe(store: dict, *, host: str, port: int = 0, parts: dict | None = None,
         merged_in.update(parts_from_http(text))
     verdict, sentence, diffs = check_parts(store, host=host, port=port, parts=merged_in,
                                            epoch=epoch, role=role)
+    # 「只有标题变了、技术栈一字未动」先当**页面差异**，不当换装：
+    # 真数据里同一站的页面标题会来回换（`融媒体新闻采编发布系统` / `… - 管理登录` / `users &laquo; admin`），
+    # 直接报换装会一天误报好几次。第一次见到先记 `pending`，**再见到同一个新标题**才确认换装；
+    # 若老标题回来了，就把 pending 撤掉。
+    if verdict == "changed" and diffs and all(k == KIND_TITLE for k, _a, _b in diffs):
+        prev = (parse_store(store) or {}).get(host_key(host, port)) or {}
+        pending = prev.get("pending") if isinstance(prev.get("pending"), dict) else {}
+        want_site = site_name(merged_in.get(KIND_TITLE))
+        pend_site = site_name(pending.get("title"))
+        if want_site and pend_site and want_site == pend_site:
+            verdict = "changed"                      # 第二次见到 → 确认是换站，不是换页
+            diffs = [d for d in diffs]
+        else:
+            store = dict(parse_store(store))
+            key = host_key(host, port)
+            entry = dict(store.get(key) or {})
+            entry["pending"] = {"title": str(merged_in.get(KIND_TITLE) or "")[:120],
+                                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                    time.gmtime(now if now is not None else time.time()))}
+            entry.setdefault("parts", _entry_parts(prev))
+            entry.setdefault("sig", sig(entry["parts"]))
+            entry.setdefault("role", str(role or ROLE_DIRECT))
+            entry.setdefault("recorded_at", prev.get("recorded_at") or entry["pending"]["at"])
+            store[key] = entry
+            return (store, "same",
+                    f"{key} 标题变了但技术栈没变（{_clean(merged_in.get(KIND_TITLE))[:24]}）："
+                    "先当页面差异，再见到同一个标题才确认换装", [])
     if verdict == "unattributed":
         # 经中转看到的正文不写进直连台账：写进去等于把别人的靶面认成自己的入口
         return dict(parse_store(store)), verdict, sentence, diffs
@@ -341,7 +368,13 @@ def observe(store: dict, *, host: str, port: int = 0, parts: dict | None = None,
     key = host_key(host, port)
     prev = store.get(key) or {}
     merged = dict(_entry_parts(prev)) if verdict != "changed" else dict(_entry_parts(prev))
-    merged.update({k: _clean(v) for k, v in merged_in.items() if _clean(v)})
+    if verdict == "same":
+        # 平账只补缺字段：已有标题不被页面变体覆盖，否则下次比较的基准就漂了
+        for k, v in merged_in.items():
+            if _clean(v) and not merged.get(k):
+                merged[k] = _clean(v)
+    else:
+        merged.update({k: _clean(v) for k, v in merged_in.items() if _clean(v)})
     entry = {
         "host": str(host or "").strip(),
         "port": int(port or 0),
@@ -355,6 +388,7 @@ def observe(store: dict, *, host: str, port: int = 0, parts: dict | None = None,
     }
     if note:
         entry["note"] = str(note)[:120]
+    entry.pop("pending", None)
     if verdict == "changed" and prev:
         entry["previous"] = {"sig": prev.get("sig") or "", "parts": _entry_parts(prev)}
     store[key] = entry
@@ -591,3 +625,107 @@ def stale_warning(text: str, store: dict, *, max_age_hours: float = 6.0,
             f"「{s['new'].get(KIND_TITLE) or s['new'].get(KIND_HTTP) or '新实例'}」上多半不成立了。"
             "先按新指纹重测一次入口（`curl -si` 看 title/Server，或一次 ssh-keyscan），"
             "再决定是接力还是标 stale。")
+
+
+# ================================================================ 自动采集（2026-12-24）
+#
+# §19.5 留下的前提是「账得有人写」。这一节就是那个人：`http_request` 每发一次响应，
+# 顺手把 title/Server/X-Powered-By 记一笔；指纹变了就在**同一条工具回执**里告诉模型，
+# 不用等监督者下一轮才看见。
+#
+# 三条纪律（都是为了不制造新噪声）：
+# 1. 只记抓到指纹的响应（通用 404 页没有 title、没有 Server 的纯文本响应一律跳过）；
+# 2. 同一入口指纹没变、且距上次记账不到 `min_interval` 秒 → 什么都不做（连文件都不碰）；
+# 3. 只有「换装」时才返回一行话 …… 平账不弹提示。
+
+import urllib.parse as _urlparse
+
+
+def hostport_of(url: object) -> tuple[str, int]:
+    """从 URL 里取 `(host, port)`；取不到端口时按协议默认。"""
+    text = str(url or "").strip()
+    if not text:
+        return "", 0
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        got = _urlparse.urlsplit(text)
+    except ValueError:
+        return "", 0
+    host = (got.hostname or "").strip().lower()
+    try:
+        port = int(got.port or 0)
+    except ValueError:
+        port = 0
+    if not port:
+        port = 443 if got.scheme == "https" else 80
+    return host, port
+
+
+def _store_path(workspace_dir: object) -> str:
+    import os as _os
+
+    return _os.path.join(str(workspace_dir or "."), STORE_NAME)
+
+
+def auto_note(
+    workspace_dir: object,
+    url: object,
+    *,
+    headers: object = None,
+    body: object = "",
+    role: str = ROLE_DIRECT,
+    now: float | None = None,
+    min_interval: float = 60.0,
+) -> str:
+    """记一笔自动指纹；返回要立刻告诉模型的一行（换装时非空，其余空串）。
+
+    `headers` 可以是 dict（http_request 的响应头）或原始文本；`body` 取前 4000 字符够用。
+    """
+    host, port = hostport_of(url)
+    if not host:
+        return ""
+    chunk = ""
+    if isinstance(headers, dict):
+        chunk = "\n".join(f"{k}: {v}" for k, v in list(headers.items())[:30])
+    elif headers:
+        chunk = str(headers)[:2000]
+    parts = parts_from_http(chunk + "\n" + str(body or "")[:4000])
+    if not parts:
+        return ""
+    path = _store_path(workspace_dir)
+    store = load_store(path)
+    key = host_key(host, port)
+    prev = store.get(key) or {}
+    if prev:
+        same = all(_entry_parts(prev).get(k) == v for k, v in parts.items())
+        if same:
+            age = _age_seconds(prev.get("recorded_at"), now)
+            if age is not None and age < float(min_interval):
+                return ""
+    new_store, verdict, _sentence, _diffs = observe(
+        store, host=host, port=port, parts=parts, role=role, now=now,
+    )
+    if verdict == "unattributed":
+        return ""
+    save_store(path, new_store)
+    if verdict != "changed":
+        return ""
+    cur = new_store.get(key) or {}
+    old_parts = (cur.get("previous") or {}).get("parts") or {}
+    return (f"⚠ 入口换装（自动记账）：`{key}` {_what(old_parts)} → {_what(cur.get('parts') or {})}。"
+            "换装前的凭据/会话/『已验证』全按 stale —— 先按新指纹重测入口再接力。")
+
+
+def _age_seconds(recorded_at: object, now: float | None = None) -> float | None:
+    text = str(recorded_at or "").strip()
+    if not text:
+        return None
+    import datetime as _dt
+
+    try:
+        got = _dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return None
+    cur = now if now is not None else time.time()
+    return max(0.0, cur - got.timestamp())
