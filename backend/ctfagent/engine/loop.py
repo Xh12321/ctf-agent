@@ -1377,6 +1377,12 @@ async def _run_runtime_review(
     from .supervisor_brief import SupervisorFacts, assemble_supervisor_brief
 
     try:
+        from ..timebox import line_for_elapsed as _timebox_elapsed
+        _tbox_line = _timebox_elapsed(elapsed_sec, project or {},
+                                      no_progress=int(getattr(supervisor, "no_progress", 0) or 0))
+    except Exception:
+        _tbox_line = ""
+    try:
         facts = SupervisorFacts(
             quality=str(getattr(supervisor, "last_quality", "") or "none"),
             infra=int(getattr(supervisor, "infra_streak", 0) or 0) > 0,
@@ -1386,6 +1392,7 @@ async def _run_runtime_review(
             last_diagnosis=str(getattr(supervisor, "last_diagnosis", "") or ""),
             last_plan=str(getattr(supervisor, "last_plan_text", "") or ""),
             current_entry=str(target or (project or {}).get("target") or "").split(":")[0],
+            timebox_line=_tbox_line,
         )
         text = await assemble_supervisor_brief(
             project_id=project_id, run_id=rid, objective=objective,

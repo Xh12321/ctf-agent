@@ -1871,6 +1871,13 @@ class LoopSupervisor:
             last_plan = ""
 
         repeats = await self._recent_repeats(protected=protected)
+        # 题目级时间盒（2026-12-24）：hideonbush 那轮 004 吃了 29% 调用、50 分钟仍 0 旗，
+        # 而 002（800 分）只拿到 90 次调用 —— 没有任何"这题该交账了"的信号。
+        try:
+            from ..timebox import line_for_project as _timebox_line
+            _tbox = _timebox_line(project or {}, no_progress=self.no_progress)
+        except Exception:
+            _tbox = ""
         facts = SupervisorFacts(
             quality=quality,
             infra=infra,
@@ -1895,6 +1902,7 @@ class LoopSupervisor:
             claim_unverified=claim_unverified,
             correct_flags=correct_flags,
             wrong_flags=wrong_flags,
+            timebox_line=_tbox,
         )
         brief_kw = dict(
             project_id=self.project_id, run_id=self.run_id, objective=self.objective,

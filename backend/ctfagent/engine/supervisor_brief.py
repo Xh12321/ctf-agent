@@ -71,6 +71,9 @@ class SupervisorFacts:
     pending_internal: list[str] = field(default_factory=list)
     evo_do: list[str] = field(default_factory=list)
     evo_avoid: list[str] = field(default_factory=list)
+    # 题目级时间盒（2026-12-24）：按 分数×难度 算的"这一题到点该交账"一行。
+    # 由调用方用 `timebox.line_for_project()` 填；空串=不是评测题或还没到 80%。
+    timebox_line: str = ""
 
 
 _CLAIM_RE = re.compile(
@@ -1007,6 +1010,10 @@ async def _flags_block(
 def _facts_block(facts: SupervisorFacts) -> str:
     lines = [
         f"- 本轮质量进展：{facts.quality}；连续无高质量进展轮数：{facts.no_progress}",
+    ]
+    if (facts.timebox_line or "").strip():
+        lines.append(facts.timebox_line.strip())
+    lines += [
         f"- 当前入口：{facts.current_entry or '（未填）'}"
         + (
             "；邻题入口（禁止当本题主线）：" + "、".join(facts.peer_entries[:16])
