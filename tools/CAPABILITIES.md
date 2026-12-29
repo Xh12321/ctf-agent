@@ -86,7 +86,7 @@
 | 时间盲注全在 0.03s 返回，或反序列化任意 cookie 都放行 | `python3 {T}/tools/webprobe/sinkpreflight.py timing --url <url>` | 先判「没漏洞」还是「依赖没起来」：差异 < 0.5×预期 = NO_DB，别再换函数 |
 | 要证明 SSRF/盲注/RCE 真的打通（带外回调） | `python3 {T}/tools/oob/listen.py --port 8888` | 记录每个请求的 IP/方法/路径/请求体，响应恒 200 ok |
 | 只拿到部分旗（k<n）就要收工/交接，下一面旗的入口还没写清 | `交接里补 `remaining_entry` + `remaining_judgement` 两行（`write_handoff` 会跑 partial_close_warning 检查）` | k<n 收口必须写明下一面旗从哪个入口拿、手里已有哪条判据；只写「未拿到第二面」不算 |
-| 同一个 IP 上结论突然全失效 / 怀疑靶场换装或换实例 | `python3 {T}/tools/hostid.py rotation --host 10.0.0.5 --port 80` | 按 title/Server/X-Powered-By 出换装表；跨键同名同指纹标「中转/共用靶面」；observe 记账、changed=旧结论作废 |
+| 同一个 IP 上结论突然全失效 / 怀疑靶场换装或换实例 | `python3 {T}/tools/hostid.py rotation --host 10.0.0.5 --port 80` | 按 title/Server/X-Powered-By 出换装表；跨键同名同指纹标「中转/共用靶面」；observe 记账、changed=旧结论作废；`brief_line()` 已进监督简报、`stale_warning()` 已进收工门 |
 | 中继/预览把响应截在 4096，台账写成「取不到/不可复原」 | `python3 {T}/tools/relayclip.py --file FINDINGS.md` | 截断 ≠ 不可达：rc=4 表示「截断+判死」同时出现；先试文本化/第二个代理/Range |
 | 台账/交接里写了「9000/6379 形态符合…」但拿不出协议级证据 | `python3 {T}/tools/portform.py --file FINDINGS.md` | open 不是结论：rc=4 表示还有「开了但没判」的端口；先跑形态基线再写死路 |
 | 端口扫出 9000 等非 Web 端口，直连像 php-fpm | `python3 {T}/tools/webprobe/fastcgi.py baseline <rpc>` | 禁止从零手搓 FastCGI 协议；baseline→fuzz→bypass→attr→rce 全套 |

@@ -681,6 +681,29 @@ def _postex_stalled(graph: dict | None) -> bool:
     return not (has_esc or has_pivot)
 
 
+def _load_hoststore(path):
+    """读工作区里的归属账（坏文件当空账）。"""
+    import json as _json
+    try:
+        return _json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _hostswap_note(project_id: str) -> str:
+    """工作区里有换装记录就返回一行（没有就空串）。"""
+    try:
+        from pathlib import Path as _P
+        from ..host_identity import brief_line as _line
+        from ..config import settings as _settings
+        path = _P(str(_settings.workspaces_dir)) / str(project_id) / "host_identity.json"
+        if not path.is_file():
+            return ""
+        return _line(_load_hoststore(path))
+    except Exception:
+        return ""
+
+
 @dataclass
 class LoopSupervisor:
     project_id: str
@@ -1887,6 +1910,9 @@ class LoopSupervisor:
             _pform = _portform_line(_findings_digest(str(_Path(settings.workspaces_dir) / self.project_id)))
         except Exception:
             _pform = ""
+        # 入口换装（2026-12-24）：T-Vuls 那轮 008 换箱后 27 分钟在重建旧链 —— 简报里没有
+        # "这台机器刚换过人"这一行，监督者就继续按旧结论排计划。
+        _hswap = _hostswap_note(self.project_id)
         facts = SupervisorFacts(
             quality=quality,
             infra=infra,
@@ -1913,6 +1939,7 @@ class LoopSupervisor:
             wrong_flags=wrong_flags,
             timebox_line=_tbox,
             portform_line=_pform,
+            hostswap_line=_hswap,
         )
         brief_kw = dict(
             project_id=self.project_id, run_id=self.run_id, objective=self.objective,

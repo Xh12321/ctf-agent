@@ -77,6 +77,9 @@ class SupervisorFacts:
     # 端口形态闸（2026-12-24）：台账里出现"受管端口开了"但无协议级证据时的一行。
     # 由调用方用 `portform.line(findings_digest(ws))` 填；空串=没有问题。
     portform_line: str = ""
+    # 入口换装（2026-12-24）：账里最近换过装时的一行（新指纹 ≠ 登记指纹）。
+    # 由调用方用 `host_identity.brief_line(store)` 填；空串=最近没换过。
+    hostswap_line: str = ""
 
 
 _CLAIM_RE = re.compile(
@@ -1018,6 +1021,8 @@ def _facts_block(facts: SupervisorFacts) -> str:
         lines.append(facts.timebox_line.strip())
     if (facts.portform_line or "").strip():
         lines.append(facts.portform_line.strip())
+    if (facts.hostswap_line or "").strip():
+        lines.append(facts.hostswap_line.strip())
     lines += [
         f"- 当前入口：{facts.current_entry or '（未填）'}"
         + (

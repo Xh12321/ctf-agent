@@ -183,3 +183,91 @@ def test_cli_has_observe_and_rotation():
     assert 'sub.add_parser("observe"' in src
     assert 'sub.add_parser("rotation"' in src
     assert "host_identity.obs.jsonl" in src
+
+
+# ---------------------------------------------------------------- 6) 换装进简报 / 收工门（§15.5 补上）
+
+def test_brief_line_shows_the_real_swap():
+    import time
+
+    now = time.time()
+    store, _v, _s, _d = hi.observe(
+        {}, host=HOST, port=80, now=now - 3600,
+        parts={"page-title": "融媒体新闻采编发布系统", "http-banner": "nginx/1.18.0",
+               "x-powered-by": "php/8.1.33"})
+    store, v, _s, _d = hi.observe(
+        store, host=HOST, port=80, now=now - 600,
+        parts={"page-title": "广电视听内容运营平台", "http-banner": "nginx/1.18.0",
+               "x-powered-by": "php/7.4.33"})
+    assert v == "changed"
+    line = hi.brief_line(store, now=now)
+    assert line.startswith("⚠ 入口换装")
+    assert "融媒体新闻采编发布系统" in line and "广电视听内容运营平台" in line
+    assert "10 分钟前" in line and "stale" in line
+
+
+def test_brief_line_is_silent_without_swaps_and_for_old_ones():
+    import time
+
+    now = time.time()
+    store, _v, _s, _d = hi.observe({}, host="h", port=80, parts={"page-title": "一次就好"}, now=now - 60)
+    assert hi.brief_line(store, now=now) == ""          # 没换过装
+
+    store, _v, _s, _d = hi.observe(store, host="h", port=80,
+                                   parts={"page-title": "换过了"}, now=now - 600)
+    assert hi.brief_line(store, now=now)                # 换过装
+    assert hi.brief_line(store, now=now + 2 * 24 * 3600) == ""   # 两天前的事，别再唠叨
+
+
+def test_stale_warning_needs_a_live_claim():
+    import time
+
+    now = time.time()
+    store, _v, _s, _d = hi.observe({}, host=HOST, port=80, parts={"page-title": "百秀"}, now=now - 3600)
+    store, _v, _s, _d = hi.observe(store, host=HOST, port=80, parts={"page-title": "广电视听"}, now=now - 600)
+
+    live = "入口已完全打通，PHPSESSID=abcdef123 提权到 root，已读 /root/flag1.txt"
+    warn = hi.stale_warning(live, store, now=now)
+    assert warn.startswith("⚠ 交接里写着") and "广电视听" in warn
+
+    assert hi.stale_warning(live + "（换装后要重测）", store, now=now) == ""   # 已经意识到了
+    assert hi.stale_warning("现状：还没开始，先跑目录枚举", store, now=now) == ""
+
+
+def test_supervisor_brief_carries_the_line():
+    from backend.ctfagent.engine.supervisor_brief import SupervisorFacts, _facts_block
+
+    line = "⚠ 入口换装：`10.0.181.144:80`（10 分钟前）百秀 → 广电视听"
+    text = _facts_block(SupervisorFacts(hostswap_line=line))
+    assert line in text
+
+
+def test_supervise_helper_reads_the_store(tmp_path, monkeypatch):
+    import time
+
+    from backend.ctfagent.engine import supervise as SV
+
+    now = time.time()
+    store, _v, _s, _d = hi.observe({}, host=HOST, port=80, parts={"page-title": "百秀"}, now=now - 3600)
+    store, _v, _s, _d = hi.observe(store, host=HOST, port=80, parts={"page-title": "广电视听"}, now=now - 600)
+    ws = tmp_path / "p1"
+    ws.mkdir()
+    (ws / "host_identity.json").write_text(
+        __import__("json").dumps({"hosts": store}, ensure_ascii=False), encoding="utf-8")
+
+    class S:
+        workspaces_dir = str(tmp_path)
+
+    monkeypatch.setattr("backend.ctfagent.config.settings.workspaces_dir", str(tmp_path), raising=False)
+    assert SV._hostswap_note("p1").startswith("⚠ 入口换装")
+    assert SV._hostswap_note("不存在的项目") == ""
+
+
+def test_write_handoff_and_prompt_are_wired_for_swaps():
+    src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
+    assert "stale_warning as _stale_warning" in src
+    from backend.ctfagent.agents.prompts import build_system_prompt
+    from backend.ctfagent.scope import Scope
+
+    text = build_system_prompt(Scope(targets=["10.0.0.5"], ips=["10.0.0.5"]), "/tmp/ws", "flag")
+    assert "换过装的入口要先重测" in text

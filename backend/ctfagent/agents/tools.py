@@ -3525,6 +3525,18 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             _pc_note = ""
         if _pc_note:
             _h_note += "\n" + _pc_note
+        # 换装闸（2026-12-24）：交接还在用「已打通/会话有效」，而入口最近换过装 → 先重测。
+        try:
+            import json as _json
+            from pathlib import Path as _Path
+            from ..host_identity import stale_warning as _stale_warning
+            _hi_path = _Path(getattr(ctx, "workspace_dir", "") or "") / "host_identity.json"
+            _hi_store = _json.loads(_hi_path.read_text(encoding="utf-8")) if _hi_path.is_file() else {}
+            _hs_note = _stale_warning(text, _hi_store)
+        except Exception:
+            _hs_note = ""
+        if _hs_note:
+            _h_note += "\n" + _hs_note
         if _h_missing:
             _h_note += (
                 f"\n⚠ 这份交接缺「{'、'.join(_h_missing)}」"

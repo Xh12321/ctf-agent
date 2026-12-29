@@ -496,3 +496,98 @@ def render_rotation_table(rows: list[dict]) -> str:
                      "中转或共用靶面，别当成两个入口")
         out.append(f"| {span} | `{r['key']}` | {what} | {r['sig']}{flag} |")
     return "\n".join(out)
+
+
+# ================================================================ 换装进简报（2026-12-24）
+#
+# 升到多字段指纹之后，账里每次「换装」都会留一条 `previous`。但只有账没用 ——
+# 监督者每轮看的是简报，简报里没有"这台机器刚换过人"这一行，
+# 它就会继续按旧结论排计划（008 换箱后 27 分钟重建那条链，就是这么来的）。
+# 所以这里给两个出口：`brief_line()` 进监督简报，`stale_warning()` 进收工门。
+
+def _age_hours(recorded_at: object, now: float | None = None) -> float | None:
+    """`recorded_at` 距今多少小时（解析不了返回 None）。"""
+    text = str(recorded_at or "").strip()
+    if not text:
+        return None
+    import datetime as _dt
+
+    try:
+        got = _dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return None
+    cur = now if now is not None else time.time()
+    return max(0.0, (cur - got.timestamp()) / 3600.0)
+
+
+def swaps(store: dict, *, max_age_hours: float = 12.0, now: float | None = None) -> list[dict]:
+    """账里最近发生过的换装（按新鲜度排序）。"""
+    out: list[dict] = []
+    for key, entry in (parse_store(store) or {}).items():
+        prev = entry.get("previous")
+        if not isinstance(prev, dict):
+            continue
+        age = _age_hours(entry.get("recorded_at"), now)
+        if age is not None and age > float(max_age_hours):
+            continue
+        old = prev.get("parts") if isinstance(prev.get("parts"), dict) else {}
+        new = entry.get("parts") if isinstance(entry.get("parts"), dict) else {}
+        out.append({"key": key, "at": entry.get("recorded_at") or "", "age_hours": age,
+                    "old": old, "new": new, "old_sig": prev.get("sig") or "",
+                    "new_sig": entry.get("sig") or ""})
+    out.sort(key=lambda r: (r["age_hours"] if r["age_hours"] is not None else 1e9))
+    return out
+
+
+def _what(parts: dict) -> str:
+    bits = [parts.get(KIND_TITLE), parts.get(KIND_HTTP), parts.get(KIND_POWERED)]
+    return " / ".join(x for x in bits if x) or "（只有 hostname/ssh）"
+
+
+def brief_line(store: dict, *, max_age_hours: float = 12.0, limit: int = 3,
+               now: float | None = None) -> str:
+    """监督简报里的一行：最近哪台入口换装了。空串=没换过（不插行）。"""
+    got = swaps(store, max_age_hours=max_age_hours, now=now)
+    if not got:
+        return ""
+    shown = got[:limit]
+    parts = []
+    for s in shown:
+        age = s["age_hours"]
+        when = f"{age * 60:.0f} 分钟前" if isinstance(age, float) and age < 1 else (
+            f"{age:.1f} 小时前" if isinstance(age, float) else str(s["at"]))
+        parts.append(f"`{s['key']}`（{when}）{_what(s['old'])} → {_what(s['new'])}")
+    more = f"；另有 {len(got) - len(shown)} 台也换过" if len(got) > len(shown) else ""
+    return ("⚠ 入口换装：" + "；".join(parts) + more +
+            "。换装前的凭据/会话/『已验证』全按 stale —— 先按新指纹重测入口，再把旧链标作废，"
+            "不要接着打上一轮的箱子。")
+
+
+_REMEASURE = re.compile(r"换装|换箱|换了实例|指纹变|stale|作废|重测入口|重新测|已经变了", re.I)
+_LIVE_CLAIM = re.compile(
+    r"已打通|已拿 shell|已拿到 shell|会话有效|凭据有效|已登录|已提权|root@|www-data@|"
+    r"sid=\w{6,}|PHPSESSID=\w{8,}", re.I)
+
+
+def stale_warning(text: str, store: dict, *, max_age_hours: float = 6.0,
+                  now: float | None = None) -> str:
+    """交接里还在用"已打通/会话有效"这类话，而入口最近换过装 → 提醒重测。
+
+    与 `brief_line()` 同一个数据源；区别是这里判"这段话有没有意识到换装"。
+    """
+    blob = str(text or "")
+    if not blob or not _LIVE_CLAIM.search(blob):
+        return ""
+    got = swaps(store, max_age_hours=max_age_hours, now=now)
+    if not got:
+        return ""
+    if _REMEASURE.search(blob):
+        return ""
+    s = got[0]
+    age = s["age_hours"]
+    when = f"{age * 60:.0f} 分钟前" if isinstance(age, float) and age < 1 else f"{age:.1f} 小时前"
+    return (f"⚠ 交接里写着「已打通/会话有效」，但 `{s['key']}` {when}换过装"
+            f"（{_what(s['old'])} → {_what(s['new'])}）：换装前拿到的凭据/会话/立足点在"
+            f"「{s['new'].get(KIND_TITLE) or s['new'].get(KIND_HTTP) or '新实例'}」上多半不成立了。"
+            "先按新指纹重测一次入口（`curl -si` 看 title/Server，或一次 ssh-keyscan），"
+            "再决定是接力还是标 stale。")
