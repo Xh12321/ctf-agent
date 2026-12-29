@@ -445,6 +445,11 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/oob/listen.py --port 8888",
      "记录每个请求的 IP/方法/路径/请求体，响应恒 200 ok"),
 
+    ("中继/预览把响应截在 4096，台账写成「取不到/不可复原」",
+     "tools/relayclip.py",
+     "python3 {T}/tools/relayclip.py --file FINDINGS.md",
+     "截断 ≠ 不可达：rc=4 表示「截断+判死」同时出现；先试文本化/第二个代理/Range"),
+
     ("台账/交接里写了「9000/6379 形态符合…」但拿不出协议级证据",
      "tools/portform.py",
      "python3 {T}/tools/portform.py --file FINDINGS.md",

@@ -3509,6 +3509,14 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             _pf_note = ""
         if _pf_note:
             _h_note += "\n" + _pf_note
+        # 中继截断闸（2026-12-24）：交接写「4096 截断 → 取不到」时，把「截断 ≠ 不可达」顶回去。
+        try:
+            from ..relayclip import warning as _relayclip_warning
+            _rc_note = _relayclip_warning(text)
+        except Exception:
+            _rc_note = ""
+        if _rc_note:
+            _h_note += "\n" + _rc_note
         if _h_missing:
             _h_note += (
                 f"\n⚠ 这份交接缺「{'、'.join(_h_missing)}」"

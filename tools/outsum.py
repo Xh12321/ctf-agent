@@ -215,6 +215,140 @@ def html_structure_view(text: str, *, budget: int = 1400) -> str:
     return "\n".join(keep)[: budget * 2]
 
 
+_STATUS_RE = re.compile(r"^(HTTP/\d(?:\.\d)?)\s+(\d{3})\b")
+_HEADER_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]{1,40}):\s*(.*)$")
+
+
+def _is_http_output(text: str) -> bool:
+    return len(re.findall(r"(?m)^HTTP/\d(?:\.\d)?\s+\d{3}\b", text or "")) >= 3
+
+
+def response_blocks(
+    text: str,
+    *,
+    max_blocks: int = 40,
+    head_chars: int = 120,
+) -> list[dict]:
+    """把「一次调用里的 N 个 HTTP 响应」压成 N 行块表：标签 | 状态 | 长度 | 体首行。
+
+    ## 为什么（T-Vuls 2026-12-08 的 004）
+
+    worker 跑了一条 `for p in …; do curl -si -G --data-urlencode path=$p …; done`：
+    200 行、7783 字节、**20 个响应**，每个响应的 `path` 标签和 body 全被通用判据筛掉，
+    摘要里只剩一行 `HTTP/1.1 200 OK`（`_dedupe` 把重复的状态行合成一条）。
+    模型于是「看不出哪个 path 回了什么」，转去回读 raw、重跑命令 —— 预算是这么烧没的。
+
+    这里按响应块还原：**标签 → 状态 → Content-Length → body 首行**。标签取块前、
+    上一块之后的那些非空行（循环里 `echo "== path=/flag"` 的位置）。
+    """
+    s = str(text or "")
+    if not s.strip():
+        return []
+    lines = s.splitlines()
+    starts = [i for i, ln in enumerate(lines) if _STATUS_RE.match(ln.strip())]
+    if not starts:
+        return []
+    out: list[dict] = []
+    prev_status = -1
+    for idx, start in enumerate(starts[:max_blocks]):
+        nxt = starts[idx + 1] if idx + 1 < len(starts) else len(lines)
+        label = ""
+        # 标签在「上一块的状态行」与「本块状态行」之间（循环脚本 echo 出来的那行）；
+        # 但不能把上一块的 body 误当标签，所以以 `{`/`<` 开头的行一律跳过。
+        for j in range(start - 1, prev_status, -1):
+            cand = lines[j].strip()
+            if not cand or cand[0] in "{}<" or _HEADER_RE.match(cand):
+                continue
+            label = cand[:80]
+            break
+        m = _STATUS_RE.match(lines[start].strip())
+        headers: dict[str, str] = {}
+        body_start = start + 1
+        while body_start < nxt:
+            cur = lines[body_start].strip()
+            if not cur:
+                body_start += 1
+                break
+            hm = _HEADER_RE.match(cur)
+            if hm:
+                headers[hm.group(1).lower()] = hm.group(2).strip()
+            body_start += 1
+        body_head = ""
+        for j in range(body_start, nxt):
+            cur = lines[j].strip()
+            if cur:
+                body_head = cur
+                break
+        body_lines = list(lines[body_start:nxt])
+        while body_lines and not body_lines[-1].strip():
+            body_lines.pop()
+        # 下一块的标签行（循环脚本 echo）不算本块 body，否则同形响应会因为标签不同而被判成异形
+        if body_lines:
+            tail = body_lines[-1].strip()
+            if tail and len(tail) <= 80 and tail[0] not in "{}<" and not _HEADER_RE.match(tail):
+                body_lines.pop()
+        body_text = "\n".join(body_lines).strip()
+        if body_lines:
+            first = next((ln.strip() for ln in body_lines if ln.strip()), "")
+            if first:
+                body_head = first
+        out.append({
+            "label": label,
+            "status": (m.group(2) if m else ""),
+            "length": headers.get("content-length", ""),
+            "type": headers.get("content-type", "").split(";")[0],
+            "location": headers.get("location", ""),
+            "body_head": body_head[:head_chars],
+            # 体签名：让「20 个同形 404 + 1 个异形」在块表里一眼分辨
+            "sig": hashlib.sha1(body_text.encode("utf-8", "replace")).hexdigest()[:6] if body_text else "",
+            "end": nxt,
+        })
+        prev_status = start
+    return out
+
+
+def render_blocks(blocks: list[dict]) -> str:
+    """块表的人读形状：一行一块；**同形块合并**，只把异形的那些逐条摊开。
+
+    20 个 404 铺 20 行没有信息量，真正要看的是「哪一块跟别的不一样」。
+    所以按体签名分组：只出现一次的逐条列出，出现多次的合并成一行并带标签列表。
+    """
+    if not blocks:
+        return ""
+    counts: dict[str, int] = {}
+    for b in blocks:
+        sig = str(b.get("sig") or "")
+        counts[sig] = counts.get(sig, 0) + 1
+
+    rows: list[str] = []
+    merged: dict[str, list[str]] = {}
+    for i, b in enumerate(blocks, 1):
+        sig = str(b.get("sig") or "")
+        if sig and counts.get(sig, 0) > 1:
+            merged.setdefault(sig, []).append(str(b.get("label") or f"#{i}"))
+            continue
+        bits = [f"{i:>2}.", b.get("status") or "?"]
+        if b.get("length"):
+            bits.append(f"{b['length']}B")
+        if b.get("location"):
+            bits.append(f"-> {b['location'][:60]}")
+        label = (b.get("label") or "").strip()
+        if label:
+            bits.append(f"[{label[:60]}]")
+        head = (b.get("body_head") or "").strip()
+        if head:
+            bits.append(head)
+        rows.append(" ".join(bits))
+    for sig, labels in merged.items():
+        n = counts.get(sig, 0)
+        sample = next((b for b in blocks if str(b.get("sig") or "") == sig), {})
+        head = (sample.get("body_head") or "").strip()[:80]
+        shown = "、".join(labels[:6]) + ("…" if len(labels) > 6 else "")
+        rows.append(f" -- {n} 个同形（{sample.get('length') or '?'}B）: {shown}"
+                    + (f" | 体首行 {head}" if head else ""))
+    return "\n".join(rows)
+
+
 def summarize(
     stdout: str,
     stderr: str = "",
@@ -271,6 +405,13 @@ def summarize(
             f"回读全文用 read_file(path='{ref}', offset=<起行>, limit=<行数>)；"
             f"**这里是筛选视图，需要细节就回读指定行，不要重跑命令**"
         )
+
+    blocks = response_blocks(stdout) if _is_http_output(stdout) else []
+    if len(blocks) >= 3:
+        parts.append(f"\n----- 响应块表（{len(blocks)} 个响应，一行一块：状态/长度/标签/体首行）-----")
+        parts.append(render_blocks(blocks))
+        parts.append("（块表已按响应顺序展开；要看某个响应的完整头/体，用上面落盘文件回读）")
+        meta["blocks"] = len(blocks)
 
     if key_lines:
         parts.append(f"\n----- 关键行（按工具判据筛选: {', '.join(rules)}）-----")
@@ -374,6 +515,21 @@ def selftest() -> int:
     # 8. 空输入不炸
     view, meta = summarize("", "", force=True)
     ck("空输入安全", isinstance(view, str) and meta["total"] == 0)
+
+    # 9. 多响应块表（T-Vuls 004：20 个响应被去重成一行状态行）
+    loop_out = []
+    for path in ["/", "/healthz", "/flag", "/render", "/diag"]:
+        loop_out += [f"== path={path}", "HTTP/1.1 200 OK", "Server: gunicorn",
+                     "Content-Length: 237", "",
+                     '{"flag":"flag{T}"}' if path == "/flag" else '{"body":"<html>404</html>"}', ""]
+    loop_text = "\n".join(loop_out)
+    view, meta = summarize(loop_text, "", command="for p in ...; do curl -si; done", force=True)
+    ck("块表: 有块数", meta.get("blocks") == 5, str(meta.get("blocks")))
+    ck("块表: 异形块带标签", "== path=/flag" in view and "flag{T}" in view)
+    ck("块表: 同形合并", "个同形" in view)
+    blocks = response_blocks(loop_text)
+    ck("块表: 标签逐块解析", blocks[2]["label"] == "== path=/flag", blocks[2]["label"])
+    ck("块表: 同形体签名一致", blocks[0]["sig"] == blocks[1]["sig"] != blocks[2]["sig"])
 
     print(f"\n[{'SELFTEST PASS' if not fails else 'SELFTEST FAIL'}] fails={fails}")
     return 1 if fails else 0
