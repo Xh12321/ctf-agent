@@ -79,7 +79,8 @@ def parse_store(raw: Any) -> dict:
     hosts = raw.get("hosts") if isinstance(raw.get("hosts"), dict) else raw
     out: dict[str, dict] = {}
     for key, entry in hosts.items():
-        if isinstance(entry, dict) and entry.get("fingerprint"):
+        if isinstance(entry, dict) and (entry.get("fingerprint") or entry.get("parts")
+                                        or entry.get("sig")):
             out[str(key)] = entry
     return out
 
@@ -158,3 +159,340 @@ def save_store(path: str, store: dict) -> bool:
         return True
     except OSError:
         return False
+
+
+# ================================================================ 实例指纹（2026-12-24 升级）
+#
+# T-Vuls 2026-12-08 的真数据把这件事说透了：`.144:80` 在一小时内**五次换装**
+# （Logic Vault → VM Maze → 百秀 baixiu → 广电视听 → Loader Labyrinth），
+# 而 `.145` 上同时跑着 IPTV 与 CORP.LOCAL。也就是说：
+#
+# 1. 键必须是 `(host, port)`，指纹必须是 `title` / `Server` / `X-Powered-By` 这一组；
+#    **IP 不是指纹**（同一 IP 半小时内属于 5 道题）；
+# 2. 「已验证」的结论必须带 `(时刻, 指纹)` 才成立 —— 指纹一变，旧结论全 stale；
+# 3. 经中转（`?url=` / SSRF / 预览服务）看到的页面**不是直接入口**：
+#    008 的 `.144` 就是被当中转打过去的邻题靶面，指纹一样也不能算"同一个入口"。
+#
+# 所以这里加三件事：`parts` 多字段指纹 + `sig` 签名、`role`（direct/relay）区分、
+# `rotation_table()` 把一串带时刻的观察直接还原成换装表。
+
+KIND_TITLE = "page-title"
+KIND_POWERED = "x-powered-by"
+SIG_KINDS = (KIND_SSH, KIND_HTTP, KIND_HOSTNAME, KIND_TITLE, KIND_POWERED)
+
+ROLE_DIRECT = "direct"     # 我们自己连过去的
+ROLE_RELAY = "relay"       # 内容经中转/代理取得（归属要记在中转键上）
+ROLES = (ROLE_DIRECT, ROLE_RELAY)
+
+# 这些标题是**通用错误页**，不是实例指纹：真数据里 300 个 `<title>` 有 200 多个是 404。
+GENERIC_TITLES = {
+    "404 not found", "403 forbidden", "401 unauthorized", "405 method not allowed",
+    "500 internal server error", "502 bad gateway", "503 service unavailable",
+    "error", "not found", "index of /", "welcome to nginx!",
+    "apache2 ubuntu default page: it works", "iis windows server",
+}
+
+_TITLE_RE = re.compile(r"<title[^>]*>(.{0,120}?)</title>", re.S | re.I)
+_HDR_RE = re.compile(r"(?im)^[ \t>]*([a-z][a-z0-9-]*)[ \t]*:[ \t]*(.+?)[ \t]*$")
+
+
+def _clean(value: object, limit: int = 80) -> str:
+    return _WS.sub(" ", str(value or "")).strip()[:limit].lower()
+
+
+def usable_title(raw: object) -> str:
+    """页面标题能不能当指纹：通用错误页一律不算（返回空串）。"""
+    t = _clean(raw, 120)
+    return "" if (not t or t in GENERIC_TITLES or len(t) < 3) else t
+
+
+def parts_from_http(text: object) -> dict:
+    """从 `curl -si` / 预览服务返回的正文里抠出实例指纹三件套。
+
+    只取 `title` / `server` / `x-powered-by`；标题若是通用错误页（404/405…）就丢掉，
+    免得「404 Not Found」被当成"换装"。
+    """
+    blob = str(text or "")
+    parts: dict[str, str] = {}
+    m = _TITLE_RE.search(blob)
+    if m:
+        title = usable_title(m.group(1))
+        if title:
+            parts[KIND_TITLE] = title
+    for hm in _HDR_RE.finditer(blob):
+        name, value = hm.group(1).lower(), _clean(hm.group(2))
+        if name == "server" and value:
+            parts[KIND_HTTP] = value
+        elif name == "x-powered-by" and value:
+            parts[KIND_POWERED] = value
+    return parts
+
+
+def sig(parts: dict | None) -> str:
+    """多字段指纹的稳定签名（只看有值的部分，键序固定）。"""
+    items = [(k, _clean((parts or {}).get(k))) for k in SIG_KINDS]
+    body = "|".join(f"{k}={v}" for k, v in items if v)
+    if not body:
+        return ""
+    import hashlib
+    return hashlib.sha1(body.encode("utf-8")).hexdigest()[:12]
+
+
+def _entry_parts(entry: dict) -> dict:
+    parts = entry.get("parts")
+    if isinstance(parts, dict) and parts:
+        return {str(k): _clean(v) for k, v in parts.items() if _clean(v)}
+    kind, fp = entry.get("kind"), entry.get("fingerprint")
+    return {str(kind): _clean(fp)} if kind and fp else {}
+
+
+_SITE_SEP = re.compile(r"\s*[-–—|·]\s*|\s{2,}")
+_RELAY_WINDOW = 120     # 秒：同指纹跨键落在这么近，判成中转/共用靶面
+_ABSORB_GAP = 120       # 秒：只有响应头的观察，离某簇两端这么近就并进去
+
+
+def _secs(t: object) -> int | None:
+    """`13:56:49` / `2026-12-08T13:56:49Z` → 一天内的秒数（只用于比先后/间隔）。"""
+    m = re.search(r"(\d{2}):(\d{2}):(\d{2})", str(t or ""))
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) if m else None
+
+
+def _gap(a: dict, b: dict) -> int:
+    """两个时间区间之间的距离（秒，重叠为 0）；解析不了就给一个大数。
+
+    注意不是"两端点跨度"：`.146:8080` 的 Loader Labyrinth 跨 148 秒，
+    和 `web:80` 上的同名响应其实是**同时**的，跨度的算法会把它判成不相关。
+    """
+    a1, a2 = _secs(a.get("start")), _secs(a.get("end"))
+    b1, b2 = _secs(b.get("start")), _secs(b.get("end"))
+    if None in (a1, a2, b1, b2):
+        return 10 ** 6
+    lo, hi = min(a1, a2), max(a1, a2)
+    lo2, hi2 = min(b1, b2), max(b1, b2)
+    return max(0, lo2 - hi, lo - hi2)
+
+
+def site_name(title: object) -> str:
+    """标题里的「站点名」：`登录 - iptv代理系统` → `iptv代理系统`。
+
+    真数据里同一站的不同页面标题不一样（`融媒体新闻采编发布系统` / `… - 管理登录` /
+    `重置密码 - iptv代理系统`），按整串标题切会把一台机器切成好几次"换装"。
+    有分隔符时取最长的一段当站点名；没有就整串当站点名。
+    """
+    t = _clean(title, 120)
+    if not t:
+        return ""
+    segs = [x.strip() for x in _SITE_SEP.split(t) if x.strip()]
+    return max(segs, key=len) if len(segs) > 1 else t
+
+
+def check_parts(store: dict, *, host: str, port: int = 0, parts: dict,
+                epoch: int | None = None, role: str = ROLE_DIRECT) -> tuple[str, str, list]:
+    """多字段比对。返回 `(same|changed|new|absent|unattributed, 一句人话, 差异列表)`。"""
+    store = parse_store(store)
+    key = host_key(host, port)
+    want = {k: _clean(v) for k, v in (parts or {}).items() if _clean(v)}
+    if not want:
+        return "absent", "没抓到指纹（title/Server/X-Powered-By 都空）：先 `curl -si` 看一眼，别凭 IP 认机器", []
+    prev = store.get(key)
+    if not prev:
+        return "new", f"{key} 首次登记（没有历史结论可作废）", []
+    old_role = str(prev.get("role") or ROLE_DIRECT)
+    if old_role != str(role or ROLE_DIRECT):
+        return "unattributed", (
+            f"{key} 上一次是 {'直连' if old_role == ROLE_DIRECT else '经中转'}看到的，这次是"
+            f"{'直连' if role == ROLE_DIRECT else '经中转'}：**同一个 IP 不是同一个入口**，"
+            "中转看到的内容归属要记在中转那台上，正文只当线索（008 的 `.144` 就栽在这）"
+        ), []
+    old = _entry_parts(prev)
+    # 标题只比「站点名」：同一站的不同页面（`… - 管理登录` / `重置密码 - iptv代理系统`）不是换装
+    def _cmp(k: str, v: str) -> str:
+        return site_name(v) if k == KIND_TITLE else v
+
+    diffs = [(k, old[k], want[k]) for k in SIG_KINDS
+             if k in old and k in want and _cmp(k, old[k]) != _cmp(k, want[k])]
+    if diffs:
+        detail = "、".join(f"{k}: {a[:24]} → {b[:24]}" for k, a, b in diffs)
+        return "changed", (
+            f"{key} 换装了（{detail}）：这是另一个实例，工作区里靠这台机器得出的 FINDINGS /"
+            "『已满分』一律 stale，先按新指纹重测入口"
+        ), diffs
+    if epoch is not None and prev.get("epoch") is not None and int(epoch) != int(prev["epoch"]):
+        return "changed", (
+            f"{key} 指纹相同但实例年代变了（{prev['epoch']} → {epoch}）：按换箱处理，带凭据/会话的项全部重测"
+        ), []
+    same = "、".join(f"{k}={v[:24]}" for k, v in want.items() if k in SIG_KINDS)
+    return "same", f"{key} 与登记一致（{same or 'sig ' + str(prev.get('sig') or '')}）", []
+
+
+def observe(store: dict, *, host: str, port: int = 0, parts: dict | None = None,
+            text: object = None, epoch: int | None = None, role: str = ROLE_DIRECT,
+            note: str = "", now: float | None = None) -> tuple[dict, str, str, list]:
+    """记一次观察（可以直接喂响应正文）。返回 `(store, 判定, 一句话, 差异)`。"""
+    merged_in = dict(parts or {})
+    if text is not None:
+        merged_in.update(parts_from_http(text))
+    verdict, sentence, diffs = check_parts(store, host=host, port=port, parts=merged_in,
+                                           epoch=epoch, role=role)
+    if verdict == "unattributed":
+        # 经中转看到的正文不写进直连台账：写进去等于把别人的靶面认成自己的入口
+        return dict(parse_store(store)), verdict, sentence, diffs
+    store = dict(parse_store(store))
+    key = host_key(host, port)
+    prev = store.get(key) or {}
+    merged = dict(_entry_parts(prev)) if verdict != "changed" else dict(_entry_parts(prev))
+    merged.update({k: _clean(v) for k, v in merged_in.items() if _clean(v)})
+    entry = {
+        "host": str(host or "").strip(),
+        "port": int(port or 0),
+        "role": str(role or ROLE_DIRECT),
+        "parts": merged,
+        "sig": sig(merged),
+        "epoch": (int(epoch) if isinstance(epoch, int) or str(epoch or "").lstrip("-").isdigit()
+                  else prev.get("epoch")),
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                     time.gmtime(now if now is not None else time.time())),
+    }
+    if note:
+        entry["note"] = str(note)[:120]
+    if verdict == "changed" and prev:
+        entry["previous"] = {"sig": prev.get("sig") or "", "parts": _entry_parts(prev)}
+    store[key] = entry
+    if len(store) > MAX_ENTRIES:
+        keep = sorted(store.items(), key=lambda kv: str(kv[1].get("recorded_at") or ""))[-MAX_ENTRIES:]
+        store = dict(keep)
+    return store, verdict, sentence, diffs
+
+
+def _compatible(prev: dict, new: dict) -> bool:
+    """两边共有的字段全部相同才算同一台（缺字段不算换装）。"""
+    shared = [(k, prev[k], new[k]) for k in SIG_KINDS if k in prev and k in new]
+    return all(a == b for _k, a, b in shared)
+
+
+def _span_merge(clusters: list[dict]) -> list[dict]:
+    """时间上互相嵌套/重叠的簇并成一个 —— 同一台上的不同页面就是这样出现的。"""
+    changed = True
+    while changed:
+        changed = False
+        for i, a in enumerate(clusters):
+            for b in clusters[i + 1:]:
+                if a["start"] <= b["end"] and b["start"] <= a["end"]:
+                    a["start"] = min(a["start"], b["start"])
+                    a["end"] = max(a["end"], b["end"])
+                    a["n"] += b["n"]
+                    a["titles"] |= b["titles"]
+                    for k, v in b["parts"].items():
+                        a["parts"].setdefault(k, v)
+                    a["role"] = a["role"] if a["role"] == b["role"] else ROLE_RELAY
+                    clusters.remove(b)
+                    changed = True
+                    break
+            if changed:
+                break
+    return clusters
+
+
+def rotation_table(observations: list[dict]) -> list[dict]:
+    """把一串带时刻的观察还原成「换装表」（§4 那张表）。
+
+    `observations`: `[{"t": "13:56:49" | ISO, "host": "10.0.0.144", "port": 80,
+                       "parts": {...}} …]`，`parts` 也可省略、只给 `text`。
+
+    口径（真数据 184 条观察 → 20 行，见 §15）：
+    - 有标题的观察按 `site_name()` 归簇（同站不同页面合一起）；
+    - 只有响应头（`HEAD`/静态 404）的观察不另开一行：挂到时刻覆盖它的那一簇；
+    - 时间上互相重叠/嵌套的簇并成一个（同一台机器的不同页面）；
+    - 剩下按首次出现时刻排序，一行一次"上新"。
+    """
+    by_key: dict[str, list[dict]] = {}
+    for obs in observations or []:
+        parts = dict(obs.get("parts") or {})
+        if obs.get("text") is not None:
+            parts.update(parts_from_http(obs.get("text")))
+        parts = {k: _clean(v) for k, v in parts.items() if v and k in SIG_KINDS}
+        if not parts:
+            continue
+        key = host_key(obs.get("host"), obs.get("port") or 0)
+        by_key.setdefault(key, []).append({"t": str(obs.get("t") or ""), "parts": parts,
+                                           "role": str(obs.get("role") or ROLE_DIRECT)})
+    rows: list[dict] = []
+    for key, items in by_key.items():
+        items.sort(key=lambda o: o["t"])
+        clusters: list[dict] = []
+        headers: list[dict] = []
+        for o in items:
+            title = o["parts"].get(KIND_TITLE)
+            if not title:
+                headers.append(o)
+                continue
+            site = site_name(title)
+            hit = next((c for c in clusters if c["site"] == site), None)
+            if hit is None:
+                hit = {"site": site, "start": o["t"], "end": o["t"], "n": 0, "titles": set(),
+                       "parts": {}, "role": o["role"]}
+                clusters.append(hit)
+            hit["start"] = min(hit["start"], o["t"])
+            hit["end"] = max(hit["end"], o["t"])
+            hit["n"] += 1
+            hit["titles"].add(title)
+            for k, v in o["parts"].items():
+                hit["parts"].setdefault(k, v)
+        # 只有响应头：先找时刻覆盖它的簇，其次找 Server 兼容的最近簇，最后自己成一簇
+        for o in headers:
+            cand = [c for c in clusters if c["start"] <= o["t"] <= c["end"]
+                    and _compatible(c["parts"], o["parts"])]
+            if not cand:
+                cand = [c for c in clusters if _compatible(c["parts"], o["parts"])
+                        and _gap(c, {"start": o["t"], "end": o["t"]}) <= _ABSORB_GAP]
+            if cand:
+                c = cand[0]
+                c["n"] += 1
+                for k, v in o["parts"].items():
+                    c["parts"].setdefault(k, v)
+                continue
+            clusters.append({"site": "", "start": o["t"], "end": o["t"], "n": 1, "titles": set(),
+                             "parts": dict(o["parts"]), "role": o["role"]})
+        for c in _span_merge(clusters):
+            rows.append({"key": key, "start": c["start"], "end": c["end"], "n": c["n"],
+                         "sig": sig(c["parts"]), "role": c["role"], "parts": dict(c["parts"]),
+                         "titles": sorted(c["titles"])})
+    # 跨键同指纹（或同站名）且时间挨着 → 这是中转/共用靶面，不是两个入口（008/005 的形状）
+    def _same_label(a: dict, b: dict) -> bool:
+        ta = site_name((a.get("parts") or {}).get(KIND_TITLE))
+        tb = site_name((b.get("parts") or {}).get(KIND_TITLE))
+        return bool(ta) and ta == tb
+
+    for r in rows:
+        for other in rows:
+            if other is r or other["key"] == r["key"]:
+                continue
+            if other["sig"] != r["sig"] and not _same_label(r, other):
+                continue
+            if _gap(r, other) <= _RELAY_WINDOW:
+                r.setdefault("shared_with", []).append(other["key"])
+    rows.sort(key=lambda r: (r["key"], r["start"]))
+    return rows
+
+
+def render_rotation_table(rows: list[dict]) -> str:
+    """换装表的 markdown（一行一次"上新"）。"""
+    if not rows:
+        return "（没有可用的观察：title/Server/X-Powered-By 至少要抓到一个）"
+    out = ["| 时刻 | 入口 | 这一台当时是什么 | 指纹 |", "|---|---|---|---|"]
+    for r in rows:
+        parts = r.get("parts") or {}
+        what = " / ".join(x for x in (parts.get(KIND_TITLE), parts.get(KIND_HTTP),
+                                      parts.get(KIND_POWERED)) if x) or "（只有 hostname/ssh）"
+        if not parts.get(KIND_TITLE):
+            what += "（只有响应头）"
+        span = r["start"] if r["start"] == r["end"] else f"{r['start']} → {r['end']}"
+        titles = [t for t in (r.get("titles") or []) if t != parts.get(KIND_TITLE)]
+        if titles:
+            what += f"；同站页面 {len(titles)} 个（{titles[0][:24]}…）"
+        flag = "（中转）" if r.get("role") == ROLE_RELAY else ""
+        if r.get("shared_with"):
+            flag += (f" ⚠ 与 `{'`、`'.join(sorted(set(r['shared_with'])))}` 同时段同指纹/同标题："
+                     "中转或共用靶面，别当成两个入口")
+        out.append(f"| {span} | `{r['key']}` | {what} | {r['sig']}{flag} |")
+    return "\n".join(out)

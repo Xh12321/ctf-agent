@@ -445,6 +445,11 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/oob/listen.py --port 8888",
      "记录每个请求的 IP/方法/路径/请求体，响应恒 200 ok"),
 
+    ("同一个 IP 上结论突然全失效 / 怀疑靶场换装或换实例",
+     "tools/hostid.py",
+     "python3 {T}/tools/hostid.py rotation --host 10.0.0.5 --port 80",
+     "按 title/Server/X-Powered-By 出换装表；跨键同名同指纹标「中转/共用靶面」；observe 记账、changed=旧结论作废"),
+
     ("中继/预览把响应截在 4096，台账写成「取不到/不可复原」",
      "tools/relayclip.py",
      "python3 {T}/tools/relayclip.py --file FINDINGS.md",
