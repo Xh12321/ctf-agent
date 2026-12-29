@@ -3490,6 +3490,15 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                 f"⚠ relay 通道登记异常[{type(exc).__name__}]，已 fail-closed；交接与已有访问不受影响"
             )
         _h_note = "交接已记录；下一片开工时会先读它（代码另会按事件补一份轨迹清单）。"
+        # 收工门（2026-12-24）：交接自称"已满分/已收工"而台账 accepted=0 时，把话顶回去。
+        # 实测 .106 那题就是拿工作区残留的「本题已满分」收工的，记分牌 0/1。
+        try:
+            from ..flag_ledger import closing_claim_warning, summary as _ledger_summary
+            _close_note = closing_claim_warning(text, _ledger_summary(ctx.project or {}))
+        except Exception:
+            _close_note = ""
+        if _close_note:
+            _h_note += "\n" + _close_note
         if _h_missing:
             _h_note += (
                 f"\n⚠ 这份交接缺「{'、'.join(_h_missing)}」"

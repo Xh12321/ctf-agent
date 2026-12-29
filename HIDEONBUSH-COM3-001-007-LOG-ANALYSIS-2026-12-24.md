@@ -195,3 +195,54 @@
 - CTF 提示词那条「SSH 通道故障不算口令不对」补上：跑完必须 `--proof` + `coverproof.py check` 合格才允许判死；
 - `test_hideonbush_lessons.py` 扩到 **16 条**：proof 账平、三种话术、跨工具契约（proof.py 写的话术 == coverproof 的 claim）、
   送达率门、真实 ssh_brute 反向跑、提示词接线。
+
+---
+
+## 10. 建议 #2 / #3 已落地：归属账 + 收工门（2026-12-24）
+
+这两件事是同一个病：**工作区跨轮复用，但没有任何东西证明"这条结论属于这一轮的这台机器"**。
+F3（喷错机器）和 F5（台账自证满分）只是它在两个方向上的表现。
+
+### 10.1 归属账：`host_identity.py` + `tools/hostid.py`
+
+- 纯逻辑在 `backend/ctfagent/host_identity.py`（`normalize` / `host_key` / `bind` / `check` / `load|save_store`），
+  CLI 在 `tools/hostid.py`（`bind` / `check` / `show` / `--selftest`）。
+- **指纹只取"换个实例就会变"的东西**：`ssh-hostkey`（`ssh-keyscan | ssh-keygen -lf` 的 `SHA256:…`）、
+  `http-banner`（`Server:` / `X-Powered-By:`）、`hostname`。**不用 IP** —— IP 正是按实例轮换的那个变量。
+  `ssh-hostkey` 只留 `SHA256:` 那段（位数/注释不参与比较），banner 走小写+空白归一。
+- 判定四态 + 退出码：`same`(0) / `changed`(3) / `new`(4) / `absent`(1)；**指纹相同但 `instance_epoch` 变了也算 `changed`**（换箱）。
+- `changed` 的话术直接给下一步：「这是另一个实例，工作区里靠这台机器得出的 FINDINGS / 『已满分』一律按 stale 处理，先重测入口再接力」。
+- 自检 7 项全 PASS：首次 bind→same、换指纹→changed(3)、换 epoch→changed、未登记→new(4)、空指纹→absent(1)、store 结构 `{hosts:{'h:22':…}}`、banner 大小写归一。
+
+### 10.2 收工门：`flag_ledger.closing_claim_warning()` + `write_handoff` 接线
+
+- 纯函数 `closing_claim_warning(text, summary(project))`：交接里出现「已满分/已收工/已夺齐/旗已齐/…」
+  而台账 `accepted=0` 时返回一段提醒；`accepted>0` 或文本是「还没满分」这类否定语气时返回空串（不唠叨）。
+- 接在 `write_handoff` 的返回里（不是提示词自觉）：写「已满分」而台账 0 面，工具会当场顶回来。
+- **真实回放**（拿 .106 那题原话喂进去）：
+
+  ```
+  输入：交接「现状：本题（10.0.165.106）已满分收工。工作区 FINDINGS.md 台账结论为「本题已满分，立即收工换题」……」
+        + 台账 accepted=0
+  输出：⚠ 交接里写了「已满分/已收工」，但本项目台账 `accepted=0`（记分牌 0 面）。
+        工作区 FINDINGS.md/黑板里的「满分」可能是上一轮实例的残留 —— 实测有一题就这样被劝停，记分牌 0/1。
+        收工依据只有记分牌：先拉一次平台状态（tsecbench_status）或直接交旗，再写收尾。
+  ```
+  同一段交接配 `accepted=1` 的台账时**不输出任何东西**（不制造噪声）。
+
+### 10.3 接线与验证
+
+- 路由表加一条：`隔一轮回来接力 / 入口行为突然不对 / 怀疑打的是邻题机器` → `tools/hostid.py check`，判据列写明 changed 即 stale；
+- CTF 提示词那条「多题同机先钉死归属」补上 `hostid.py bind|check` 的具体用法；「收工看记分牌」补上"会被工具当场顶回来"；
+- `test_hideonbush_lessons.py` 扩到 **26 条**：指纹归一（位数/大小写/端口）、bind→same/changed/new/absent、epoch 换箱、
+  changed 话术含 stale、CLI 自检真跑、CLI 三种退出码真跑、收工门四种输入、`write_handoff` 确实接线、提示词指向新工具；
+- 全量 `pytest backend` **2820 passed / 27 skipped**；`ruff` 全过；`capindex --check` **193 条路由**最新；`e2e_demo` 闭环通过。
+
+### 10.4 这一条没解决什么（如实写）
+
+- **不会自动抓指纹**：`hostid.py` 只做比对，取证仍要 `ssh-keyscan`/`curl -I` 一行命令 —— 没接成"开局自动登记"，
+  因为多入口题里"哪个是该登记的入口"本身要判断；本轮先把"能比对"做出来。
+- **不覆盖 HTTP-only 题的症状**：这类题的轮换往往只换 flag 值不换 banner，`changed` 抓不到；那一半仍靠
+  `flag_ledger` 的 `instance_epoch` 与记分牌。
+- 收工门只看**台账**（`accepted`），不直接问平台：`report_flag` 判对即入账，所以"记分牌说对、台账没记"的窗口
+  仍然存在（例如平台侧加分但工具没回执）。这是有意的：宁可偶尔多问一句，也不能替模型宣布收工。

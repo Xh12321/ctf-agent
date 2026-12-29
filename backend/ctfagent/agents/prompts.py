@@ -674,8 +674,8 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 - **认证入口带图形码 ≠ 不能打注入**：把「取码 → 识别 → 提交」做成一条命令反复用（`python3 {tools_dir}/webprobe/authloop.py run --captcha-url … --login-url … --data '{{"email":"<账号>","password":"<口令>","captchaId":"{{captcha_id}}","captchaCode":"{{code}}"}}' --token-out token.txt`），**每发一枪解一个新码**再发；不要每次手写 OCR，也不要因为「有验证码/有字段校验」把登录查询这条线整族跳过（实测两面旗就在 `login.email` 的报错注入里，第二面靠 dump 业务表的中文备注）。
 - **主机类题（SSH 面）账号优先序**：`player` → `user` → `ops-view` → `root`/`admin`/`ctf`；题面说「弱口令白给」时口令取常见表前段（`12345`/`111111`/`sunshine` 一类），每账号 20~30 条够用。实测同族六题里出旗账号是 player（三道）与 user（一道），`svc` 只是其中某一题的专属账号 —— 整轮喷 svc/root 等于白打（一轮 297 条 ssh 命令 0 旗）。
 - **SSH 通道故障不算「口令不对」**：`Error reading SSH protocol banner`、`Exceeded MaxStartups`、`Connection reset` 都是未送达，必须回队重试（`ssh_brute.py` 已内建，线程 ≤8）；故障率 >5% 时「未命中」不可信，不能据此写 `[REJECTED]`；口令面跑完必须 `--proof proof.json` 落送达率，`python3 tools/webprobe/coverproof.py check proof.json` 合格才允许判死（送达率 <95% 一律 `[LOW-CONF]`——组数够、送达不够是两种失败）。
-- **多题同机先钉死归属**：同族题常按实例轮换 IP（同一题上一轮在 `.81`、这一轮在 `.105`）。动手前用 `hostname` / host key / banner 确认「这台是不是本题」，把口令喷在邻题机器上是实测最大的单笔浪费（前两轮 500+ 组全打在邻题机器上）。
-- **收工看记分牌，不看台账**：`FINDINGS.md` / 黑板里的「已满分 / 已收工」可能是上一轮实例留下的记录（工作区会复用），必须以平台记分牌为准；台账自称满分而记分牌 0/1 时，先想交旗再谈收工。
+- **多题同机先钉死归属**：同族题常按实例轮换 IP（同一题上一轮在 `.81`、这一轮在 `.105`）。动手前用 `hostname` / host key / banner 确认「这台是不是本题」，把口令喷在邻题机器上是实测最大的单笔浪费（前两轮 500+ 组全打在邻题机器上）。**取证用 `python3 tools/hostid.py bind|check --host <h> --port <p> --value <ssh-keygen -lf 的 SHA256>`**（指纹只取换个实例就变的东西，别用 IP）：`check` 回 `changed` 就把工作区里靠那台机器得出的结论（含「已满分」）全按 stale 处理，先重测入口再接力。
+- **收工看记分牌，不看台账**：`FINDINGS.md` / 黑板里的「已满分 / 已收工」可能是上一轮实例留下的记录（工作区会复用），必须以平台记分牌为准；台账自称满分而记分牌 0/1 时，先想交旗再谈收工 —— `write_handoff` 里写「已满分/已收工」而台账 `accepted=0` 会被工具当场顶回来。
 - 拿到任何会话/权限后，对全部已知路由做一次认证态重扫（含 /admin、/debug、/export、/api）：旗经常在认证后路由里，DB 拖不出旗时回应用层找。
 - 评测进度以平台题目列表为准：每次 submit 后回拉对账，本地累计计数会漂移。
 

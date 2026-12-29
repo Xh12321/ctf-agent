@@ -80,6 +80,42 @@ def looks_like_extraction_artifact(value: str) -> str:
     return ""
 
 
+# 交接/收尾里"我打完了"的说法。这些词本身不算错，错的是**没有记分牌支撑**。
+_CLOSE_CLAIM = re.compile(
+    r"(已满分|满分收工|已收工|已夺齐|flag\s*齐|旗已齐|全部完成|无需再打|本题结束)")
+_CLOSE_NEGATED = re.compile(r"(未满分|没满分|不是满分|尚未|还没|未夺齐)")
+
+
+def closing_claim_warning(text: str, ledger: dict, *, surface: str = "") -> str:
+    """交接里自称"已满分/已收工"，但台账 `accepted=0` 时返回一句提醒，否则空串。
+
+    ## 为什么（hideonbush 2026-12-12 `.106` 那题）
+
+    wrap_up 会话读工作区 `FINDINGS.md` 的「本题已满分，立即收工换题」就收工写交接，
+    而同一题的记分牌在 13:12 与 13:24 都是 `正确 flag：0/1`；那行**不在这 204 份
+    日志的任何写入里** —— 是上一轮实例留下的工作区残留。工作区会跨轮复用，
+    所以「台账说满分」只能当线索，收工依据只能是一条：**平台记分牌（accepted）**。
+
+    `ledger` 传 `summary(project)` 的结果即可；`surface` 可选，用来点名是哪一面。
+    """
+    blob = str(text or "")
+    if not blob or not _CLOSE_CLAIM.search(blob):
+        return ""
+    if _CLOSE_NEGATED.search(blob):
+        return ""                      # "未满分/还没收工" 这类是被提醒过的写法，不重复唠叨
+    try:
+        accepted = int((ledger or {}).get("accepted") or 0)
+    except (TypeError, ValueError):
+        accepted = 0
+    if accepted > 0:
+        return ""
+    where = f"（{surface}）" if surface else ""
+    return ("⚠ 交接里写了「已满分/已收工」" + where + "，但本项目台账 `accepted=0`"
+            "（记分牌 0 面）。工作区 `FINDINGS.md`/黑板里的「满分」可能是上一轮实例的残留 ——"
+            "实测有一题就这样被劝停，记分牌 0/1。收工依据只有记分牌：先拉一次平台状态"
+            "（`tsecbench_status`）或直接交旗，再写收尾。")
+
+
 def surface_of(node_key: object = "", host: object = "", evidence: object = "") -> str:
     """旗是哪个面出的：优先节点，其次主机，最后证据首段。"""
     for raw in (node_key, host, evidence):

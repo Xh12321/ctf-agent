@@ -3,7 +3,7 @@
 > 由 `backend/ctfagent/agents/capability_index.py` 生成，请勿手改。
 > 触发词是**响应特征**，不是题名/题号：同一形状跨题复用。
 
-共 192 条路由（工具文件均已校验存在）。
+共 193 条路由（工具文件均已校验存在）。
 
 | 看到的形状 | 命令 | 为什么/判据 |
 |---|---|---|
@@ -28,6 +28,7 @@
 | 身份可能来自请求头（X-UserId 一类），但没有可观测差分 | `python3 {T}/tools/webprobe/header_identity.py probe --url <url>` | 同义头拼写（X-UserId/X-User-Id/X_Uid）本身就是一道坎 |
 | 参数改了没反应，怀疑名字不对 | `python3 {T}/tools/webprobe/param_names.py probe --url <url> --base-name <field> --values <values>` | 双值差分判活：同名发两个值响应不同才算后端读了 |
 | 401/403 但页面显然有内容 | `python3 {T}/tools/webprobe/method_matrix.py probe --url <url>` | 9 方法 × 覆盖头，只有 2xx + 正文差异才算绕过 |
+| 隔一轮回来接力、入口行为突然不对（凭据全拒/banner 变/端口变），或怀疑打的是邻题机器 | `python3 {T}/tools/hostid.py check --host <url> --port 22 --value SHA256:<ssh-keygen -lf>` | 指纹变了就是另一个实例：旧 FINDINGS/「已满分」全按 stale，先重测入口；bind 一次留底 |
 | 题面提到“历史版本接口/组件留在线上”，或同一功能有 v1/v2 痕迹；某版本 GET 404 | `python3 {T}/tools/webprobe/method_matrix.py versions --url <url> --path <ok-path> --versions v1,v2,v3` | 版本 × 方法分别差分：GET 404 不代表 PUT 404，只写不读的孤儿路由最可疑 |
 | 准备把某个面写进台账当死路（actuator/备份/邮件枚举/字段猜名），或想说“这条路不通” | `python3 {T}/tools/webprobe/coverproof.py run --url <url> --items-file <src>/items.txt --label <field> --min-items 20` | 死路必须带覆盖面：少于阈值或有超时条目只算低置信；`check proof.json` 复核 |
 | 登录/找回/注册前面有图形验证码（一次性、错一次换图） | `python3 {T}/tools/webprobe/authloop.py run --captcha-url <url> --login-url <url> --data '<json>'` | 取码→识别→提交→按“验证码错误”重来，成功落 token；每打一枪重跑一次 |

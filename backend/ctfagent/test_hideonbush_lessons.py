@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import sys
 from pathlib import Path
 
@@ -205,3 +206,108 @@ def test_prompt_sends_brute_through_coverproof():
     assert "--proof proof.json" in text
     assert "coverproof.py check proof.json" in text
     assert "组数够、送达不够是两种失败" in text
+
+
+# ---------------------------------------------------------------- 4) 归属账 + 收工门
+
+HI_PATH = REPO / "backend/ctfagent/host_identity.py"
+HOSTID = REPO / "tools/hostid.py"
+
+
+def _hi():
+    return _load(HI_PATH, "host_identity_under_test")
+
+
+def test_host_identity_ignores_ip_and_bits_prefix():
+    """指纹只认换实例会变的东西：`ssh-keygen -lf` 前面的位数/注释不参与比较。"""
+    HI = _hi()
+    assert HI.normalize("ssh-hostkey", "2048 SHA256:AAAAB/CC= root@x (ED25519)") == "SHA256:AAAAB/CC="
+    assert HI.normalize("ssh-hostkey", "SHA256:AAAAB/CC=") == "SHA256:AAAAB/CC="
+    # banner 大小写/空白归一
+    assert HI.normalize("http-banner", "Server:  NGINX/1.24") == HI.normalize(
+        "http-banner", "server: nginx/1.24")
+
+
+def test_host_key_normalizes_default_port():
+    HI = _hi()
+    assert HI.host_key("10.0.0.5", 0) == HI.host_key("10.0.0.5") == "10.0.0.5"
+    assert HI.host_key("10.0.0.5", 22) == "10.0.0.5:22"
+    assert HI.host_key("10.0.0.5", "22") == "10.0.0.5:22"
+
+
+def test_bind_then_check_reports_same_changed_and_new():
+    HI = _hi()
+    store, verdict, _ = HI.bind({}, host="h", port=22, value="SHA256:AAA")
+    assert verdict == "new"
+    assert HI.check(store, host="h", port=22, value="SHA256:AAA")[0] == "same"
+    assert HI.check(store, host="h", port=22, value="SHA256:BBB")[0] == "changed"
+    assert HI.check(store, host="other", port=22, value="SHA256:AAA")[0] == "new"
+    # 空指纹不许当"同一个"
+    assert HI.check(store, host="h", port=22, value="")[0] == "absent"
+
+
+def test_epoch_change_means_new_instance_even_with_same_key():
+    HI = _hi()
+    store, _, _ = HI.bind({}, host="h", port=22, value="SHA256:AAA", epoch=1)
+    verdict, why = HI.check(store, host="h", port=22, value="SHA256:AAA", epoch=2)
+    assert verdict == "changed" and "换箱" in why
+
+
+def test_changed_message_sends_old_conclusions_to_stale():
+    HI = _hi()
+    store, _, _ = HI.bind({}, host="h", port=22, value="SHA256:AAA")
+    verdict, why = HI.check(store, host="h", port=22, value="SHA256:BBB")
+    assert verdict == "changed"
+    assert "stale" in why and "重测入口" in why
+
+
+def test_hostid_cli_selftest_passes():
+    proc = subprocess.run([sys.executable, str(HOSTID), "--selftest"],
+                          capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, (proc.stdout + proc.stderr)[-800:]
+    assert "selftest OK" in proc.stdout
+
+
+def test_hostid_cli_exit_codes():
+    """真跑：bind → check 同指纹 rc=0、换指纹 rc=3、未登记 rc=4。"""
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = str(Path(tmp) / "host_identity.json")
+
+        def run(*a):
+            return subprocess.run([sys.executable, str(HOSTID), "--store", store, *a],
+                                  capture_output=True, text=True, timeout=60)
+
+        b = run("bind", "--host", "h", "--port", "22", "--value", "SHA256:AAA")
+        same = run("check", "--host", "h", "--port", "22", "--value", "SHA256:AAA")
+        changed = run("check", "--host", "h", "--port", "22", "--value", "SHA256:BBB")
+        new = run("check", "--host", "h2", "--port", "22", "--value", "SHA256:AAA")
+    assert b.returncode == 0
+    assert (same.returncode, changed.returncode, new.returncode) == (0, 3, 4)
+
+
+def test_closing_claim_needs_scoreboard():
+    """「已满分」没有记分牌支撑时必须被顶回来（.106 那题就是这么被劝停的）。"""
+    from backend.ctfagent.flag_ledger import closing_claim_warning
+
+    warn = closing_claim_warning("本题已满分，立即收工换题", {"accepted": 0})
+    assert "accepted=0" in warn and "记分牌" in warn
+    assert closing_claim_warning("本题已满分", {"accepted": 1}) == ""
+    assert closing_claim_warning("本题还没满分，继续打", {"accepted": 0}) == ""
+    assert closing_claim_warning("现状：22 只有 SSH", {"accepted": 0}) == ""
+    assert closing_claim_warning("", {"accepted": 0}) == ""
+
+
+def test_write_handoff_is_wired_to_the_closing_gate():
+    src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
+    assert "closing_claim_warning" in src
+    assert "summary as _ledger_summary" in src
+
+
+def test_prompt_points_at_hostid_and_the_handoff_gate():
+    text = _ctf_prompt()
+    assert "hostid.py bind|check" in text
+    assert "按 stale 处理" in text
+    assert "会被工具当场顶回来" in text

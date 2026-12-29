@@ -146,6 +146,11 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/webprobe/method_matrix.py probe --url {U}",
      "9 方法 × 覆盖头，只有 2xx + 正文差异才算绕过"),
 
+    ("隔一轮回来接力、入口行为突然不对（凭据全拒/banner 变/端口变），或怀疑打的是邻题机器",
+     "tools/hostid.py",
+     "python3 {T}/tools/hostid.py check --host {U} --port 22 --value SHA256:<ssh-keygen -lf>",
+     "指纹变了就是另一个实例：旧 FINDINGS/「已满分」全按 stale，先重测入口；bind 一次留底"),
+
     ("题面提到“历史版本接口/组件留在线上”，或同一功能有 v1/v2 痕迹；某版本 GET 404",
      "tools/webprobe/method_matrix.py",
      "python3 {T}/tools/webprobe/method_matrix.py versions --url {U} --path {OK} --versions v1,v2,v3",
