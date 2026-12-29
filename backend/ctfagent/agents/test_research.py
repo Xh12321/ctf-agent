@@ -328,8 +328,10 @@ def test_verified_still_fails_closed_with_applies(tmp_path):
         "applies": "即使前提写全也不能绕过证据闸",
         "verified": True, "quote": "HTTP/1.1 200 OK",
     }], quote_blob="")
-    assert result["accepted"] == []
-    assert "无法读取工具输出" in result["rejected"][0]["reason"]
+    # 2026-12-24（T-Vuls F12）：证据闸关着 → verified 强制降级，但卡片照收（不整条退回）。
+    assert len(result["accepted"]) == 1
+    assert result["accepted"][0]["verified"] is False
+    assert "无法确认核对过程" in result["accepted"][0]["downgraded"]
 
 
 def test_product_versions_are_observed_deduped_filtered_and_capped():

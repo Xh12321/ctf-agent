@@ -135,23 +135,26 @@ def validate(items, *, quote_blob: str = "", workspace: str = "") -> tuple[list[
             continue
         verified = bool(raw.get("verified"))
         quote = _squash(raw.get("quote") or "")
+        downgrade = ""
         if verified:
+            # 2026-12-24（T-Vuls F12）：verified 对不上**不整条退回**，降级成"未核对"照收。
+            # 实测研究院 7 次 submit_methods 一条都没进卡，自述
+            # "0 cards accepted due to verified quote mismatch（引文来自 read_file 而非工具返回）"——
+            # 一个可以降级的字段把整张卡连同步骤一起废掉了。
             if len(quote) < 12:
-                rejected.append({"title": title, "reason": "标了已核对却没给核对时的原话（quote）"})
-                continue
-            if not quote_blob:
-                rejected.append({"title": title,
-                                 "reason": "当前无法读取工具输出，不能确认 verified；请重试或改成 verified=false"})
-                continue
-            if quote[:200] not in _squash(quote_blob):
-                rejected.append({"title": title,
-                                 "reason": "quote 对不上任何工具返回——按未核对处理，别标 verified"})
-                continue
+                downgrade = "标了已核对却没给核对时的原话（quote），按未核对收下"
+            elif not quote_blob:
+                downgrade = "当前读不到工具输出，无法确认核对过程，按未核对收下"
+            elif quote[:200] not in _squash(quote_blob):
+                downgrade = ("quote 对不上任何工具返回（数了 read_file/kb 的引文？），按未核对收下 —— "
+                             "下次把原话直接从工具返回里复制（含 stderr/响应体/文件内容）")
+            if downgrade:
+                verified = False
         ok_poc, resolved = _poi_exists(str(raw.get("poc") or ""), workspace)
         if not ok_poc:
             rejected.append({"title": title, "reason": f"PoC 路径不存在：{resolved}"})
             continue
-        accepted.append({
+        card = {
             "title": title,
             "applies": _squash(raw.get("applies") or "")[:MAX_APPLIES],
             "steps": steps,
@@ -160,7 +163,10 @@ def validate(items, *, quote_blob: str = "", workspace: str = "") -> tuple[list[
             "quote": quote[:300],
             "source": _squash(raw.get("source") or "")[:40],
             "ts": time.time(),
-        })
+        }
+        if downgrade:
+            card["downgraded"] = downgrade
+        accepted.append(card)
     return accepted, rejected
 
 

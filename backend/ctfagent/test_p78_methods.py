@@ -54,11 +54,17 @@ def test_verified_requires_quote_matching_output(tmp_path):
         {"title": "原话对得上", "steps": ["curl -s 'http://t/?q=1'"], "verified": True,
          "quote": "current_database(): sentinel"},
     ], quote_blob=blob)
-    ok = [c["title"] for c in res["accepted"]]
-    assert ok == ["原话对得上"], res
-    reasons = {r["title"]: r["reason"] for r in res["rejected"]}
-    assert "没给核对时的原话" in reasons["未带原话"]
-    assert "对不上" in reasons["原话对不上"]
+    # 2026-12-24 口径变更（T-Vuls F12）：verified 对不上**不整条退回**，降级成未核对照收。
+    # 理由见 methods.validate 的注释：整条退回让研究院 7 次提交 0 条进卡。
+    by_title = {c["title"]: c for c in res["accepted"]}
+    assert set(by_title) == {"未带原话", "原话对不上", "原话对得上"}, res
+    assert by_title["原话对得上"]["verified"] is True
+    assert by_title["原话对得上"].get("downgraded") is None
+    assert by_title["未带原话"]["verified"] is False
+    assert "没给核对时的原话" in by_title["未带原话"]["downgraded"]
+    assert by_title["原话对不上"]["verified"] is False
+    assert "对不上" in by_title["原话对不上"]["downgraded"]
+    assert res["rejected"] == []
 
 
 def test_verified_fails_closed_when_evidence_read_failed(tmp_path):
@@ -68,8 +74,11 @@ def test_verified_fails_closed_when_evidence_read_failed(tmp_path):
         "verified": True,
         "quote": "RELRO: Full RELRO",
     }], quote_blob="")
-    assert res["accepted"] == []
-    assert "无法读取工具输出" in res["rejected"][0]["reason"]
+    assert len(res["accepted"]) == 1, res
+    card = res["accepted"][0]
+    assert card["verified"] is False                       # 证据闸仍然关着
+    assert "无法确认核对过程" in card["downgraded"]         # 但卡片本身保住
+    assert res["rejected"] == []
 
 
 def test_binary_crypto_and_forensics_commands_count_as_concrete(tmp_path):

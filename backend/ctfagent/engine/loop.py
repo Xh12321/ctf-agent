@@ -7491,13 +7491,24 @@ def _board_text(agent, *, for_worker: bool = False) -> str:
         if not bool(getattr(settings, "board_enabled", True)):
             return ""
         budget = int(getattr(settings, "board_budget_bytes", 8192) or 8192)
-        return project(
+        text = project(
             getattr(agent, "workspace_dir", "") or "",
             budget_bytes=budget,
             include_challenge=not for_worker,
         )
     except Exception:
         return ""
+    # 广播减税（2026-12-24）：同一份现场不重复投。
+    # T-Vuls 那轮 18 份收口表 + 3 份监督 + 2 份图快照 = 0 次动作、121,390 tok（7%）——
+    # 每一回合都把同一份投影重投一遍，是把预算花在"再说一遍"上。
+    # 只对**同一个 agent** 去重：新工人永远拿到完整现场。
+    try:
+        from ..broadcast_gate import gate as _bgate
+
+        key = (id(agent), "worker" if for_worker else "lead")
+        return _bgate(key, text, label="共享现场")
+    except Exception:
+        return text
 
 
 def _build_instruction(turn, target, graph, open_intents, steering, objective="getshell", assigned=None, brief="", postex_phase="", evolution="", peer_entries=None, entry_kind="", entry_addrs=None, entry_surface=None, lock_intents=False, has_human=False, workspace_dir="", untested_brief="", critic_block="", worker_view="", flag_progress="", flag_closure="", coverage="", board="") -> str:

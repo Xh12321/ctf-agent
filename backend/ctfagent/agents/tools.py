@@ -5022,7 +5022,8 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         res = _add(getattr(ctx, "workspace_dir", "") or "", items[:6], quote_blob=blob)
         lines = []
         for c in res.get("accepted") or []:
-            lines.append(f"✅ 收下：{c['title']}（{'已核对' if c['verified'] else '未核对'}）")
+            note = f"；{c['downgraded']}" if c.get("downgraded") else ""
+            lines.append(f"✅ 收下：{c['title']}（{'已核对' if c['verified'] else '未核对'}{note}）")
         for c in res.get("rejected") or []:
             lines.append(f"⛔ 退回：{c.get('title')} —— {c.get('reason')}")
         for t in res.get("existing") or []:

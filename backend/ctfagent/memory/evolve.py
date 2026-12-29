@@ -646,6 +646,98 @@ async def _retire_lesson(spec: dict) -> None:
     await db.execute("UPDATE memory SET content=? WHERE id=?", (_dumps(content), row["id"]))
 
 
+# ---------------------------------------------------------------- 广播减税（2026-12-24）
+#
+# T-Vuls 2026-12-08 那轮，18 份「收口表」各自拉起一次进化编辑会话：**0 次动作、
+# 121,390 输出 token（7%）**，而提交回来的教训大量重复。两个具体浪费：
+#
+#   1. 每次调用都把**同一份共用剧本（12 条）**整段塞进 prompt —— 与本局技术栈无关的
+#      卡（crypto 局的卡塞进 PHP web 局）占了大半；
+#   2. 输入没变也照跑：同一局反复收口时，episode 与剧本一字不差，模型再蒸馏一遍同义句。
+#
+# 所以这里加两道：`relevant_playbook()` 只投**与本局线索同栈、且不是本题自己产出**的卡；
+# `_prompt_seen()` 记住输入摘要，一字不差就不再花这一次调用。
+
+_PB_PROMPT_MAX = 3000          # 共用剧本那一段的字符上限
+_SEEN_NAME = "evolve_seen.json"
+
+
+def relevant_playbook(
+    playbook: list[dict], *, cues: object = "", exclude_keys: object = None, limit: int = 6,
+) -> list[dict]:
+    """按「与本局线索同栈」挑共用剧本，而不是无脑取前 12 条。
+
+    `cues` 是本局的技术栈/线索串（`episode.content.tech` + `techniques`）；
+    与本局线索毫无交集的卡不投 —— 它们对这次蒸馏没有信息量，只占 prompt。
+    """
+    # `stack_tokens_of` 吃的是**标签列表**，不是一整串文本：先切词再交给它。
+    import re as _re
+
+    def _tokens(text: object) -> set[str]:
+        words = _re.findall(r"[a-z0-9_+#.-]{2,}", str(text or "").lower())
+        return set(stack_tokens_of(words))
+
+    tokens = _tokens(cues)
+    skip = {str(k) for k in (exclude_keys or []) if k}
+    scored: list[tuple[int, dict]] = []
+    for p in playbook or []:
+        raw = p.get("content") or p
+        key = str((raw.get("lesson_key") if isinstance(raw, dict) else "") or "")
+        if key and key in skip:
+            continue
+        c = scrub_lesson(raw)
+        if not c:
+            continue
+        text = " ".join(
+            " ".join(str(x) for x in c.get(k) or []) if isinstance(c.get(k), list) else str(c.get(k) or "")
+            for k in ("when", "do", "avoid", "route", "chain", "idea")
+        )
+        hit = len(tokens & _tokens(text))
+        if tokens and hit == 0:
+            continue
+        scored.append((hit, c))
+    scored.sort(key=lambda x: -x[0])
+    return [c for _h, c in scored[:limit]]
+
+
+def _prompt_seen_path():
+    import os
+
+    return os.path.join(str(settings.data_dir), _SEEN_NAME)
+
+
+def prompt_digest(*parts: object) -> str:
+    body = "\n".join(str(p or "") for p in parts)
+    return hashlib.sha1(body.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _prompt_seen(project_id: object, digest: str) -> bool:
+    """同一次输入是否蒸馏过；没蒸馏过就记下并返回 False。"""
+    import os
+
+    path = _prompt_seen_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    key = str(project_id or "-")
+    if data.get(key) == digest:
+        return True
+    data[key] = digest
+    if len(data) > 400:
+        data = dict(list(data.items())[-400:])
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+    except OSError:
+        pass
+    return False
+
+
 async def ai_refine_playbook(
     *, recent_episodes: list[dict], playbook: list[dict], output_lang: object = None,
     project_id: str | None = None,
@@ -685,22 +777,35 @@ async def ai_refine_playbook(
         )
     if not ep_lines:
         return []
-    pb_lines = []
-    for p in playbook[:12]:
-        c = scrub_lesson(p.get("content") or p)
-        if not c:
-            continue
-        pb_lines.append(
+    # 广播减税：只投与本局同栈、且不是本题自己产出的卡；不再无脑把整份剧本塞进去。
+    cues = " ".join([
+        str((recent_episodes[0].get("content") or {}).get("tech") or ""),
+        str((recent_episodes[0].get("target_fp") or "")),
+        " ".join(str(x) for x in ((recent_episodes[0].get("content") or {}).get("techniques") or [])),
+    ])
+    picked = relevant_playbook(playbook, cues=cues, limit=6)
+    pb_lines: list[str] = []
+    used = 0
+    for c in picked:
+        line = (
             f"- key={c.get('lesson_key')} idea={c.get('idea')} method={c.get('method')} "
             f"route={c.get('route') or c.get('chain')} when={c.get('when')} do={c.get('do')}"
         )
+        if used + len(line) > _PB_PROMPT_MAX:
+            break
+        pb_lines.append(line)
+        used += len(line)
     prompt = (
         "# 本局已确认的高危/严重洞或 flag 收口（禁止照抄题面路径）\n"
         + "\n".join(ep_lines)
-        + "\n\n# 当前共用剧本（CTF/红队同一份，不要重复）\n"
+        + "\n\n# 当前共用剧本（CTF/红队同一份，不要重复；已按本局栈筛过）\n"
         + ("\n".join(pb_lines) or "（空）")
         + "\n\n请蒸馏最多 3 条：思想、方式方法、路线。只消耗上面列出的栈/线索/手法，不要补链上没有的 hop。"
     )
+    # 输入一字不差就不再花这次调用（同一局反复收口时最常见）。
+    mark = prompt_digest(prompt)
+    if _prompt_seen(project_id, mark):
+        return []
     from ..agents.pi_runtime import role_model
     model = role_model(
         getattr(settings, "evolve_model", None),
