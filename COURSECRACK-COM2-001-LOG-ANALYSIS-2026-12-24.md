@@ -230,3 +230,35 @@ lead 每回合只有 2 次自执行、worker 12 次动作，于是每轮都要�
 4. **XXE 的边界写死了**（只对 `file:/etc/...` 生效，21 种 `..`/scheme 变体全负）：我们花了多轮去扫 `/app /opt`，那些本来就不在生效面上。
 
 其中第 1、2 条的 ROI 最高 —— 它们各自对应至少两面旗，而成本是"一次矩阵枚举"和"一个 OCR 循环"。
+
+## 9. 落地 §8.2 里 ROI 最高的两条（2026-12-24）
+
+### 9.1 方法矩阵 + 版本后缀差分
+
+参照解里两面旗（`adminToken`/`bindToken`）出在 `PUT /api/user/profile/v2`：`GET /v2` 404、`PUT /v1` 405，只有 `PUT /v2` 200 且有正文 —— **只写不读的孤儿路由**。我们上一版 `method_matrix.py` 只做「同一条路径 × 9 方法」，路径维度是缺的，所以这类路由只能靠拆 bundle 顺手撞到。
+
+- 工具：`python3 tools/webprobe/method_matrix.py versions --url <入口> --path /api/user/profile --versions v1,v2,v3 [--methods GET,PUT,POST,PATCH] [--cookie …] [--json out.json]`
+- 变体：`suffix`（`/api/user/profile/v2`）+ `infix`（`/api/user/v2/profile`）两种形态，各自 × 每个方法 × 与「不带版本的同一条路径」做基线差分。
+- 判据：**ORPHAN** = 基线非 2xx/空正文、而该版本 2xx 且有正文（最可疑，先打它的写方法）；**DIFF** = 状态不同或长度差 > max(16, 20%)；**SAME** 可放下；空正文的 2xx 不算孤儿（否则每个 CORS 预检都成 ORPHAN）。
+- 退出码：`0` 有 ORPHAN/DIFF、`1` 全 SAME、`2` 连通失败 —— 便于挂进循环。
+- 结论话术内置：有 ORPHAN 时明说「先打它的写方法」，全 SAME 时明说「换功能名，不要在同一路径上继续加版本号」。
+- 自检：`--selftest-versions` 起本地 HTTP 桩（v1 全 405、`PUT /v2` 200 回 `adminToken`），断言恰好报出 **1 条 ORPHAN** 并抓到桩里的 flag，其余 7 条为 DIFF/SAME。
+
+### 9.2 图形码循环进流水线
+
+参照解是 `cap_solve2.py` + 每发一枪解一个新码（~0.1s/次），第 7、8 面（`login.email` 报错注入、`hex(student.remark)`）都靠它入场。我们这边每次都临时手写 OCR，最后用「`@Email` 会拦」这类假设把自己劝退（`6064912#8/#36`）——**不是缺能力，是缺一条固定命令**。
+
+- 工具：`python3 tools/webprobe/authloop.py run --captcha-url <取码接口> --login-url <登录接口> --data '{…}' --token-out token.txt [--attempts 8]`
+- 循环：取码 → 落盘 → 调 solver 识别（默认 `tools/captcha.py solve --file {img}`）→ 用 `{code}`/`{captcha_id}`/`{img}`/`{tools}` 占位填 body → 提交 → 命中 `--retry-marker`（默认「验证码」一类）就换一张码重来 → 拿到会话按 `--token-regex` 落 `token.txt`。
+- 取图兼容对象字段、裸 base64、`data:image/...;base64,` 三种；不依赖浏览器，可在同一进程里连打几十枪。
+- 自检：`--selftest` 起本地桩（第一次提交必判「验证码错误」），断言**真的重试过（取码 ≥2 次）**、token 落盘且内容正确、图片确实经过 `{img}` 落盘。
+
+### 9.3 接线与口径
+
+- 路由表（`capability_index.py`）：新增「题面提到历史版本接口/同功能有 v1/v2 痕迹」→ `method_matrix.py versions`；「登录/找回/注册前面有图形码」→ `authloop.py run`。两条命令模板都过 `--help` 冒烟。
+- 系统提示：CTF 与通用两份模板各加一条纪律 —— 「端点表拿到后先做一次版本/方法差分」「认证入口带图形码 ≠ 不能打注入，每发一枪解一个新码」。这一条同时是对第 7、8 面「整族跳过」的正面反制。
+- 测试：`backend/ctfagent/test_reference_playbook.py` 13 条 —— 路径变体、ORPHAN/DIFF 判定（含空正文 2xx 不算孤儿）、两个工具的自检真跑、图形码纯逻辑（识别输出取码、占位渲染、三种取图解码）、两份提示词里两条纪律都在。
+
+### 9.4 这两条没解决的部分
+
+第 4、6 面（分片键名 / CSV 末行）是**值边界**问题，§8.1 已改；第 9 面参照解语料本身也没有。第 3 条纪律（死路带覆盖证明）和第 4 条（XXE 生效面写死）仍是待办 —— 它们改的是「什么时候允许写 `[REJECTED]`」，要动台账语义，比这两条重。

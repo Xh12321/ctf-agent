@@ -3,7 +3,7 @@
 > 由 `backend/ctfagent/agents/capability_index.py` 生成，请勿手改。
 > 触发词是**响应特征**，不是题名/题号：同一形状跨题复用。
 
-共 256 条路由（工具文件均已校验存在）。
+共 191 条路由（工具文件均已校验存在）。
 
 | 看到的形状 | 命令 | 为什么/判据 |
 |---|---|---|
@@ -28,6 +28,8 @@
 | 身份可能来自请求头（X-UserId 一类），但没有可观测差分 | `python3 {T}/tools/webprobe/header_identity.py probe --url <url>` | 同义头拼写（X-UserId/X-User-Id/X_Uid）本身就是一道坎 |
 | 参数改了没反应，怀疑名字不对 | `python3 {T}/tools/webprobe/param_names.py probe --url <url> --base-name <field> --values <values>` | 双值差分判活：同名发两个值响应不同才算后端读了 |
 | 401/403 但页面显然有内容 | `python3 {T}/tools/webprobe/method_matrix.py probe --url <url>` | 9 方法 × 覆盖头，只有 2xx + 正文差异才算绕过 |
+| 题面提到“历史版本接口/组件留在线上”，或同一功能有 v1/v2 痕迹；某版本 GET 404 | `python3 {T}/tools/webprobe/method_matrix.py versions --url <url> --path <ok-path> --versions v1,v2,v3` | 版本 × 方法分别差分：GET 404 不代表 PUT 404，只写不读的孤儿路由最可疑 |
+| 登录/找回/注册前面有图形验证码（一次性、错一次换图） | `python3 {T}/tools/webprobe/authloop.py run --captcha-url <url> --login-url <url> --data '<json>'` | 取码→识别→提交→按“验证码错误”重来，成功落 token；每打一枪重跑一次 |
 | 登录表单可用；或怀疑认证逻辑缺失/忽略密码 | `python3 {T}/tools/brute/login_bypass.py --url <url> --user admin` | 注释族/恒真族 × 通道重试 × 302/新Cookie/体diff 三态判命中 |
 | JWT 出现；alg/kid/jku/x5u 可疑 | `python3 {T}/tools/cloudprobe/jwtkit.py decode <jwt>` | 报错驱动指纹：alg 白名单/路径约束逐项试探；jku 可控即自签注入 |
 | register/资料更新接口接收 role/isAdmin 一类字段 | `python3 {T}/tools/webprobe/credmatrix.py scan --url <url>` | 批量赋值提权：注册即拿高权，不用打注入 |
@@ -196,191 +198,16 @@
 | 逆向题拿到一段汇编/字节码，需要反汇编看逻辑 | `python3 {T}/tools/deskb.py doc 逆向` | 先用 capstone/objdump 拿反汇编；控制流复杂再上 z3 约束求解（容器已有） |
 | 题目给了多架构 libc / 需要交叉调试（ARM/MIPS 固件） | `python3 {T}/tools/pwnkit.py info <firmware-binary>` | qemu-user-static + gdb-multiarch 已在镜像里；先 `info` 认架构再选 qemu 参数 |
 | 需要符号执行/约束求解才有解（迷宫、校验、VM 题） | `python3 {T}/tools/deskb.py doc CTF实战配方` | z3 已在 venv（`import z3`）；把校验逻辑翻成约束，别暴力枚举 |
-| 只能通过 API 查询模型，预算远超维度，要求还原参数 | `python3 {T}/tools/deskb.py card t068-blackbox-budget-oracle` | 先请求 info 拿到维度/输出数/预算/精度 → 比较 f(x)、f(-x)、f(0) 并测试可加性；对称性只能提供线索，不能证明线性 |
-| 存在 unserialize() 且参数可控；或存在 phar:// 可触发的文件操作 | `python3 {T}/tools/deskb.py card t001-php-pop-chain` | 枚举目标类中所有魔术方法，记录每个方法里能触发的危险操作（文件写/命令执行/属性可控） → 从危险 sink 反推：谁会在哪个魔术方法里调用它（__destruct 最常见，其次 __toString） |
-| 用户输入被拼进模板渲染；输入 {{7*7}} 返回 49 | `python3 {T}/tools/deskb.py card t004-ssti-engine-detect` | 先探测语法：${7*7}、{{7*7}}、{7*7}、<%7*7%>、#{7*7}、{{7*'7'}} → 按回显判断引擎：{{7*'7'}} 返回 7777777 是 Jinja2/Twig，返回 49 是 Twig 或 Nunjucks |
-| 参数被拼进 include/require/file_get_contents/show_source；或路径可控返回文件内容 | `python3 {T}/tools/deskb.py card t070-lfi-filter-chain` | 先确认 LFI：`?file=../../../../etc/passwd`，返回内容即确认 → 读源码：php://filter/convert.base64-encode/resource=index.php |
-| 只能通过 API 查询模型，有明确查询预算（如 65536 次），需要还原秘密 | `python3 {T}/tools/deskb.py card t052-adversarial-probe-budget` | 请求 info 接口，确认维度、输出数、预算、精度 → 先比较同一方向的正负输入 f(x) 与 f(-x)：线性模型满足 f(-x)=-f(x)，可直接2倍信息 |
-| glibc 2.26 以上，有 UAF 或 double free，想把 malloc 落到任意地址 | `python3 {T}/tools/deskb.py card t086-tcache-poisoning` | 释放一个 chunk 进 tcache，保留悬垂指针（UAF） → 改写该 chunk 的 fd 为目标地址 |
-| 已确认 Jinja2 模板注入 | `python3 {T}/tools/deskb.py card t008-ssti-jinja2-rce` | 探测：{{7*7}}、{{config}}、{{self.__class__.__mro__}} → 找 __subclasses__ 里的 Popen/FileLoader（下标随版本变，用脚本枚举） |
-| 拿到堆题，还不知道该用哪种 house/攻击，或者用了某个 house 失败 | `python3 {T}/tools/deskb.py card t080-glibc-version-dispatch` | 确认版本：`strings libc.so.6 | grep "GNU C Library"` 或 `./libc.so.6` 本身可执行 → 没有 libc 文件时：泄漏地址后查 libc-database，或看 arena/__libc_start_main 偏移 |
-| 存在栈溢出但程序无 system("/bin/sh")；有 libc 泄漏手段 | `python3 {T}/tools/deskb.py card t010-ret2libc` | 找溢出点与偏移（cyclic / pwntools cyclic_find） → 泄漏 libc：puts(puts@got) / printf → 回主函数再打第二轮 |
-| 给了 .vmem/.raw/.dmp 或 .E01/.dd 镜像 | `python3 {T}/tools/deskb.py card t108-forensics-memory-disk` | 内存：volatility3 -f dump.raw windows.info 确认 profile → 找进程/网络：pslist / netscan / cmdline |
-| ZIP 有密码但已知部分内容；或小文件 CRC 已知 | `python3 {T}/tools/deskb.py card t032-zip-crc-brute` | 有已知内容（如标准文件头）→ bkcrack 明文攻击恢复密钥 → 无明文 → 尝试伪加密（改 flag 位） |
-| 存在服务端发起请求的能力，且返回值或时序可控 | `python3 {T}/tools/deskb.py card t006-ssrf-gopher-redis` | 先用 dict://127.0.0.1:PORT 探测端口开放情况 → Redis 未授权：用 gopher 发送 RESP 协议写 crontab / 写 webshell / 主从复制 RCE |
-| 能改返回地址且 libc 已泄漏，但寄存器约束难满足 | `python3 {T}/tools/deskb.py card t014-one-gadget` | 跑 one_gadget 列候选，逐个测 constraints → 约束难满足时：SROP（rax 可控则 syscall 15 触发 sigreturn） |
-| 程序在调试器下行为异常/退出 | `python3 {T}/tools/deskb.py card t041-anti-debug` | 常见手段：IsDebuggerPresent、ptrace(PTRACE_TRACEME)、rdtsc 时间检测 → 静态：找到检测点 NOP 掉 |
-| 静态分析看不清楚，或需要拿到运行时的 key/明文/flag | `python3 {T}/tools/deskb.py card t098-frida-hook` | 找目标函数地址或符号（Java 层直接 hook 类方法，native 层 hook 导出或偏移） → Java.intercept 常用 UIApplication/Activity 类 |
-| 给了 crackme / keygenme，需要输入正确密码/序列号 | `python3 {T}/tools/deskb.py card t114-crackme-patch-brute` | 查壳（upx -d / detect it easy），有壳先脱 → 找判定点：搜 success/fail/Correct/Wrong 字符串，或搜 strcmp/memcmp 调用 |
-| 线性同余生成器的连续输出 | `python3 {T}/tools/deskb.py card t023-lcg-lattice` | 三个连续输出反推 a,c（需要 mod 逆） → 若 a,c 未知且只给高位 → 格攻击恢复 |
-| 有注入点但 CSP 限制 script-src | `python3 {T}/tools/deskb.py card t065-web-xss-csp-bypass` | 先读 CSP 头，确认 script-src 是 'none' 还是白名单 → nonce 可预测/可复用 → 复用 nonce |
-| 题目有 seccomp 过滤，execve 被禁 | `python3 {T}/tools/deskb.py card t013-orw-seccomp` | 用 seccomp-tools dump ./binary 确认允许的 syscall → 只允许 open/read/write：构造 ROP 链 open("flag") → read(buf) → write(1,buf) |
-| 有命令执行点但关键字/字符被过滤 | `python3 {T}/tools/deskb.py card t062-rce-filter-bypass` | 确认执行函数：system/exec/shell_exec/popen/passthru/反引号 → 无字母：用 $'sleep'、${PATH:0:1}、变量拼接 |
-| glibc 2.34+ 没有 __free_hook/__malloc_hook，需要 FSOP 拿执行 | `python3 {T}/tools/deskb.py card t085-house-of-apple` | 确认版本 ≥ 2.24（vtable 校验已存在，走宽字符链绕开 vtable 限制） → **Apple 2**（推荐）：构造 fake _IO_FILE，_mode 设为 0 或负数 |
-| 有栈溢出但返回时触发 __stack_chk_fail，说明开了 canary | `python3 {T}/tools/deskb.py card t090-canary-bypass` | 先看有没有输出原语（puts/printf/write）能泄露出 canary → fork 型服务（每次 fork，canary 相同）→ 逐字节爆破，256 次/字节 |
-| 存在 JWT 且服务端用 jku/jwk/kid 头或 RS256/HS256 | `python3 {T}/tools/deskb.py card t007-jwt-confusion` | 先试 alg=none（大小写变体 None/nOnE） → 若公钥公开：RS256→HS256 混淆，用公钥当 HMAC 密钥签 |
-| 加密用 CBC 模式，且能观察解密是否成功 | `python3 {T}/tools/deskb.py card t021-aes-cbc-attacks` | 有 padding 反馈 → padding oracle 逐字节解密任意块 → 能伪造密文且明文字节可控 → CBC 字节翻转改 IV 或前一块 |
-| APK 的 Java 层只是壳，关键逻辑在 .so | `python3 {T}/tools/deskb.py card t042-android-jni` | jadx 看 Java 层，找 native 方法声明与 loadLibrary → 抽出对应 lib/arm64-v8a/libxxx.so |
-| 目标是 AI Agent 平台的 MCP 网关；工具调用依赖 Mcp-Name / Mcp-Param-Xxx 这类请求头做授权 | `python3 {T}/tools/deskb.py card t050-mcp-gateway-authz` | 登录后先列出网关实际暴露的工具（很多网关有 tools/list 或 /mcp/tools） → 确认授权判定读哪个字段：对比带/不带 Mcp-Param-* 头的返回差异 |
-| 给了 .dd/.E01/.raw 磁盘镜像或分区 | `python3 {T}/tools/deskb.py card t063-disk-forensics` | 先看镜像类型：file/ewfinfo，E01 用 ewftools 处理 → 分区表：fdisk -l / mmls；按分区 dd 出来再挂 |
-| 栈溢出长度不够放下完整 ROP 链，或想换一个可控的假栈 | `python3 {T}/tools/deskb.py card t091-stack-pivot-leave-ret` | 找 leave; ret gadget（本质是 mov rsp,rbp; pop rbp; ret） → 第一次溢出只覆盖到 rbp 和返回地址：rbp=假栈地址，ret=leave_ret |
-| PNG 打不开或显示不全，IHDR 的宽高与 CRC 不匹配 | `python3 {T}/tools/deskb.py card t030-png-crc-width-height` | 读 IHDR 的 4 字节宽 + 4 字节高 + 4 字节 CRC → 爆破宽高让 crc32(type+data) == 记录的 CRC |
-| RSA 参数异常（d 小、e 大、p q 接近、部分位已知） | `python3 {T}/tools/deskb.py card t105-crypto-number-theory` | d 很小 → Wiener（连分数）；d 稍大 → Boneh-Durfee（格） → p、q 接近 → Fermat 分解（差平方） |
-| JSON 合并/深拷贝接口，或模板渲染、JSON.parse 递归键可控 | `python3 {T}/tools/deskb.py card t101-node-prototype-chain` | 找合并点：lodash.merge / Object.assign 深拷贝 / query parser → 构造 {"__proto__":{"admin":true}} 试权限绕过 |
-| 已知 glibc 版本，需要确定该版本下哪些堆技术仍然可用 | `python3 {T}/tools/deskb.py card t081-heap-attack-matrix` | 按版本查表，从"最稳"往"最偏"排优先级 → 优先选不需要绕过检查的技术（如 tcache poisoning < 2.29 无需 key 校验） |
-| 题目给合约地址或源码，通常是 DeFi 类 | `python3 {T}/tools/deskb.py card t113-blockchain-solidity` | 读源码：看 transferFrom / approve / balanceOf 的实现 → 重入：外部调用后再改状态 → 写攻击合约回调 again |
-| oracle 接受权重向量 w 并要求 sum(w) ≡ 1 (mod p) 之类的线性约束；预算略大于维度 | `python3 {T}/tools/deskb.py card t066-projection-linear-oracle` | 读 oracle 源码，列出全部约束（长度、取值范围、求和归一化） → 检查预算与维度的关系：budget 略大于 n 说明必须用线性结构，不能 2n |
-| 能改 unsorted bin 里 chunk 的 bk，想把某地址写成 libc/main_arena 地址 | `python3 {T}/tools/deskb.py card t088-unsorted-bin-attack` | 释放两个 chunk 进 unsorted bin（中间制造一个小的隔断） → 改写 chunk A 的 bk 为目标地址 - 0x10 |
-| 需要在不改返回地址的情况下拿控制流，或要泄漏 libc | `python3 {T}/tools/deskb.py card t103-fsop-io-file` | 泄漏：改 _IO_2_1_stdout_ 的 _flags 与 _IO_write_base/_IO_write_ptr，触发 puts 输出堆/栈地址 → 利用：伪造 _IO_FILE，改 _wide_data->_wide_vtable->__doallocate 指向 system |
-| 代码里出现 call_user_func / array_map / create_function，或 file_get_contents 路径可控 | `python3 {T}/tools/deskb.py card t102-php-callback-rce` | 找 call_user_func / usort / array_map 的参数可控点 → 回调用 system / exec / assert 直接命令执行 |
-| 拿到 Windows 低权限 shell，或域环境 | `python3 {T}/tools/deskb.py card t107-windows-privesc` | 本地提权：whoami /priv 看 SeImpersonate → 用 SweetPotato/EfsPotato → 服务权限：sc query 找可写路径的服务 → 替换二进制 |
-| 用户输入被直接 printf(buf) 使用 | `python3 {T}/tools/deskb.py card t011-fmt-string` | 用 %p 或 %x 确定输入在栈上的偏移位置 → 泄漏任意地址：%<idx>$s 配合地址放在 payload 前部 |
-| 题目没有 free()，或 free 不可用，但能溢出 top chunk | `python3 {T}/tools/deskb.py card t084-house-of-orange` | 溢出修改 top chunk size 为一个能通过校验的较小值（如 0x101） → 申请大于该 size 的 chunk，触发 sysmalloc，原 top 被 free 进 unsorted bin |
-| 二进制里出现 32 轮循环、delta 常量 0x9E3779B9 或类似魔数、大量移位异或 | `python3 {T}/tools/deskb.py card t095-tea-family` | 搜常量 0x9E3779B9（十进制 2654435769）；被改过时搜 0x61C88647（黄金分割负数） → 看轮数：标准 32 轮，题目常改 16/64 |
-| 给 n, e, ct，需要分解或恢复明文 | `python3 {T}/tools/deskb.py card t020-rsa-common-attacks` | 先试 n 能否分解：factordb、yafu、small p/q → 多组 n 共享素数 → gcd(n1,n2) |
-| 附件是无文件头的纯 ASCII 长串，或题目提到"智能体/模型/API 配置" | `python3 {T}/tools/deskb.py card t067-config-leak-base64` | 直接看前 8 字节：ewogIC/b'{\n  ' 是 JSON 的 base64 前缀 → 依次试 base64 -d、xxd -r -p（hex）、gzip -d |
-| 有 ObjectInputStream.readObject 入口，或 CC/CommonsBeanutils 在 classpath | `python3 {T}/tools/deskb.py card t100-java-deser-gadget` | 抓 classpath：pom.xml / jar 列表 / 报错堆栈，确认有哪些库及版本 → CommonsCollections 3/4 → ysoserial 的 CC1/CC6（JDK 版本决定用哪个） |
-| 有 double free 或 UAF，目标是 __malloc_hook（<2.34）或栈 | `python3 {T}/tools/deskb.py card t087-fastbin-attack` | double free 构造 fastbin 链：A→B→A → 改 A 的 fd 指向目标地址 - 0x10 附近（因为返回 chunk+0x10） |
-| 输出来自 Python random / PHP mt_rand | `python3 {T}/tools/deskb.py card t022-mt19937-state` | 收集 624 个连续 32 位输出（Python random.getrandbits(32)） → 用 untwister / randcrack 恢复内部状态 |
-| 注入点存在但关键词/空格/等号被过滤，返回 403 或空结果 | `python3 {T}/tools/deskb.py card t005-sql-tamper-bypass` | 逐个探测被过滤的字符：select/union/空格/等号/引号/逗号/注释符 → 关键字过滤：双写（selselectect）、内联注释（sel/**/ect）、大小写、十六进制 |
-| 二进制不是常规 ELF/PE，是打包产物、游戏程序或 WebAssembly | `python3 {T}/tools/deskb.py card t106-rev-toolchain` | Python 打包（pyinstaller）：用 pyinstxtractor 解包，再 uncompyle6/decompyle3 还原 pyc → Unity 游戏：找 global-metadata.dat + GameAssembly.dll，用 Il2CppDumper |
-| 内核模块漏洞、任意写、或 qemu 启动的内核题 | `python3 {T}/tools/deskb.py card t104-kernel-pwn-privesc` | 有任意写：改 modprobe_path 指向自己的脚本，然后触发未知二进制执行 → 能控制函数指针：ROP 到 commit_creds(prepare_kernel_cred(NULL)) 再 iretq 回用户态 |
-| 二进制里出现 256 字节表 + 大量移位 + 每 16 字节分组循环 | `python3 {T}/tools/deskb.py card t110-aes-internals` | 找 S-Box（0x63 0x7c 0x77 0x7b 开头）与逆 S-Box（0x52 0x09 0x6a） → 认轮数：AES-128 十轮 / 192 十二轮 / 256 十四轮 |
-| 反序列化后 __wakeup 会清空或校验关键属性，导致链断掉 | `python3 {T}/tools/deskb.py card t002-wakeup-bypass` | 确认 PHP 版本：<5.6.25 或 7.x 早期可用 CVE-2016-7124（属性数少于声明数，wakeup 不执行） → 若版本已修：改用 __destruct（不受 wakeup 影响），或找不经过 wakeup 的入口（如 __toString） |
-| 反编译出巨大的 dispatch 函数（switch/跳转表），有 bytecode 数组 | `python3 {T}/tools/deskb.py card t040-custom-vm` | 定位 dispatch：找 handle = bytecode[pc++]; switch(handle) 结构 → 提取 opcode 语义：每个 case 里读写寄存器/栈的操作 |
-| 有文件操作（file_exists/getimagesize/file_get_contents）且路径可控，但没有 unserialize | `python3 {T}/tools/deskb.py card t003-phar-deser` | 确认文件函数：file_exists, file_get_contents, getimagesize, fopen, unlink, stat 等均可触发 → 确认路径可控且未被过滤 phar:// 前缀 |
-| 能溢出到 top chunk 的 size 字段 | `python3 {T}/tools/deskb.py card t082-house-of-force` | 确认 glibc < 2.29（2.29 起 _int_malloc 校验 top size > system_mem 会 abort） → 溢出写 top chunk size：需小于 system_mem 但足够大（例如覆盖后的实际 top 范围） |
-| 程序里有 256 字节的表，或在大量异或/移位后有一张固定的替换表 | `python3 {T}/tools/deskb.py card t096-sbox-recovery` | 定位表：.rodata 里连续 256 字节，值域 0-255 且近似随机 → 判断是否标准 AES S-Box（前几个字节 63 7c 77 7b f2 6b 6f c5） |
-| 二进制被 strip，无符号，入口点很小 | `python3 {T}/tools/deskb.py card t061-elf-strip-locate` | 找 main：从 __libc_start_main 的第一个参数（rdi）或 _start 的 mov rdi, offset → 或 gdb 断在 entry，单步到 call __libc_start_main |
-| 能在栈/BSS 上写至少 16 字节，且能控制一个 free 的指针 | `python3 {T}/tools/deskb.py card t083-house-of-spirit` | 在 target-0x10 处伪造 chunk 头：size 字段填对应 bin 大小（如 0x41 对应 0x40 bin） → 在 fake_chunk + size 处填一个合法的 next chunk size（>0x10 且 < system_mem） |
-| 余额/次数/库存可被并发消耗；或校验后使用（TOCTOU） | `python3 {T}/tools/deskb.py card t064-web-logic-race` | 找"先检查后使用"的流程（充值、兑换、领券、上传） → 用单连接流水线（HTTP/1.1 pipelining）或 Burp Turbo Intruder 并发 |
-| 出现 256 字节表 + 32 轮 + 常量 0x79cc4519 之类，或程序注明国密 | `python3 {T}/tools/deskb.py card t111-sm-cipher` | SM4：找 FK 常量 0xa3b1bac6/0x56aa3350/0x677d9197/0xb27022dc → SM4：CK 常量 32 个，形如 0x00070e15 |
-| 校验逻辑由大量 if/比较组成，手工求逆很麻烦 | `python3 {T}/tools/deskb.py card t097-z3-constraint` | 定位校验函数，把每条比较改写成 z3 约束 → 单一约束（逐字符比较）→ 直接解；链式（下一个字节依赖上一个）→ 用 Solver 顺序 add |
-| 图片肉眼正常但文件大小异常大；zsteg 有输出 | `python3 {T}/tools/deskb.py card t031-lsb-stego` | zsteg -a 全扫 → 若格式化输出无效，试单通道/双通道/位序组合爆破 |
-| 题目给 .pt/.onnx/.safetensors 模型，前向推理结果完全正常，找不到异常 | `python3 {T}/tools/deskb.py card t051-model-weight-lsb` | 确认前向无误：跑一次推理，输出合理则排除篡改权重 → 按存储顺序读取全部 float32 权重的 bit 0（与张量名顺序无关，取物理布局） |
-| 二进制/文件里大量单字节或固定长度 XOR | `python3 {T}/tools/deskb.py card t060-xor-encryption` | 单字节：对 256 个 key 全试，按可打印率/英文字母频率选最优 → 多字节：猜密钥长度（求汉明距离），再按列做单字节 XOR |
-| 拿到堆题，需要确定自己手里到底有哪些原语 | `python3 {T}/tools/deskb.py card t089-heap-primitive-recon` | 列出菜单功能：add/edit/free/show（有没有 read/溢出/后门） → 逐项确认原语：UAF？（free 后不置空指针）  溢出？（size 与读取长度） |
-| 需要两个不同输入有相同哈希；或已知短输入推算碰撞 | `python3 {T}/tools/deskb.py card t053-hash-collision-input` | 确认哈希算法与是否截断 → 短输入（<8 字节）碰撞：直接对空间做 birthday 搜索 |
-| 数据是带大量小数的浮点数组（如日志、模型激活值、坐标） | `python3 {T}/tools/deskb.py card t054-float-precision-stego` | 检查小数位数是否恒定异常（如全部 7 位） → 取末位数字序列，映射到字符（常见 0-9 → 数字/字母） |
-| 有任意写 + 能重启进程（或 CGI），或 disable_functions 需要绕过 | `python3 {T}/tools/deskb.py card t112-ld-preload-hijack` | 编译一个 .so，覆盖目标函数（如 getuid / system） → 用构造函数 __attribute__((constructor)) 在加载时执行代码 |
 
-## 未收录路由的工具（332 个，需补触发形状）
+## 未收录路由的工具（161 个，需补触发形状）
 
+- `tools/ab_partition.py`
 - `tools/backfill_hints.py`
 - `tools/capindex.py`
 - `tools/curate_lessons.py`
 - `tools/dedupe_lessons.py`
 - `tools/deskb_build/check_quality.py`
 - `tools/deskb_build/import_all.py`
-- `tools/deskb_data/scripts/26键盘密码-手机键盘密码/jianpan.py`
-- `tools/deskb_data/scripts/Base/B64-B32-B16解密/basedecode.py`
-- `tools/deskb_data/scripts/Base/Base64扩展/base64寻找缺失的字符/lost.py`
-- `tools/deskb_data/scripts/Base/Base64扩展/爆破/exp.py`
-- `tools/deskb_data/scripts/Base/b16-b32-b64-b85/1.py`
-- `tools/deskb_data/scripts/Base/base64字符替换表/zifu_replac.py`
-- `tools/deskb_data/scripts/Base/base64异或/base64-xor.py`
-- `tools/deskb_data/scripts/Base/base64解码输出字节文本/base64_text.py`
-- `tools/deskb_data/scripts/Base/base64连续解码/bbb64.py`
-- `tools/deskb_data/scripts/Base/base64隐写加密与解密/base64_decode.py`
-- `tools/deskb_data/scripts/Base/base64隐写加密与解密/base64_decode2.py`
-- `tools/deskb_data/scripts/Base/base64隐写加密与解密/base64_encode.py`
-- `tools/deskb_data/scripts/Base/base64隐写加密与解密/test.py`
-- `tools/deskb_data/scripts/Base/base混合匹配-4个python/base1.py`
-- `tools/deskb_data/scripts/CRC32校验爆破/crc-1byte.py`
-- `tools/deskb_data/scripts/CRC32校验爆破/crc-2byte.py`
-- `tools/deskb_data/scripts/CRC32校验爆破/crc-3byte.py`
-- `tools/deskb_data/scripts/CRC32校验爆破/crc-4byte.py`
-- `tools/deskb_data/scripts/CRC32校验爆破/crc-5byte.py`
-- `tools/deskb_data/scripts/CRC32校验爆破/crc32/crc32.py`
-- `tools/deskb_data/scripts/CRC32校验爆破/crc32/test.py`
-- `tools/deskb_data/scripts/DES_Python-master/des.py`
-- `tools/deskb_data/scripts/DES_Python-master/des_1.py`
-- `tools/deskb_data/scripts/DES_Python-master/desstruct.py`
-- `tools/deskb_data/scripts/Nihilist密码/nihilist.py`
-- `tools/deskb_data/scripts/Python-Brainfuck-master/brainfuck.py`
-- `tools/deskb_data/scripts/Python-Brainfuck-master/getch.py`
-- `tools/deskb_data/scripts/RGB转图片/rgb.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/e=3 (小公钥指数攻击) (小明文攻击) (tereotyped messages攻击)/rsa1.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/共模攻击+base64隐写/exp.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 c1、c2、n1、n2、e的范围 (同公钥（e，n）加密的密文、具有同 q 的公钥加密的密文)/exp1-py2.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 c1、c2、n1、n2、e的范围 (同公钥（e，n）加密的密文、具有同 q 的公钥加密的密文)/exp2-py3.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e1、e2、n (共模攻击) (模不互质)/exp2.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e1、e2、n (共模攻击) (模不互质)/exp3.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e1、e2、n (共模攻击) (模不互质)/rsa.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、d、c ,求 m/exp.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、d、p+q、(p+1)(q+1)、以及密文C，求明文m/hello.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、m1、m2、n、pq 接近 ,求原 m/exp.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、n、c,求导得 pq 解 m/exp.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、n、c,由威尔逊定理得 pq 解 m/exp.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、n、密文 c，求明文 m/hello.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、n、密文 c，求明文 m/hello1.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、n，求 d (e极大) (Wiener’s Attack)/hello.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、n，求 d (e极大) (Wiener’s Attack)/rsa-wiener-attack-master/Arithmetic.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、n，求 d (e极大) (Wiener’s Attack)/rsa-wiener-attack-master/ContinuedFractions.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、n，求 d (e极大) (Wiener’s Attack)/rsa-wiener-attack-master/MillerRabin.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、n，求 d (e极大) (Wiener’s Attack)/rsa-wiener-attack-master/RSAvulnerableKeyGenerator.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、n，求 d (e极大) (Wiener’s Attack)/rsa-wiener-attack-master/RSAwienerHacker.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、n，求 d (e极大) (Wiener’s Attack)/rsa-wiener-attack-master/hello.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 e、p、q，求 d/hello.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 n、e、c、p、q 批量求 m (n 分解) (Roll 按行加密)/hello.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 n、e、dp、c，求m (dp 泄露)/rsa.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 public key、密文 c，求明文 m (公钥提取)/hello.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 public key、密文 c，求明文 m (公钥提取)/rsa-base64.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 p、n、c、e的范围,求 m/brust.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知 p、q、dp、dq、c 求明文 m (dp、dq 泄露)/hello.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知e、p、q、密文c，求明文m/hello.py`
-- `tools/deskb_data/scripts/RSA综合脚本利用/已知多个 n、c (中国剩余定理)/hello.py`
-- `tools/deskb_data/scripts/TTL隐写/TTL-encode.py`
-- `tools/deskb_data/scripts/TTL隐写/TTL-stego.py`
-- `tools/deskb_data/scripts/TTL隐写/TTL-stego2.py`
-- `tools/deskb_data/scripts/hex倒叙/1.py`
-- `tools/deskb_data/scripts/hex减位/1.py`
-- `tools/deskb_data/scripts/md5爆破/md5-brust.py`
-- `tools/deskb_data/scripts/python-Picke序列化/1.py`
-- `tools/deskb_data/scripts/python-Picke序列化/坐标转化脚本/2.py`
-- `tools/deskb_data/scripts/reverse/xor/xor.py`
-- `tools/deskb_data/scripts/rot/rot.py`
-- `tools/deskb_data/scripts/steghide爆破密码/steghide-brute.py`
-- `tools/deskb_data/scripts/toy密码/toy.py`
-- `tools/deskb_data/scripts/usb流量/usbtxt.py`
-- `tools/deskb_data/scripts/一些比赛的脚本/祥云杯-xixixi/1.py`
-- `tools/deskb_data/scripts/二进制每8位倒序/1.py`
-- `tools/deskb_data/scripts/二进制每8位倒序/二进制8位分组.py`
-- `tools/deskb_data/scripts/十进制转字符/1.py`
-- `tools/deskb_data/scripts/去重/base64-zip.py`
-- `tools/deskb_data/scripts/去重/quchong.py`
-- `tools/deskb_data/scripts/去重/十六进制转字符.py`
-- `tools/deskb_data/scripts/双参数爆破脚本/brust.py`
-- `tools/deskb_data/scripts/变异凯撒/encode_caesar.py`
-- `tools/deskb_data/scripts/变异凯撒/variant_caesar.py`
-- `tools/deskb_data/scripts/四方密码/sifang.py`
-- `tools/deskb_data/scripts/图片爆破宽高/1.py`
-- `tools/deskb_data/scripts/图片爆破宽高/2.py`
-- `tools/deskb_data/scripts/字符替换表/zifu_replac.py`
-- `tools/deskb_data/scripts/字符频率统计分析/test.py`
-- `tools/deskb_data/scripts/字符频率统计分析/test2.py`
-- `tools/deskb_data/scripts/字节转二维码/200-erweima.py`
-- `tools/deskb_data/scripts/常用反解密脚本/cryp-1.py`
-- `tools/deskb_data/scripts/批量修改文件名后缀/modify-suffix.py`
-- `tools/deskb_data/scripts/批量解压压缩包+带密码/zip.py`
-- `tools/deskb_data/scripts/数学题/取模/1.py`
-- `tools/deskb_data/scripts/数学题/取模/2.py`
-- `tools/deskb_data/scripts/文件异或/010editor异或/1.py`
-- `tools/deskb_data/scripts/文件异或/yihuo.py`
-- `tools/deskb_data/scripts/文件异或/二进制异或/binary-yihuo.py`
-- `tools/deskb_data/scripts/文本转gbk编码/1.py`
-- `tools/deskb_data/scripts/日志匹配/1.py`
-- `tools/deskb_data/scripts/曼彻斯特编码/decode_man.py`
-- `tools/deskb_data/scripts/替换脚本/space.py`
-- `tools/deskb_data/scripts/流量数据提取脚本/1.py`
-- `tools/deskb_data/scripts/红绿灯-二进制/traffic.py`
-- `tools/deskb_data/scripts/维吉尼亚加密/exp.py`
-- `tools/deskb_data/scripts/谍报-替换普通话/tihuan.py`
-- `tools/deskb_data/scripts/进制互相转换/二进制高位补0/test.py`
-- `tools/deskb_data/scripts/进制转化字符脚本/二进制转ascii/1.py`
-- `tools/deskb_data/scripts/进制转化字符脚本/循环遍历减去1-128数的ASCII码.py`
-- `tools/deskb_data/scripts/遍历读取压缩包文件判断1和0/批量图片二进制.py`
-- `tools/deskb_data/scripts/频域盲水印/pinyubwm.py`
 - `tools/dirsearch/__init__.py`
 - `tools/dirsearch/__main__.py`
 - `tools/dirsearch/colorama/__init__.py`
@@ -500,77 +327,13 @@
 - `tools/dirsearch/tests/report/__init__.py`
 - `tools/dirsearch/tests/utils/__init__.py`
 - `tools/gen_idx.py`
+- `tools/llm_sessions.py`
+- `tools/local_range/e2e_demo.py`
+- `tools/local_range/from_pacebench.py`
+- `tools/local_range/mock_llm.py`
+- `tools/local_range/start_pacebench.py`
 - `tools/make_hosted_seed.py`
 - `tools/migrate_skill_refs.py`
-- `tools/nuclei_kit/build_kb.py`
-- `tools/nuclei_kit/build_poc.py`
-- `tools/nuclei_kit/nscan.py`
-- `tools/nuclei_kit/pockit.py`
-- `tools/nuclei_kit/pocsearch.py`
-- `tools/nuclei_kit/scripts/awesome-poc/base/langflow/1.6.9-ssrf/internal-api/app.py`
-- `tools/nuclei_kit/scripts/exp-hub/Apache/Apache APISIX Dashboard未授权导入配置文件RCE漏洞（CVE-2021-45232）/apisix-dashboard-rce-batch-detect.py`
-- `tools/nuclei_kit/scripts/exp-hub/JumpServer/JumpServer远程代码执行漏洞（暂无编号）/jumpserver-rce.py`
-- `tools/nuclei_kit/scripts/exp-hub/JumpServer/JumpServer远程代码执行漏洞（暂无编号）/quick_start.sh`
-- `tools/nuclei_kit/scripts/exp-hub/Linux/RedHat-5.4-EoP-CVE-2010-3847/cve-2010-3847.sh`
-- `tools/nuclei_kit/scripts/exp-hub/QiZhi/奇治堡垒机任意用户登录漏洞（暂无编号）/齐治堡垒机-任意用户登录-Vuln-Batch-Detect.py`
-- `tools/nuclei_kit/scripts/exp-hub/SonicWall/SonicWall SSL-VPN远程命令执行漏洞（暂无编号）/batch-detect.py`
-- `tools/nuclei_kit/scripts/exp-hub/Spring/Spring Cloud Gateway SpEL Remote Code Execution（CVE-2022-22947）/cve-2022-22947.py`
-- `tools/nuclei_kit/scripts/exp-hub/Struts2/Struts2 S2-061远程代码执行漏洞（CVE-2020-17530）/s2-061-batch-detect-exp.py`
-- `tools/nuclei_kit/scripts/exp-hub/Struts2/Struts2 S2-061远程代码执行漏洞（CVE-2020-17530）/s2-061-batch-detect.py`
-- `tools/nuclei_kit/scripts/exp-hub/Supervisord/Supervisord远程代码执行漏洞（CVE-2017-11610）/poc.py`
-- `tools/nuclei_kit/scripts/exp-hub/TianQing/360天擎SQL注入漏洞（暂无编号）/360天擎-SQL注入-Vuln-Batch-Detect.py`
-- `tools/nuclei_kit/scripts/exp-hub/TianQing/360天擎越权访问导致数据库信息泄露漏洞（暂无编号）/360天擎-越权访问导致数据库信息泄露-Vuln-Batch-Detect.py`
-- `tools/nuclei_kit/scripts/exp-hub/VMWare/VMware vCenter Server未授权文件上传导致RCE漏洞（CVE-2021-21972）/Sp4ce/CVE-2021-21972/CVE-2021-21972.py`
-- `tools/nuclei_kit/scripts/exp-hub/VMWare/VMware vCenter Server未授权文件上传导致RCE漏洞（CVE-2021-21972）/Sp4ce/start.sh`
-- `tools/nuclei_kit/scripts/exp-hub/VMWare/VMware vCenter Server未授权文件上传导致RCE漏洞（CVE-2021-21972）/horizon3ai/CVE-2021-21972/CVE-2021-21972.py`
-- `tools/nuclei_kit/scripts/exp-hub/VMWare/VMware vCenter Server未授权文件上传导致RCE漏洞（CVE-2021-21972）/horizon3ai/start-for-unix.sh`
-- `tools/nuclei_kit/scripts/exp-hub/VMWare/VMware vCenter Server未授权文件上传导致RCE漏洞（CVE-2021-21972）/vCenter任意文件上传-batch-detect.py`
-- `tools/nuclei_kit/scripts/exp-hub/WangKang/网康NS-NGFW前台RCE漏洞（暂无编号）/网康NS-NGFW-RCE-Batch-Detect.py`
-- `tools/nuclei_kit/scripts/exp-hub/YonYou/用友NC目录遍历漏洞（暂无编号）/用友NC-FileRead-Vuln-Batch-Detect.py`
-- `tools/nuclei_kit/scripts/exp-hub/YonYou/用友NC远程命令执行漏洞（CNVD-2021-30167）/YonYouNC-vuln-scan.py`
-- `tools/nuclei_kit/scripts/exp-hub/eYou-Mail/亿邮远程命令执行漏洞（CNVD-2021-26422）/EYouMailRCE-Batch-Detect.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/cve/CVE-2018-6389/CVE-2018-6389.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/cve/CVE-2019-11510/CVE-2019-11510.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/cve/CVE-2019-15107/CVE_2019_15107.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/cve/CVE-2019-16097/cve-2019-16097-batch-py2.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/cve/CVE-2019-16097/cve-2019-16097-batch-py3.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/cve/CVE-2019-8451/CVE-2019-8451.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/BlueKeep/bluekeep-CVE-2019-0708-python/rc4.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/BlueKeep/bluekeep-CVE-2019-0708-python/rdp.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/BlueKeep/bluekeep-CVE-2019-0708-python/rdp_crypto.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/BlueKeep/bluekeep-CVE-2019-0708-python/win7_32_poc.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/BlueKeep/bluekeep_poc.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/BlueKeep/bluekeep_weaponized_dos.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/BlueKeep/setup.sh`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/Struts2_045-Poc/Search_S2_045/anbaidulink.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/Struts2_045-Poc/Search_S2_045/getbaidulink.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/Struts2_045-Poc/Search_S2_045/s2_045_judge.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/Struts2_045-Poc/Search_S2_045/search_url.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/Struts2_045-Poc/s2-045.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/Struts2_045-Poc/s2_045_cmd.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/Struts2_045-Poc/s2_045_thread.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/WeblogicScanLot.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/CVE_2014_4210.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/CVE_2016_0638.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/CVE_2016_3510.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/CVE_2017_10271.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/CVE_2017_3248.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/CVE_2017_3506.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/CVE_2018_2628.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/CVE_2018_2893.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/CVE_2018_2894.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/CVE_2019_2725.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/CVE_2019_2729.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/Console.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/WeblogicScanLot/poc/__init__.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/discuz-ml-rce/dz-ml-rce.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/qinglong-auth-bypass2rce/poc_test.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/qinglong-auth-bypass2rce/run_tests.sh`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/redis-rogue-server/redis-rogue-server.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/tp5-getshell/tp5-getshell.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/zentao-getshell/exp.py`
-- `tools/nuclei_kit/scripts/ptp-vuln-pocs/exploit-tools/zentao-getshell/exp_py3.py`
-- `tools/nuclei_kit/select_templates.py`
 - `tools/protocol/calib.py`
 - `tools/protocol/protolib.py`
 - `tools/protocol/query.py`
@@ -585,6 +348,7 @@
 - `tools/regress_cases/spn_full.py`
 - `tools/rekick_errors.py`
 - `tools/run_report.py`
+- `tools/tsecbench_stub.py`
 - `tools/verify/chain_app.py`
 - `tools/verify/compare_ab.py`
 - `tools/verify/mockbench/server.py`

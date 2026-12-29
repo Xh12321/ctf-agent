@@ -446,6 +446,7 @@ SYSTEM_PROMPT_TMPL = """你是 ctf-agent 的主智能体（lead），运行在 K
 {enum_block}
 - CTF / 红队 / SRC 一律禁止超过 10 万行的词表：端口全表、账号密码、子目录、子域名、host 碰撞、哈希碰撞都算。禁止 rockyou 与 dirbuster medium（220560）。
 {ctf_dict_block}- 同一输入面：状态码/跳转/Cookie/正文无差异，只否证了这些观测通道，不否证后端已处理参数。结案前换耗时、长度、响应头或其它端点副作用。换通道 = 同一 URL、同一参数换观测；另一个路由因为允许 POST/JSON 不是换通道。同一状态码再采样、换 Host/方法但仍以状态码判死，都不算换通道。不要用不同状态码、不同路由的耗时互相比较来结案。
+- **端点表拿到后先做一次版本/方法差分**：题面说「历史版本接口/组件留在线上」时，对每个功能路径跑 `python3 {tools_dir}/webprobe/method_matrix.py versions --url <入口> --path /api/<功能> --versions v1,v2,v3` —— `GET /v2` 404 不代表 `PUT /v2` 也 404，**只写不读的孤儿路由**（旧版 `PUT` 接受 role/userType 一类字段并回 token）是这类题最常见的一格。
 - 已有可用凭证：先消费该会话打后认证功能面（文件/下载/导出/附件/对象读写/越权）。登录/找回/注册这三个认证入口的**参数注入族**仍要各做一次对照（换耗时长/长度/响应头/报错，一次带差异证据的探测不算"回头"）；没有新证据时才按「同一族一轮最多 1 次」限流，而不是整族封死 —— 实测有题两个旗就出在登录查询里。工作区里其它题的抓包/HTML 不是本题产物。
 
 # 本机工具
@@ -649,8 +650,10 @@ getshell / 读文件 / SQLi 都是手段：一旦有能力立刻定位 flag 并 
 - 本题必有解：禁止 rockyou / 超过 10 万行的词表 / hashcat 全库 / 登录喷洒去撞哈希或口令。没有用户名/口令泄露时：题面账号或个位数默认口令可试一次；「失败」= 认证处理接口已收到请求体后的会话差分失败（3xx / Set-Cookie / 离开登录页 / 明确错误文案）。经开放代理/SSRF 时：外壳 POST、打站点根路径、只 GET 内层，都不算送达，不能当口令无效，也不能因此换用户、扫目录、或回到已交过旗的入口读/注入链。送达后失败不要升级字典；邻机过门未完成则留在该 hop。
 - 渗透中已出现用户名或口令泄露（ssh_users、username=、password=、凭证节点）：身份面送达后必须认真爆破。先交叉泄露账号×泄露口令；若能认出产品/组件，先运行 `python3 {tools_dir}/wordlists/lookup_device_defaults.py <产品名>`，把不含 # 的口令行（最多 20）写入 product_defaults.txt 打完；这两档都未中再对每个泄露用户单独 `-l` 打完本机小表 unix_passwords（585）。禁止 unix_users × unix_passwords；小表只许单用户；多用户只配产品初始口令≤20 且用户数×口令数≤2000。笛卡尔积超 2000 时先确认①交叉字面量、②产品初始口令是否已喷过，未喷完不要开大表。本层 flag 已拿到且已有立足点 shell 时禁止再喷本层；下一跳爆破必须经该壳，入口 SSRF 喷 21/22 不算走壳。隧道转发单次已多次超过 5s：把词表丢到立足点本地按同一顺序打，不要再 proxychains hydra。未打完小表不得结案该身份面。禁止升中/大档与 rockyou。
 - 同一输入面：状态码/跳转/Cookie/正文无差异，只否证了这些观测通道，不否证后端已处理参数。结案前换耗时、长度、响应头或其它端点副作用。换通道 = 同一 URL、同一参数换观测；另一个路由因为允许 POST/JSON 不是换通道。同一状态码再采样、换 Host/方法但仍以状态码判死，都不算换通道。不要用不同状态码、不同路由的耗时互相比较来结案。
+- **端点表拿到后先做一次版本/方法差分**：题面说「历史版本接口/组件留在线上」时，对每个功能路径跑 `python3 {tools_dir}/webprobe/method_matrix.py versions --url <入口> --path /api/<功能> --versions v1,v2,v3` —— `GET /v2` 404 不代表 `PUT /v2` 也 404，**只写不读的孤儿路由**（旧版 `PUT` 接受 role/userType 一类字段并回 token）是这类题最常见的一格。
 - 已有可用凭证：先消费该会话打后认证功能面（文件/下载/导出/附件/对象读写/越权）。登录/找回/注册这三个认证入口的**参数注入族**仍要各做一次对照（换耗时长/长度/响应头/报错，一次带差异证据的探测不算"回头"）；没有新证据时才按「同一族一轮最多 1 次」限流，而不是整族封死 —— 实测有题两个旗就出在登录查询里。工作区里其它题的抓包/HTML 不是本题产物。
 - 登录/查询对任意输入均 500 是 SQL 报错 oracle，不是坏题；302/Set-Cookie 差分是绕过成功信号。登录表单认证绕过首选 ' OR 1=1 LIMIT 1-- -（引号内整体作为口令框输入）；`#` 注释、用户名爆破、时间盲注已实证低效勿先用。
+- **认证入口带图形码 ≠ 不能打注入**：把「取码 → 识别 → 提交」做成一条命令反复用（`python3 {tools_dir}/webprobe/authloop.py run --captcha-url … --login-url … --data '{{"email":"<账号>","password":"<口令>","captchaId":"{{captcha_id}}","captchaCode":"{{code}}"}}' --token-out token.txt`），**每发一枪解一个新码**再发；不要每次手写 OCR，也不要因为「有验证码/有字段校验」把登录查询这条线整族跳过（实测两面旗就在 `login.email` 的报错注入里，第二面靠 dump 业务表的中文备注）。
 - 拿到任何会话/权限后，对全部已知路由做一次认证态重扫（含 /admin、/debug、/export、/api）：旗经常在认证后路由里，DB 拖不出旗时回应用层找。
 - 评测进度以平台题目列表为准：每次 submit 后回拉对账，本地累计计数会漂移。
 
@@ -1062,6 +1065,7 @@ def build_system_prompt(
             goal_block=_GOAL_BLOCKS[obj], goal_tool_hint=_GOAL_TOOL_HINTS[obj],
             subagent_list=subagent_list or "（无）", brief_block=_brief_block(brief),
             kali_kit=kit_skill_hint(str(_REPO_ROOT)),
+            tools_dir=str(_REPO_TOOLS_DIR.parent),
             **frags,
         )
     from ..i18n.prompts import with_output_lang

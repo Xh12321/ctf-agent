@@ -146,6 +146,16 @@ ROUTES: tuple[tuple[str, str, str, str], ...] = (
      "python3 {T}/tools/webprobe/method_matrix.py probe --url {U}",
      "9 方法 × 覆盖头，只有 2xx + 正文差异才算绕过"),
 
+    ("题面提到“历史版本接口/组件留在线上”，或同一功能有 v1/v2 痕迹；某版本 GET 404",
+     "tools/webprobe/method_matrix.py",
+     "python3 {T}/tools/webprobe/method_matrix.py versions --url {U} --path {OK} --versions v1,v2,v3",
+     "版本 × 方法分别差分：GET 404 不代表 PUT 404，只写不读的孤儿路由最可疑"),
+
+    ("登录/找回/注册前面有图形验证码（一次性、错一次换图）",
+     "tools/webprobe/authloop.py",
+     "python3 {T}/tools/webprobe/authloop.py run --captcha-url {U} --login-url {U} --data '{JSON}'",
+     "取码→识别→提交→按“验证码错误”重来，成功落 token；每打一枪重跑一次"),
+
     ("登录表单可用；或怀疑认证逻辑缺失/忽略密码",
      "tools/brute/login_bypass.py",
      "python3 {T}/tools/brute/login_bypass.py --url {U} --user admin",
