@@ -225,6 +225,23 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 200 \
 （这一行在 `data/ctfagent.db` 的 `events` 里，`type=log`），第 4 个 404 静默；
 正文进了模型输入（`mock_calls.jsonl` 可搜「令牌已通」）。
 
+第九个（2026-12-24 新加的）：`scenarios/session_hints.json` 验**交互式会话这条通道**也挂提示 ——
+webshell、`ssh`/`nc` 的 shell 多半走 `interactive_session`，之前三条引擎提示只挂在
+`run_cmd`/`http_request` 上，换个通道就整条失效：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 200 \
+    --script tools/local_range/scenarios/session_hints.json
+```
+
+剧本：`start sh`（`sweep=false`，否则自动侦察里的 `ip/ss` 会提前满足"看过视角"）→
+`send printf 'SHELL_OK\nuid=33(www-data)'` → 同类回显再来一次（应静默）→ 会话里补一发
+`cat /etc/hosts`（看过之后不再提示）→ `close`。
+读数（实测）：`events` 里出 `🛈 回合中提示（interactive_session）：foothold-view（合计 272 字）`，
+正文进了模型输入（`mock_calls.jsonl` 可搜「立足点视角」）。
+注意：这条剧本里 lead 的动手预算常常先被挡（`lead 动手预算用完（挡下 interactive_session）`），
+提示仍会在工人会话里出现 —— 找的时候按 key 找，别按会话找。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
@@ -237,7 +254,7 @@ python3 -m backend.ctfagent.bench_report --db /tmp/ctfagent-e2e-<ts>/data/ctfage
 `🛈 本回合提示：tail-resume（合计 150 字）`（回合开头）与
 `🛈 回合中提示（run_cmd）：deadline-clamp（合计 73 字）`（工具返回后）。
 **没触发过的**：`captcha-hint` / `small-set` —— 本地靶场不出图形码、也没做"小集合没扫完就否证"，
-这两条只有单测与接线锚定在守。（`oob-first` 与 `foothold-view` 不在此列：上面第四/五/六/七/八个剧本就是它们的本地触发。）
+这两条只有单测与接线锚定在守。（`oob-first` 与 `foothold-view` 不在此列：上面第四/五/六/七/八/九个剧本就是它们的本地触发。）
 
 > 计数键是 `(project_id, run_id)`，而一个 run 里有很多回合：所以"每回合 1 次"必须靠
 > `engine/loop.py` 回合开头的 `reset_timebox_turn` 兑现。2026-12-31 第一次跑这个剧本时

@@ -493,4 +493,24 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
     正文进了模型输入。
     **没验证的**：真实靶场上它会不会真的去读清单 —— 下一轮看"令牌通了之后的首发是不是 `/openapi.json`
     这类清单路径"。**没做的一半**：`interactive_session` 那条路没接线；也不判断"清单里哪条路径值得先打"。
+20. **交互式会话也挂同一批提示（2026-12-24 接线 + 本地已触发）**：`agents/tools.py`。
+    `foothold-view` / `oob-first` / `token-enum` 原来只挂在 `run_cmd` 与 `http_request` 上 ——
+    **webshell、`ssh`/`nc` 拿到的 shell、会话里跑的 `curl` 全漏**：同一个动作换个通道，整条机制失效。
+    媒体内容平台那道题正是"webshell 走 `?cmd=`"，这轮之前它连 `foothold-view` 都碰不到。
+    做法：把 `interactive_session` 的实现体拆成 `_interactive_session_impl`（保留 `@tool` 属性），
+    外面套一层包装器**复用同一份 description/schema**，返回前调 `_session_engine_notes`：
+    `_status_from_session_output()` 从返回文本里抠**最后一个** HTTP 状态码（`nc` / `curl -i` 在会话里跑很常见），
+    再把（会话命令 + 这发 `data`, 输出文本, 状态码）喂给三条判据，命中就 `_tool_hint` 追加到返回文本后面。
+    只读返回文本、不碰会话状态；任何异常都吞掉（提示永远不能把工具弄挂）。
+    `test_session_engine_hints` 6 条（状态码取最后一个 / 会话里 webshell 回显 / 会话里 403 连击 /
+    会话里令牌+404 / 包装器 schema 不变 / 端到端 read 的回显后面真挂上提示）；
+    三个引擎测试的接线锚定从"两条路径"改成"三条路径"（认提示调用点，不数 import）。
+    **本地真触发**：`scenarios/session_hints.json` —— `start sh`（`sweep=false`）→
+    `send printf 'SHELL_OK\nuid=33(www-data)'` → `events` 出
+    `🛈 回合中提示（interactive_session）：foothold-view（合计 272 字）`，正文进了模型输入；
+    同类回显再来一次静默。
+    **没做的一半**：别的工具**内部**发的请求仍不经过这三条判据（`payload_probe` / `sweep_host` /
+    `sensitive_api_probe` 各自跑自己的 HTTP），要接得先把它们的返回文本统一挂到 `_session_engine_notes` 那套上。
+    **没验证的**：真实靶场上这道补充是否会改变行为（看下一轮 `🛈 回合中提示（interactive_session）` 出现后
+    后续动作有没有变）。
 
