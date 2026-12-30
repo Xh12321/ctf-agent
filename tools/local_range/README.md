@@ -275,6 +275,22 @@ python3 tools/local_range/e2e_demo.py --keep --no-start-all --timeout 90   # 约
 本地只有一道题，所以只看得到"这一行真的打了"；三档分布和"0 旗数随遍次下降"得靠真跑。
 **这条量尺不改任何排序**（`schedule_fill_ids` 原样），别把它的出现读成"已经会重排"。
 
+第十二个（2026-12-24 新加的，用现成剧本）：`scenarios/zero_action_spin.json` 顺带验**收工读数下限** ——
+`engine/pass_floor.py` 在一遍收尾时，若预算只用掉 <25% 且不是外部原因停的，打一行
+`🛈 本遍收工读数：预算只用了 N%（原因 …）`（同一遍只一条）。这个"只说话不动手"的剧本正好会走到
+零工具回合停（`zero_action_stop`），是最便宜的触发路径：
+
+```bash
+CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 python3 tools/local_range/e2e_demo.py --keep --timeout 90 \
+    --script tools/local_range/scenarios/zero_action_spin.json
+```
+
+读数（实测）：`events`（`type=log`）里一行
+`🛈 本遍收工读数：预算只用了 0%（原因 zero_action_stop，只说话不动手停的）—— 这一遍不是被预算砍的，是提前收的。下一遍要换的是**进入方式**（换入口 / 换视角 / 换维度）…`；
+同一个项目后面又停了好几遍，但**只有这一行**（去重按"项目+遍"；第一版按文本去重时刷了 14 行 ——
+因为 `pct` 每一遍都在涨）。`zero_action_spin` 的自检会 ❌，这是预期（那个剧本本来就该被判停）。
+**这条只读数、不拦**：预算剩 90% 就收工不会被它挡住，那是另一件事。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
