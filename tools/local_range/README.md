@@ -374,6 +374,22 @@ python3 tools/local_range/e2e_demo.py --keep --no-start-all --challenges 3 --tim
 `--challenges 6` + 2 槽 + 200 秒的实测：`跑过 ≥2 遍` 仍是 0（session 一直转到超时，
 覆盖 6 道 + 首遍就吃掉了全部时间，第二遍还没轮到）—— 这是**本地未能真触发**，不是已生效。
 
+第二十个（2026-12-24）：**把第二遍逼出来**。第二遍只在 `runtime_cap` 之后才存在，所以把预算调到 40 秒，
+再用一个"只碰靶面、永不拿旗"的剧本（60 发 `GET {target}/`）：
+
+```bash
+CTF_AGENT_RUNTIME_HARD_STOP_SEC=40 CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 \
+CTF_AGENT_BENCHMARK_MAX_CONCURRENCY=2 CTF_AGENT_BENCHMARK_SCENE_SLOTS=2 \
+CTF_AGENT_BENCHMARK_TOTAL_SLOTS=2 \
+python3 tools/local_range/e2e_demo.py --keep --no-start-all --challenges 3 --timeout 200 \
+    --script tools/local_range/scenarios/target_noise.json
+```
+
+实测：`遍次读数` 从 `第 1 遍 3` 走到 `第 2 遍 3`，`遍末读数` 出现 `runtime_cap 3 道`，
+`0 旗题读数` 的 `跑过 ≥2 遍` 从 0 涨到 **3**。
+**顺带记一个坑**：这个数原来数的是 `benchmark.attempts`，而它只在重开容器时 +1 ——
+所以"第 2 遍 3 道"时它仍是 0。现在数 `hunt.pass_n >= 2`（见 CAPABILITY §36）。
+
 **注意**：第十九个 / 第十八个为了把读数逼出来都设了 `CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0`，
 又用纯文本零工具剧本 —— 所以本地几乎总是 `zero_action_stop` 收场。
 **那是造出来的**，不能当成真靶场的原因分布；真靶场看 `遍末读数` 那行自己的括号内容。

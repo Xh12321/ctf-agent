@@ -263,12 +263,27 @@ def test_reserve_wiring_anchor_in_benchmark():
 
 def test_rework_stats_counts_rerun_and_turned():
     rows = [
-        {"id": "a", "flags": 0, "attempts": 1, "turn": 0},          # 起跑但没回合
-        {"id": "b", "flags": 0, "attempts": 2, "turn": 5},          # 回来了
-        {"id": "c", "flags": 1, "attempts": 3, "turn": 9},          # 有旗，不算
+        {"id": "a", "flags": 0, "attempts": 1, "turn": 0},                          # 起跑但没回合
+        {"id": "b", "flags": 0, "attempts": 1, "pass_n": 2, "turn": 5},             # 进了第二遍
+        {"id": "c", "flags": 1, "attempts": 3, "pass_n": 3, "turn": 9},             # 有旗，不算
     ]
     st = pr.rework_stats(rows)
     assert st["zero"] == 2 and st["rerun"] == 1 and st["turned"] == 1
+
+
+def test_rerun_uses_pass_n_not_attempts():
+    """"跑过几遍"只能看 pass_n：attempts 只在重开容器/首启/让槽时 +1。
+
+    本地实测：三道题已经 `第 2 遍 3`，attempts 仍然全是 1。
+    """
+    still_first_pass = pr.rework_stats([{"id": "a", "flags": 0, "attempts": 2,
+                                        "pass_n": 1, "turn": 3}])
+    assert still_first_pass["rerun"] == 0        # 重开过容器 ≠ 跑过第二遍
+    second_pass = pr.rework_stats([{"id": "a", "flags": 0, "attempts": 1,
+                                   "pass_n": 2, "turn": 3}])
+    assert second_pass["rerun"] == 1             # 真进了第二遍
+    legacy = pr.rework_stats([{"id": "a", "flags": 0, "attempts": 2, "turn": 3}])
+    assert legacy["rerun"] == 1                  # 旧项目没有 pass_n：用 attempts 兜底
 
 
 def test_rework_stats_starved_uses_reserve_judgement():

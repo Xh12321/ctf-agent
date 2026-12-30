@@ -312,7 +312,11 @@ def rework_stats(rows) -> dict:
     所以真正要盯的不是"候选几道"，而是这三个数：
 
     - `zero`：0 旗的题有几道；
-    - `rerun`：0 旗且**跑过 ≥2 遍**的有几道 —— 这就是"回没回来"，跟 P0-1 的修法一一对应；
+    - `rerun`：0 旗且**已经进过第二遍**（`pass_n >= 2`）的有几道 —— 这就是"回没回来"。
+      **2026-12-24 订正**：这里原来数的是 `benchmark.attempts >= 2`，那是错的 ——
+      `bump_attempt()` 只在**重开容器/首次拉起/让槽**时 +1，跑第二遍**不会**动它
+      （`loop.py:3398` 只在 `hard_restart` 时 bump）。本地实测：三道题已经 `第 2 遍 3`，
+      `attempts` 仍然全是 1。所以"跑过几遍"只能看 `hunt.pass_n`；
     - `turned`：0 旗且**本遍拿到回合**（`hunt.turn > 0`）的有几道 —— 起跑了不代表真跑过；
     - `starved`：0 旗、跑过、预算用 <30% 的有几道（与 `reserve_ids` 同一判据）。
     """
@@ -330,9 +334,12 @@ def rework_stats(rows) -> dict:
         try:
             attempts = int(row.get("attempts") or 0)
             turn = int(row.get("turn") or 0)
+            pass_n = max(1, int(row.get("pass_n") or 1))
         except (TypeError, ValueError):
-            attempts, turn = 0, 0
-        if attempts >= 2:
+            attempts, turn, pass_n = 0, 0, 1
+        if ("pass_n" in row and pass_n >= 2) or ("pass_n" not in row and attempts >= 2):
+            # `pass_n` 在场就是权威（真跑过第二遍）；只有旧项目没这个字段时，
+            # 才退回 `attempts>=2` 兜底（那表示重开过容器，至少被重新拉起过）。
             rerun += 1
         if turn > 0:
             turned += 1

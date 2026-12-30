@@ -3304,6 +3304,8 @@ async def autopilot_tick(parent_id: str) -> dict:
                 "id": s["id"],
                 "flags": int(progress.get(s["id"], 0) or 0),
                 "attempts": coverage_attempt_count(_cfg(s)),
+                # "跑过几遍"看 hunt.pass_n（attempts 只在重开容器时 +1，不等于遍数）
+                "pass_n": int((_pass_info(s).get("hunt") or {}).get("pass_n") or 1),
                 "turn": (((_cfg(s) or {}).get("hunt") or {}).get("turn")
                          if isinstance((_cfg(s) or {}).get("hunt"), dict) else 0),
                 "elapsed_sec": _pass_used_sec(s),

@@ -1,0 +1,418 @@
+[
+{
+"note": "只碰靶面、不拿旗：让这一遍一直跑到预算上限（runtime_cap），把第二遍逼出来"
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/"
+}
+}
+]
