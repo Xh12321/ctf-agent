@@ -5355,6 +5355,16 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 _tail_note = ""
             if _tail_note:
                 instruction = f"{_tail_note}\n\n{instruction}"
+            # 入口集合漂移（2026-12-30 接线）：平台把入口搬到别的 IP/端口时，
+            # `host_identity` 抓不到（键是 host:port，换 IP 就是新键）。这里只看集合变化。
+            try:
+                _drift_note = _entry_drift_note(
+                    project, str(getattr(agent, "workspace_dir", "") or "")
+                )
+            except Exception:
+                _drift_note = ""
+            if _drift_note:
+                instruction = f"{_drift_note}\n\n{instruction}"
 
             await emit(project_id, "status", {"status": "running", "turn": turn}, run_id=rid)
             yield_to_advisor = False
@@ -7519,6 +7529,20 @@ async def _restore_flag_progress(agent, project_id: str) -> int:
         return n
     except Exception:
         return 0
+
+
+def _entry_drift_note(project: dict | None, workspace_dir: str) -> str:
+    """入口集合变化时给一行话：新地址、旧地址作废、旧结论按 stale 处理。"""
+    if not workspace_dir:
+        return ""
+    try:
+        from ..entry_fingerprint import project_entry_addrs
+        from . import entry_drift
+
+        addrs = project_entry_addrs(project)
+        return entry_drift.note(workspace_dir, addrs)
+    except Exception:
+        return ""
 
 
 async def _tail_resume_note(project_id: str, *, min_age: float = 20.0) -> str:
