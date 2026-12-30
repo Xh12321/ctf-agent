@@ -3269,6 +3269,32 @@ async def autopilot_tick(parent_id: str) -> dict:
                                        {"level": "info", "message": _ps})
         except Exception:
             pass
+        # 遍末读数（2026-12-24）：0 旗的题这一遍**怎么结束**的 —— 是跑满预算（runtime_cap），
+        # 还是被更早的判据收掉。只有前者会把题推进第二遍，所以"runtime_cap 0 道"就是
+        # "第二遍永远不会出现"的现场证据，配上"本遍用时只有个位数百分比"就更清楚。
+        try:
+            from .engine.pass_replan import pass_end_line as _pass_end_line
+
+            _pe_rows = []
+            for s in scope:
+                _hunt = (_cfg(s) or {}).get("hunt")
+                _hunt = _hunt if isinstance(_hunt, dict) else {}
+                _pe_rows.append({
+                    "id": s["id"],
+                    "flags": int(progress.get(s["id"], 0) or 0),
+                    "reason": str(_cfg(s).get("completion_reason") or ""),
+                    "elapsed_sec": _pass_used_sec(s),
+                    "budget_sec": _budget_sec,
+                    "turn": int(_hunt.get("turn") or 0),
+                })
+            _pe = _pass_end_line(_pe_rows)
+            if _pe and _replan_note((parent or {}).get("id") or "", _pe):
+                from .events import emit as _emit_pass_end
+
+                await _emit_pass_end((parent or {}).get("id") or "", "log",
+                                     {"level": "info", "message": _pe})
+        except Exception:
+            pass
         # 0 旗题"回没回来"的读数（2026-12-24）：一条独立的"一遍一读"，只在数字变化时打。
         # 它跟 `本遍候选` 用同一个 note 空间但不同 key（前缀不同），所以不会互相顶掉。
         try:

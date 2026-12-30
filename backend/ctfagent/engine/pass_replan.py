@@ -34,7 +34,7 @@ import threading
 LOW_RATIO = 0.3
 
 _LOCK = threading.Lock()
-_SEEN: dict[str, str] = {}
+_SEEN: dict[str, list] = {}
 
 
 def reset() -> None:
@@ -192,6 +192,70 @@ def reserve_ids(rows, *, limit: int = 1) -> list:
     return [pid for _, _, pid in picked[:cap]]
 
 
+def pass_end_stats(rows) -> dict:
+    """遍末读数（纯函数）：0 旗的题这一遍是**怎么结束**的。
+
+    上一格确认了"第二遍只在上一遍预算被判耗尽（`runtime_cap`）后才存在"。那么真靶场上
+    要盯的第一件事就是：**一遍到底是怎么结束的** —— 是跑满了预算，还是被更早的判据收掉：
+
+    - `runtime_cap`：预算耗尽（这是唯一会把题推进第二遍的原因）；
+    - `turn_cap` / `graph_idle` / `empty_rounds` / `zero_action_stop` 等：更早的收尾判据；
+    - 空/缺失：还在跑（这遍还没收场）。
+
+    另外带上本遍已用时间占预算的比例（最长的那道），因为"预算用了 3% 就被收掉"
+    和"预算用了 98% 才收掉"是两种完全不同的病。
+    """
+    zero = 0
+    running = 0
+    by_reason: dict[str, int] = {}
+    runtime_cap = 0
+    max_pct = None
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            flags = int(row.get("flags") or 0)
+        except (TypeError, ValueError):
+            continue
+        if flags > 0:
+            continue
+        zero += 1
+        reason = str(row.get("reason") or "").strip()
+        if not reason:
+            running += 1
+        else:
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+            if reason == "runtime_cap":
+                runtime_cap += 1
+        used = _num(row.get("elapsed_sec"))
+        budget = _num(row.get("budget_sec")) or 0.0
+        if used is not None and budget > 0:
+            pct = 100.0 * used / budget
+            max_pct = pct if max_pct is None else max(max_pct, pct)
+    return {"zero": zero, "running": running, "ended": zero - running,
+            "by_reason": by_reason, "runtime_cap": runtime_cap, "max_pct": max_pct}
+
+
+def pass_end_line(rows) -> str:
+    """一行读数；没有 0 旗题就不打。"""
+    st = pass_end_stats(rows)
+    if not st["zero"]:
+        return ""
+    if st["ended"]:
+        parts = "、".join(f"{k} {v}" for k, v in sorted(st["by_reason"].items(),
+                                                        key=lambda kv: (-kv[1], kv[0])))
+        ended = f"已收场 {st['ended']}（{parts}）"
+    else:
+        ended = "已收场 0"
+    tail = f"；runtime_cap {st['runtime_cap']} 道"
+    if st["max_pct"] is not None:
+        # 分档显示：精确到 1% 会让这行每拍都变、每拍都重打（本地实测 22 行、全是 1% 的差），
+        # 而这里要看的是"预算用了几个百分点就被收掉"，25% 一档足够，也才去得掉重。
+        bucket = int(min(100.0, max(0.0, st["max_pct"])) // 25) * 25
+        tail += f"；本遍用时最长 ~{bucket}%"
+    return f"🛈 遍末读数：0 旗 {st['zero']} 道（进行中 {st['running']}、{ended}）{tail}"
+
+
 def pass_state_stats(rows) -> dict:
     """遍次读数（纯函数）：0 旗的题到底停在**第几遍**、有没有被挡住。
 
@@ -308,14 +372,27 @@ def pass_line(cand_rows, ex_rows, *, budget_sec=0, any_fresh: bool = False,
     return (head or "🛈 本遍候选：0 道") + tail
 
 
+NOTE_MEMORY = 6   # 记住最近几条；只记 1 条时"两行来回跳"会每拍重打（本地实测 34 行）
+
+
 def note(project_id, line: str) -> bool:
-    """这行值不值得打：和上一条一样就返回 False（去重按项目）。"""
+    """这行值不值得打：最近 `NOTE_MEMORY` 条里出现过就返回 False（去重按项目）。
+
+    原本只跟"上一条"比。本地实测撞上了它的天花板：`遍末读数` 会在
+    `进行中 1/已收场 3` 与 `进行中 0/已收场 4` 之间来回跳，等于每拍都"和上一条不同"，
+    90 秒刷了 34 行、全是这两句。改成记住最近几条之后，这种来回跳只打各一次。
+    """
     pid = str(project_id or "")
     text = str(line or "")
     if not pid or not text:
         return False
     with _LOCK:
-        if _SEEN.get(pid) == text:
+        recent = _SEEN.get(pid)
+        if not isinstance(recent, list):
+            recent = []
+        if text in recent:
             return False
-        _SEEN[pid] = text
+        recent.append(text)
+        del recent[:-NOTE_MEMORY]
+        _SEEN[pid] = recent
     return True

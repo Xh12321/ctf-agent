@@ -79,6 +79,20 @@ def test_note_dedupes_identical_lines():
     assert pr.note("p1", "") is False
 
 
+def test_note_remembers_recent_lines_so_ping_pong_is_quiet():
+    """本地实测：`遍末读数` 在两句之间来回跳，只记上一条时 90 秒刷了 34 行。"""
+    pr.reset()
+    assert pr.note("p", "A") is True
+    assert pr.note("p", "B") is True
+    assert pr.note("p", "A") is False          # 来回跳不再重打
+    assert pr.note("p", "B") is False
+    assert pr.note("p", "C") is True
+    # 记忆有限：够久之前的行可以再打
+    for i in range(pr.NOTE_MEMORY):
+        pr.note("p", f"filler-{i}")
+    assert pr.note("p", "A") is True
+
+
 def test_wired_into_the_fill_loop():
     src = (REPO / "backend/ctfagent/benchmark.py").read_text(encoding="utf-8")
     assert "from .engine.pass_replan import pass_line" in src
@@ -376,3 +390,50 @@ def test_pass_state_wiring_anchor():
     src = (pathlib.Path(__file__).resolve().parents[1] / "benchmark.py").read_text(encoding="utf-8")
     assert "from .engine.pass_replan import pass_state_line as _pass_state_line" in src
     assert '"pass_n": int((_pi.get("hunt") or {}).get("pass_n") or 1),' in src
+
+
+# ---- 遍末读数（2026-12-24）：这一遍怎么结束的 ----
+
+def test_pass_end_counts_reasons_and_running():
+    rows = [
+        {"id": "a", "flags": 0, "reason": "zero_action_stop"},
+        {"id": "b", "flags": 0, "reason": "zero_action_stop"},
+        {"id": "c", "flags": 0, "reason": "graph_idle"},
+        {"id": "d", "flags": 0, "reason": ""},
+        {"id": "e", "flags": 1, "reason": "runtime_cap"},
+    ]
+    st = pr.pass_end_stats(rows)
+    assert st["zero"] == 4 and st["running"] == 1 and st["ended"] == 3
+    assert st["by_reason"] == {"zero_action_stop": 2, "graph_idle": 1}
+    assert st["runtime_cap"] == 0            # 有旗的题不算进 0 旗那批
+    line = pr.pass_end_line(rows)
+    assert "进行中 1" in line and "zero_action_stop 2" in line and "runtime_cap 0 道" in line
+
+
+def test_pass_end_reports_worst_budget_use():
+    rows = [
+        {"id": "a", "flags": 0, "reason": "runtime_cap", "elapsed_sec": 60, "budget_sec": 3600},
+        {"id": "b", "flags": 0, "reason": "graph_idle", "elapsed_sec": 1200, "budget_sec": 3600},
+    ]
+    st = pr.pass_end_stats(rows)
+    assert st["runtime_cap"] == 1
+    assert round(st["max_pct"]) == 33
+    assert "runtime_cap 1 道" in pr.pass_end_line(rows)
+    assert "本遍用时最长 ~25%" in pr.pass_end_line(rows)   # 分档显示，避免每拍重打
+
+
+def test_pass_end_without_budget_omits_pct():
+    line = pr.pass_end_line([{"id": "a", "flags": 0, "reason": "turn_cap"}])
+    assert "本遍用时最长" not in line and "turn_cap 1" in line
+
+
+def test_pass_end_silent_without_zero_flag():
+    assert pr.pass_end_line([{"id": "x", "flags": 3, "reason": "runtime_cap"}]) == ""
+
+
+def test_pass_end_wiring_anchor():
+    import pathlib
+
+    src = (pathlib.Path(__file__).resolve().parents[1] / "benchmark.py").read_text(encoding="utf-8")
+    assert "from .engine.pass_replan import pass_end_line as _pass_end_line" in src
+    assert '"reason": str(_cfg(s).get("completion_reason") or ""),' in src
