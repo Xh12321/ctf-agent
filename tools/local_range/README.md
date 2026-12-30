@@ -183,6 +183,21 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 200 \
 第 20 次会再提示一次（`合计 311 字`，比第 6 次多一个字：`20` 比 `6` 长）。
 判据是"这一轮起过监听就不再提"，所以剧本里不跑 `listen.py` 时它会一直留在阈值上。
 
+第六个（2026-12-24 新接的）：`scenarios/foothold_view.json` 验**立足点内网视角** ——
+拿到远端执行权（输出里 `uid=N(<web服务账号>)`，或这一发是经 `?cmd=` 打出去的）之后，
+如果这个项目里还没有任何一条 `ip/ss/netstat/hosts/arp` 视角命令，工具输出后面要追加一段
+「⏱ 立足点视角…」，日志/事件里是 `🛈 回合中提示（run_cmd）：foothold-view（合计 272 字）`：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 200 \
+    --script tools/local_range/scenarios/foothold_view.json
+```
+
+剧本四步各有分工：第 1 步本机 `id`（演示环境是 `uid=1001(user)`）**必须静默** —— 这是防误报的那一半；
+第 2 步用 `printf` 造一段与一句话木马回显同形的 `SHELL_OK` + `uid=33(www-data)`（**合成标记**，
+本机不会真的以 www-data 跑），触发提示；第 3 步同类回显应当静默（每项目一次）；
+第 4 步补一发视角命令，看过之后不再提示。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
@@ -195,7 +210,7 @@ python3 -m backend.ctfagent.bench_report --db /tmp/ctfagent-e2e-<ts>/data/ctfage
 `🛈 本回合提示：tail-resume（合计 150 字）`（回合开头）与
 `🛈 回合中提示（run_cmd）：deadline-clamp（合计 73 字）`（工具返回后）。
 **没触发过的**：`captcha-hint` / `small-set` —— 本地靶场不出图形码、也没做"小集合没扫完就否证"，
-这两条只有单测与接线锚定在守。（`oob-first` 不在此列：上面第四/第五个剧本就是它的本地触发。）
+这两条只有单测与接线锚定在守。（`oob-first` 与 `foothold-view` 不在此列：上面第四/五/六个剧本就是它们的本地触发。）
 
 > 计数键是 `(project_id, run_id)`，而一个 run 里有很多回合：所以"每回合 1 次"必须靠
 > `engine/loop.py` 回合开头的 `reset_timebox_turn` 兑现。2026-12-31 第一次跑这个剧本时

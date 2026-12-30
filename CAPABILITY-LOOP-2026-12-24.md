@@ -438,4 +438,29 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
     出 `🛈 回合中提示（http_request）：oob-first`，且提示正文进了模型输入（`mock_calls.jsonl` 里可搜到），
     第 20 次再提示一次（311 字）。
     **没验证的**：真实靶场上"提示之后模型会不会真去开监听"——这要下一轮真跑看 `listen.py` 调用次数是否 > 0。
+18. **立足点内网视角（2026-12-24 接线 + 本地已触发）**：`engine/foothold_view.py`。依据是 T-Vuls 那轮
+    **媒体内容平台综合渗透**（2 旗只拿 1 面）：10 分钟内走完入口指纹 → `/baixiu/` 后台 →
+    头像接口报错/UNION 注入 → users 表明文口令 → 后台登录 200 → `media.php` 大小写绕过上传 Webshell
+    （`?cmd=` 可用）；4.3 分钟那次 UNION 还顺手把 DB 用户串读到（库不在本机，在 `192.168.x` 内网 ——
+    正是第二旗要的"内网服务"）。然后这道题**再没拿到回合**：抓到的 50/124 步里 `ip a`/`ip route` = **0**、
+    `ss -lntp` = **0**、对那个内网地址的请求 = **0**（出现 4 次全是推断，一次都没变成动作）。
+    相邻的 `engine/intranet_reach.py` 是**闸**（没有 SSRF/shell/隧道就不许从本机直连内网），
+    接不住反方向这件事：**有了立足点却不用它看内网**。
+    判据（纯函数）：输出里出现 `uid=N(<web服务账号>)`（`www-data`/`apache`/`nginx`/`nobody`… 一类），
+    **或**这一发本身是经 URL / `?cmd=` / `system()` 打出去的 → 算拿到远端执行权；
+    再看整个项目有没有出现过视角命令（`ip a|addr|route|neigh`、`ss/netstat` 带 `l`、`/etc/hosts`、
+    `arp -a`、`ifconfig`、`route -n`）。拿到执行权且全项目没看过视角 → 提示一次（每项目一次，进程内记忆）。
+    只提示，不拦、不改请求、不改返回内容。
+    **防误报是这里最难的一半**：第一版判据是"uid≠0"，本地演示立刻打回来了 —— 演示环境里 agent 自己是
+    `uid=1001(user)`，一发普通的 `id; id -u` 就把提示点着了。改成"账号名属于 Web/中间件服务账号，
+    或这一发是远程调用"之后，本机 `id`（`uid=1001(user)` / 容器里的 `uid=0(root)`）两条都不占。
+    `test_foothold_view` 11 条（远端 uid / 本机 id 不误报 / 远程 root 经 URL 也算 / 先看过视角则静默 /
+    每项目一次 / 视角命令各式 / 接线锚定 run_cmd+http_request 两处）。
+    **本地真触发**：`scenarios/foothold_view.json` —— 第 1 步本机 `id` 静默，第 2 步合成
+    `SHELL_OK` + `uid=33(www-data)` 打出 `foothold-view（合计 272 字）`，第 3 步同类回显静默，
+    第 4 步补视角命令；`mock_calls.jsonl` 里确认提示正文进了**模型输入**（tool 消息里带
+    「这一发已经拿到远端执行权（uid=33），但这一轮还没在任何立足点上做过一次内网视角」）。
+    **没验证的**：真实靶场上它会不会真的改动作（要下一轮看"拿到壳之后 N 分钟内有没有 ip/ss 类命令"）。
+    另外**没做的一半**：`interactive_session`（nc/ssh 类长连接）这条路径没接线 —— 只有 `run_cmd` 与
+    `http_request` 两处挂了；webshell 走 `interactive_session` 的话现在还看不到。
 
