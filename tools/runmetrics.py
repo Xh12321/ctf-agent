@@ -336,6 +336,116 @@ def summarize(logs: list[dict]) -> dict:
     return out
 
 
+_BRIEF_RE = re.compile(r"## 题目简报\s*\n\s*(.+)")
+_TARGET_RE = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}|https?://|[a-z0-9-]+\.(?:local|lab|com|net|cn)\b")
+
+
+def brief_of(log: dict) -> str:
+    """从会话标题里抠「题目简报」首行 —— 用它在同一 task_code 下分组。
+
+    为什么需要它：自建题库那一批 self-log 是**一个 task_code 下挂十几道题**，
+    按 task 聚合只能得到一行总数，看不出"哪道题吃掉了时间"。简报首行是题面的
+    第一句，天然稳定、且不含题号（不会把题名写进报告）。
+    """
+    title = str(((log or {}).get("session") or {}).get("title") or "")
+    m = _BRIEF_RE.search(title)
+    if not m:
+        return ""
+    # 标题里的题面会被截断（同一道题在不同会话里可能截在"Flag"/"…"前后不同的地方），
+    # 所以分组只看首行前 12 个字；展示时另取最长的那份（见 split_by_brief）。
+    return m.group(1).strip().rstrip("…").strip()[:12]
+
+
+def _calls_of(log: dict) -> list[dict]:
+    return [it for st in (log.get("steps") or []) for it in (st.get("items") or [])
+            if str(it.get("kind") or "") == "tool_call"]
+
+
+def attention_split(logs: list[dict]) -> dict:
+    """调用落点：**打目标**（参数里出现 IP/URL/域名） vs **本地**（读盘/记账/知识库）。
+
+    这一刀回答的是"这轮到底有多少动作真的碰到了题"。读自己的笔记、写节点、
+    查 kb 都是必要的，但它们不产生新事实 —— 混在一起看，会出现"调用很多但寸步未进"。
+    """
+    hit = {"target": 0, "local": 0}
+    for log in logs:
+        for it in _calls_of(log):
+            args = it.get("args")
+            blob = json.dumps(args, ensure_ascii=False, default=str) if args else ""
+            hit["target" if _TARGET_RE.search(blob) else "local"] += 1
+    total = hit["target"] + hit["local"]
+    hit["target_ratio"] = round(hit["target"] / total, 4) if total else 0.0
+    return hit
+
+
+def split_by_brief(logs: list[dict]) -> list[dict]:
+    """按题目简报分组：每题多少会话 / 调用 / 输出 tok / 报旗 / 出现在第几遍。"""
+    rows: dict[str, dict] = {}
+    for log in logs:
+        brief = brief_of(log)
+        if not brief:
+            continue
+        sess = log.get("session") or {}
+        r = rows.setdefault(brief, {"brief": brief, "sessions": 0, "calls": 0, "out_tok": 0,
+                                    "report_flag": 0, "rounds": set(), "lead": 0,
+                                    "_first": None, "_last": None})
+        # 同一道题的题面在不同会话里截断位置不同：展示用最长那份，别用被截得最短的。
+        _full = str(sess.get("title") or "")
+        _m = _BRIEF_RE.search(_full)
+        if _m and len(_m.group(1).strip()) > len(r["brief"]):
+            r["brief"] = _m.group(1).strip().rstrip("…").strip()[:60]
+        r["sessions"] += 1
+        calls = _calls_of(log)
+        r["calls"] += len(calls)
+        r["report_flag"] += sum(1 for c in calls if str(c.get("name") or "") == "report_flag")
+        usage = sess.get("usage") if isinstance(sess.get("usage"), dict) else {}
+        _out = usage.get("output")
+        if not isinstance(_out, (int, float)):
+            # 会话级 usage 缺了才退回步级合计（归档日志里会话级是权威，见 summarize 的注释）
+            _out = sum(int((st.get("usage") or {}).get("output") or 0)
+                       for st in (log.get("steps") or []))
+        r["out_tok"] += int(_out or 0)
+        title = str(sess.get("title") or "")
+        if title.startswith("[ctf-agent 编排器"):
+            r["lead"] += 1
+        m = re.search(r"第 (\d+) 轮", title)
+        if m:
+            r["rounds"].add(int(m.group(1)))
+        first, last = _ts(sess.get("first_captured_at")), _ts(sess.get("last_active_at"))
+        if first and (r["_first"] is None or first < r["_first"]):
+            r["_first"] = first
+        if last and (r["_last"] is None or last > r["_last"]):
+            r["_last"] = last
+    out = []
+    for r in rows.values():
+        r["rounds"] = sorted(r["rounds"])
+        r["wall_min"] = round(((r["_last"] or 0) - (r["_first"] or 0)) / 60.0, 1)
+        r["passes"] = len(r["rounds"])
+        del r["_first"], r["_last"]
+        out.append(r)
+    out.sort(key=lambda x: (-x["out_tok"], x["brief"]))
+    return out
+
+
+def render_split(rows: list[dict], attention: dict | None = None, limit: int = 20) -> str:
+    L = []
+    if attention:
+        total = attention["target"] + attention["local"]
+        L.append(f"动作落点：打目标 {attention['target']} 次 / 本地 {attention['local']} 次"
+                 f"（碰到题的比例 {attention['target_ratio'] * 100:.0f}%）")
+        L.append("")
+    if not rows:
+        return "\n".join(L) if L else ""
+    L.append(f"{'题目（简报首行）':44} {'会话':>4} {'遍':>3} {'调用':>5} {'输出tok':>10} "
+             f"{'报旗':>4} {'tok/旗':>9} {'跨度m':>6} {'出现的遍':>12}")
+    for r in rows[:limit]:
+        per_flag = f"{r['out_tok'] / r['report_flag']:,.0f}" if r["report_flag"] else "-"
+        passes = ",".join(str(x) for x in r["rounds"]) or "-"
+        L.append(f"{r['brief'][:44]:44} {r['sessions']:4} {r['passes']:3} {r['calls']:5} "
+                 f"{r['out_tok']:10,} {r['report_flag']:4} {per_flag:>9} {r['wall_min']:6} {passes:>12}")
+    return "\n".join(L)
+
+
 def compare(now: dict, base: dict) -> list[tuple[str, float, float, str]]:
     rows = []
     for key, dirn in DIRECTION.items():
@@ -446,6 +556,8 @@ def main(argv=None) -> int:
     ap.add_argument("--baseline", help="上次的成绩单，给出逐项好/坏判定")
     ap.add_argument("--flags", type=int, default=0, help="记分牌上的真旗数（算 tok/旗）")
     ap.add_argument("--top", type=int, default=10)
+    ap.add_argument("--split", choices=["", "brief"], default="",
+                    help="brief：按「题目简报」首行分组（一个 task_code 下有多道题时用）")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
 
@@ -461,6 +573,13 @@ def main(argv=None) -> int:
     res["generated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     res["source"] = os.path.abspath(a.dir)
     print(render(res, flags=a.flags, top=a.top))
+    if a.split == "brief":
+        rows = split_by_brief(logs)
+        if rows:
+            print("")
+            print(render_split(rows, attention_split(logs), limit=a.top))
+        else:
+            print("\n（没有会话标题带「## 题目简报」，--split brief 跳过）")
 
     if a.baseline:
         try:

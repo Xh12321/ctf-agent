@@ -153,3 +153,56 @@ def test_timeout_share_is_reported(tmp_path):
     assert res["timeout_sessions"] == 1
     assert res["timeout_min"] == 12.0
     assert res["span_min"] == 14.0
+
+
+# ------------------------------------------------- 按题目简报分组（T-Vuls 那轮加的）
+def _brief_log(brief: str, *, calls=1, out=100, name="run_cmd", args=None, round_no=1,
+               first="2026-12-30T06:00:00Z", last="2026-12-30T06:10:00Z") -> dict:
+    title = f"[ctf-agent 编排器 · 第 {round_no} 轮]\n\n## 题目简报\n{brief}"
+    steps = [{"captured_at": first, "usage": {"output": out},
+              "items": [{"kind": "tool_call", "name": name,
+                         "args": args or {"command": "id"}}] * calls}]
+    return {"pagination": {"total": 1}, "session": {"task_code": "t1", "id": 1, "title": title,
+                                                    "first_captured_at": first,
+                                                    "last_active_at": last}, "steps": steps}
+
+
+def test_split_by_brief_groups_truncated_titles_together():
+    """同一道题的题面在标题里会被截在不同位置 —— 分组必须把它们并到一起。"""
+    logs = [_brief_log("对外仅有一个 URL 预览服务，请利用 SSRF 与中转代理访问内层。"),
+            _brief_log("对外仅有一个 URL 预", out=50),
+            _brief_log("A native loader unwraps a seeded pack", out=70, round_no=3)]
+    rows = rm.split_by_brief(logs)
+    assert len(rows) == 2, rows
+    first = next(r for r in rows if r["brief"].startswith("对外仅有一个"))
+    assert first["sessions"] == 2 and first["out_tok"] == 150
+    # 展示用最长那份题面，不要用被截得最短的
+    assert len(first["brief"]) > 10
+    third = next(r for r in rows if r["brief"].startswith("A native"))
+    assert third["rounds"] == [3] and third["passes"] == 1
+
+
+def test_split_counts_report_flag_and_passes():
+    logs = [_brief_log("题面一", name="report_flag", args={"flag": "f"}, round_no=2),
+            _brief_log("题面一", name="report_flag", args={"flag": "g"}, round_no=5)]
+    row = rm.split_by_brief(logs)[0]
+    assert row["report_flag"] == 2
+    assert row["rounds"] == [2, 5]       # 出现在第 2、5 遍
+    assert row["passes"] == 2
+    text = rm.render_split(rm.split_by_brief(logs), rm.attention_split(logs))
+    assert "报旗" in text and "出现的遍" in text
+
+
+def test_attention_split_separates_target_from_local():
+    """打目标 vs 读盘：混在一起看会出现"调用很多但寸步未进"。"""
+    logs = [
+        _brief_log("题", calls=3, args={"command": "curl http://10.0.1.5/x"}),
+        _brief_log("题", calls=2, args={"path": "FINDINGS.md"}, name="read_file"),
+        _brief_log("题", calls=1, args={"command": "curl https://a.example.com/"}, ),
+        _brief_log("题", calls=1, args={"command": "grep -r flag ."}),
+    ]
+    hit = rm.attention_split(logs)
+    assert hit["target"] == 4          # 3 + 1
+    assert hit["local"] == 3           # 2 读盘 + 1 grep
+    assert 0.5 < hit["target_ratio"] < 0.6
+    assert "碰到题的比例" in rm.render_split([], hit)
