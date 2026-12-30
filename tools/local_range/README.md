@@ -259,6 +259,22 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 200 \
 `补料` 那支要走"见过但没交"的路，本地很难造（自动交旗会把见到的值当场交掉），
 只有单测守着 —— 这条别当成"验过"。
 
+第十一个（2026-12-24 新加的，不用换剧本）：`--no-start-all` 验**遍末候选量尺** ——
+`engine/pass_replan.py` 每遍开局把候选池摊成一行
+`🛈 本遍候选：N 道（0 旗 M 道、本遍预算用 <30% K 道、从没跑过 J 道）`。
+必须加 `--no-start-all`：默认 `start_all` 会先把题全起满，autopilot 直接走 `if slots <= 0:` 早退，
+`candidates` 那段根本不执行 —— 打点写在那儿就是**永远看不到**（前三次本地验证 0 命中全是这个原因，
+另一次是块内 `emit` 没自己 import 的 `UnboundLocalError`，被 `except Exception: pass` 吞掉了）：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --no-start-all --timeout 90   # 约 22 秒
+```
+
+读数（实测）：`data/ctfagent.db` 的 `events`（`type=log`）里一行
+`🛈 本遍候选：1 道（0 旗 1 道、本遍预算用 <30% 0 道、从没跑过 1 道）`。
+本地只有一道题，所以只看得到"这一行真的打了"；三档分布和"0 旗数随遍次下降"得靠真跑。
+**这条量尺不改任何排序**（`schedule_fill_ids` 原样），别把它的出现读成"已经会重排"。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash

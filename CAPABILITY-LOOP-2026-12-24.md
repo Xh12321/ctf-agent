@@ -551,3 +551,38 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
     DB 里的 instance_epoch —— 那会把"验证提示"变成"验证事务"）。
     **没做的一半**：不拦"复交旧值"，也不判断"壳还在不在"（提示而已；判断要真打一发，那是模型的事）。
 
+23. **遍末重排的「量尺」（2026-12-24 只打点，排序未动）**：`engine/pass_replan.py`。
+    依据：T-Vuls 那轮最贵的结构性浪费不是打不动，是「**遍间只回两道题**」——8 道 0 旗的题
+    只跑了一遍，第二遍（7.6 分钟）只回了 SSRF 预览与 IPTV，其余题就这么没了注意力。
+    修它要动 `benchmark.schedule_fill_ids` 的桶结构（先易后难 / 补题看门狗 / 让槽），
+    **但顺序一动就没有干净基线可比** —— 所以这一步只做**只读量尺**：每轮开局把候选池摊成一行
+
+        🛈 本遍候选：N 道（0 旗 M 道、本遍预算用 <30% K 道、从没跑过 J 道）
+
+    判据（纯函数、与题目无关，`classify()` / `candidates_line()`）：
+    - **0 旗**：`flags == 0`；
+    - **本遍预算用 <30%**：`elapsed_sec` 已知、`budget_sec > 0`，且 `elapsed_sec < 0.3 * budget_sec`；
+      `budget_sec` 取 `runtime_hard_stop_sec`，`elapsed_sec` 取 `hunt.pass_elapsed_sec`（回退 `elapsed_sec`）。
+      **`elapsed_sec` 未知不计入** —— 「不知道」不等于「用得少」，没有 hunt 时钟的老题一律不参与这一档；
+    - **从没跑过**：`attempts == 0`（=`coverage_attempt_count(config)`）。
+    去重（`note()`）：同一项目连续两遍算出同一行就只打一次，否则每遍都刷一条会把日志淹没；
+    候选池为空返回空串，不刷空行。**只打一行 log**，不进 DB 新表、不改顺序、不改并发/让槽。
+    接线：`benchmark.autopilot_tick` 里候选池算完（`by_id` / `running_mf` 之后）、**`if slots <= 0:` 早退之前**。
+    `engine/test_pass_replan.py` 8 条（三档各一条 / 未知 elapsed 不计 / 空池空串 / 去重按项目 /
+    预算为 0 不打低耗 / 接线锚定）。
+    **本地真触发到哪一步**：`scenarios` 不用换，用
+    `e2e_demo.py --keep --no-start-all --timeout 90`（约 22 秒），`events`（`type=log`）里读到
+    `🛈 本遍候选：1 道（0 旗 1 道、本遍预算用 <30% 0 道、从没跑过 1 道）`。
+    **只验到"这一行真的打出来了"**：本地题库只有一道题，三档分布（尤其"0 旗却用过预算"这一档）
+    造不出来；**排序一行没改**，`schedule_fill_ids` 的桶结构原样。
+    两处踩过的坑（都会让这行**永远看不到**，且都是静默失败）：
+    - **打点不能放在 `if slots <= 0:` 早退之后** —— 槽一满（`start_all` 起满时就是这样）永远走早退，
+      `candidates` 那段根本不执行，等于量尺只对"还没起满"的瞬间有效；
+    - **`emit` 在 `benchmark.py` 里是局部导入**（函数后段才 `from .events import emit`），在它之前引用会
+      `UnboundLocalError`，被外面那层 `except Exception: pass` 吞掉 → 日志一片空白、看不出报错。
+      现在块内自己 `from .events import emit as _emit_replan` 一次。排查手法：临时把 except 改成
+      打印 `type(exc).__name__` 到 stderr，去看 `backend.log`。
+    另一个前提：验这类打点必须给 e2e 加 `--no-start-all`，否则 `start_all` 先把题起满、autopilot
+    只走早退分支（这也解释了前三次 e2e 为什么 0 命中）。
+    **下一步**：攒几轮真跑的读数，如果"每遍 0 旗数不随遍次下降"，再单独开会话改桶；否则这条就留在
+    只读档位（量尺比瞎改顺序便宜）。判读行见 `VERIFY-NEXT-RUN` §3。
