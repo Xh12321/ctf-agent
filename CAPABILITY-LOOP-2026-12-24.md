@@ -370,3 +370,10 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
    `/proc/*/environ`、`env` 照旧拦**（剥掉自己的路径后仍然命中）。
    ② 本地 sqlite 复刻（`sqlite3.connect('x.db')` / `sqlite3 x.db`，且**整条命令没有任何 IP/URL/host:port**）
    不再算"对目标的破坏性 SQL"；一旦带网络痕迹照旧拦。`test_guard_self_workspace` 10 条。
+11. **错旗纪律（2026-12-30 接线，但**仅当平台回执回到 agent**）**：`engine/flag_discipline.py` ——
+   数 `flag_ledger` 里"最近一次 accepted 之后连续 rejected"的次数，≥2 就在回合指令里要求
+   "换独立判据（长度/字符集/段序三方交叉、换取数路径做差分、另一个 oracle 复算），别把同一个错法换文件名"。
+   `duplicate`（+0）与 `error` 不算判错。`test_flag_discipline` 7 条。
+   **已知缺口**：`flag_ledger` 只在 `report_flag` 里写。若部署把交旗放在平台侧（agent 侧从不调
+   `report_flag`），账本永远是 0，本纪律不会触发，诱饵识别/错旗熔断（`wrong_n ≥3 / ≥6 / 20`）同样不会。
+   `flag_discipline.verdicts_observed()` 就是给这种情况做的体检项。

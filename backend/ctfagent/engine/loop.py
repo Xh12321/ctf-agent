@@ -5383,6 +5383,13 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 _author_note = ""
             if _author_note:
                 instruction = f"{_author_note}\n\n{instruction}"
+            # 错旗纪律（2026-12-30 接线）：同一题连错 2 次后，先换独立判据再交。
+            try:
+                _flag_note = await _flag_discipline_note(project_id, project)
+            except Exception:
+                _flag_note = ""
+            if _flag_note:
+                instruction = f"{_flag_note}\n\n{instruction}"
 
             await emit(project_id, "status", {"status": "running", "turn": turn}, run_id=rid)
             yield_to_advisor = False
@@ -7596,6 +7603,33 @@ async def _tooling_cost_note(project_id: str, *, gap_sec: float = 600.0,
     note = tooling_cost.evaluate(items)
     if note:
         _AUTHOR_NOTE_AT[pid] = now
+    return note
+
+
+_FLAG_NOTE_AT: dict[str, float] = {}
+
+
+async def _flag_discipline_note(project_id: str, project: dict | None, *,
+                                gap_sec: float = 900.0) -> str:
+    """连错 ≥2 次时给一行"换独立判据"；同一项目 gap 秒内只说一次。"""
+    pid = str(project_id or "")
+    if not pid:
+        return ""
+    try:
+        from . import flag_discipline
+
+        note = flag_discipline.note(project)
+    except Exception:
+        return ""
+    if not note:
+        return ""
+    import time as _time
+
+    now = _time.time()
+    last = _FLAG_NOTE_AT.get(pid)
+    if last is not None and (now - last) < float(gap_sec):
+        return ""
+    _FLAG_NOTE_AT[pid] = now
     return note
 
 
