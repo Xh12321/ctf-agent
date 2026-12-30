@@ -212,6 +212,19 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 420 \
 「127.0.0.1 上这个结果已经拿到 20 次，其中 3 种不同写法，状态码只有 1 种（401）……
 变的是**写法**，不是**维度**」。写法数取当场快照，所以 20 发里具体报几种取决于回放顺序。
 
+第八个（2026-12-24 新加的）：`scenarios/token_enum.json` 验**令牌已通却靠猜路径** ——
+带凭据的请求先拿一个 2xx（`?token=`），随后连吃 3 个 404，工具输出后面要追加
+「⏱ 令牌已通，别用猜路径给它判死…」：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 200 \
+    --script tools/local_range/scenarios/token_enum.json
+```
+
+读数（实测）：第 3 个 404 出 `🛈 回合中提示（http_request）：token-enum（合计 315 字）`
+（这一行在 `data/ctfagent.db` 的 `events` 里，`type=log`），第 4 个 404 静默；
+正文进了模型输入（`mock_calls.jsonl` 可搜「令牌已通」）。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
@@ -224,7 +237,7 @@ python3 -m backend.ctfagent.bench_report --db /tmp/ctfagent-e2e-<ts>/data/ctfage
 `🛈 本回合提示：tail-resume（合计 150 字）`（回合开头）与
 `🛈 回合中提示（run_cmd）：deadline-clamp（合计 73 字）`（工具返回后）。
 **没触发过的**：`captcha-hint` / `small-set` —— 本地靶场不出图形码、也没做"小集合没扫完就否证"，
-这两条只有单测与接线锚定在守。（`oob-first` 与 `foothold-view` 不在此列：上面第四/五/六/七个剧本就是它们的本地触发。）
+这两条只有单测与接线锚定在守。（`oob-first` 与 `foothold-view` 不在此列：上面第四/五/六/七/八个剧本就是它们的本地触发。）
 
 > 计数键是 `(project_id, run_id)`，而一个 run 里有很多回合：所以"每回合 1 次"必须靠
 > `engine/loop.py` 回合开头的 `reset_timebox_turn` 兑现。2026-12-31 第一次跑这个剧本时

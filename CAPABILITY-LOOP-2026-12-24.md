@@ -474,4 +474,23 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
     **没验证的**：真实靶场上它会不会真的改动作（要下一轮看"拿到壳之后 N 分钟内有没有 ip/ss 类命令"）。
     另外**没做的一半**：`interactive_session`（nc/ssh 类长连接）这条路径没接线 —— 只有 `run_cmd` 与
     `http_request` 两处挂了；webshell 走 `interactive_session` 的话现在还看不到。
+19. **令牌已通却靠猜路径（2026-12-24 接线 + 本地已触发）**：`engine/token_enum.py`。
+    依据：诊断转发题 **3.4 分钟拿到 core 凭据**，3.5 分钟用 `X-Core-Token` 打通 `/healthz` 拿 **200**
+    ——"这层认我了"已经成立；随后只试了 **5 个猜出来的路径**全 404，就把这一面收掉，第二旗丢在
+    "再枚举一层"。人工思路的关键转折是**把令牌当地图**：令牌能过的服务通常自带路由清单
+    （openapi/swagger/api-docs/docs/routes/robots/actuator），或源码/配置里写着下一跳。
+    判据（纯函数）：`carries_token()`（`Authorization`/`Bearer`/`X-*-Token`/`X-Api-Key`/`?token=`/`Cookie`）、
+    `is_doc_source()`（上面那批清单路径）、`is_not_found()`（状态码优先、正文兜底）。
+    按 `(project, 主机)` 记"令牌通没通 / 猜了几个 404 / 问没问过清单"：令牌通 + **3 发** 404 +
+    没问过清单 → 提示一次（每项目一次）。只提示，不拦、不改请求、不改返回。
+    与 `_note_http404`（「目录枚举低产」，同 host 连续 **8** 次 404）**分工不同**：那条管"一直在猜"，
+    这条管"**令牌已经在手上**却还在猜"，而且在 8 次之前就说话 —— 实测丢旗正是丢在第 5 发。
+    接线：`run_cmd` 与 `http_request` 各一处；**HTTP 侧必须把请求头拼进判据**，否则
+    `X-Core-Token` 这类头的成功会被判成"没带凭据"（第一版就是这么漏的）。
+    `test_token_enum` 11 条（凭证被拒不算通 / 看过清单则静默 / 分主机 / 200 不抹账 / 文本兜底 / 接线锚定）。
+    **本地真触发**：`scenarios/token_enum.json` —— `GET /login?token=abc` 200 → 4 个 404，
+    第 3 个出 `🛈 回合中提示（http_request）：token-enum（合计 315 字）`，第 4 个静默，
+    正文进了模型输入。
+    **没验证的**：真实靶场上它会不会真的去读清单 —— 下一轮看"令牌通了之后的首发是不是 `/openapi.json`
+    这类清单路径"。**没做的一半**：`interactive_session` 那条路没接线；也不判断"清单里哪条路径值得先打"。
 
