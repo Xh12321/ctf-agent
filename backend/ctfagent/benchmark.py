@@ -2355,6 +2355,7 @@ def include_in_autopilot(
     hard: bool = False,
     easy: bool = False,
     fresh_remaining: bool | None = None,
+    reserved: bool = False,
 ) -> bool:
     """空槽要不要拉这道闲置题。按题号覆盖，不按易/难跳过。
 
@@ -2366,6 +2367,11 @@ def include_in_autopilot(
         any_fresh = bool(fresh_remaining)
     att = int(attempts or 0)
     if att <= 0:
+        return True
+    # 覆盖期"回捞名额"（2026-12-24）：默认 1 个，且只给 0 旗的题。
+    # 没有它，只要还有一道没开过的题，已尝试过的题就一律不进候选 —— 上一轮 8 道 0 旗的题
+    # 就是这样只跑了一遍。名额少是故意的：多了等于偷改并发与跨池配比。
+    if reserved and int(correct_flags or 0) <= 0:
         return True
     if any_fresh:
         return False
@@ -3127,6 +3133,26 @@ async def autopilot_tick(parent_id: str) -> dict:
     ]
     any_fresh = any(coverage_attempt_count(_cfg(s)) <= 0 and s["id"] not in completed for s in scope)
 
+    # 回捞名额（2026-12-24）：覆盖期给"0 旗 + 已尝试 + 预算用 <30%"的题留 1 个槽。
+    # 只在"还有没开过的题"（any_fresh）时才需要 —— 那正是老题被一律挡住的情形。
+    reserve_ids: list[str] = []
+    if any_fresh:
+        try:
+            from .engine.pass_replan import reserve_ids as _reserve_pick
+
+            _rs_rows = [{
+                "id": s["id"],
+                "flags": int(progress.get(s["id"], 0) or 0),
+                "attempts": coverage_attempt_count(_cfg(s)),
+                "elapsed_sec": (((_cfg(s) or {}).get("hunt") or {}).get("pass_elapsed_sec")
+                                if isinstance((_cfg(s) or {}).get("hunt"), dict) else None),
+                "budget_sec": int(getattr(settings, "runtime_hard_stop_sec", 0) or 0),
+            } for s in pool]
+            reserve_ids = _reserve_pick(
+                _rs_rows, limit=int(getattr(settings, "benchmark_replan_reserve", 1) or 0))
+        except Exception:
+            reserve_ids = []
+    _reserve_set = set(reserve_ids)
     candidates = [
         s for s in pool
         if include_in_autopilot(
@@ -3135,6 +3161,7 @@ async def autopilot_tick(parent_id: str) -> dict:
             resume=bool(settings.benchmark_autopilot_resume),
             second_pass=bool(settings.benchmark_autopilot_second_pass),
             any_fresh=any_fresh,
+            reserved=s["id"] in _reserve_set,
         )
     ]
     cand_meta = [{
@@ -3194,7 +3221,8 @@ async def autopilot_tick(parent_id: str) -> dict:
             })
         _line = pass_line(
             _rows, _ex_rows, budget_sec=_budget_sec, any_fresh=bool(any_fresh),
-            second_pass=bool(settings.benchmark_autopilot_second_pass))
+            second_pass=bool(settings.benchmark_autopilot_second_pass),
+            reserve_n=len(_reserve_set & {s["id"] for s in candidates}))
         if _line and _replan_note((parent or {}).get("id") or "", _line):
             # `emit` 在这个函数里是局部导入（后面才赋值），这里必须自己导一次，
             # 否则会 UnboundLocalError —— 本地 e2e 第一次跑就是被这个吞掉的。

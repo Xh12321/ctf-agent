@@ -176,3 +176,70 @@ def test_pass_line_joins_both_halves():
     ex = [_ex(id="b", attempts=2)]
     got = pr.pass_line(cand, ex, budget_sec=3600, any_fresh=True, second_pass=True)
     assert got.startswith("🛈 本遍候选：1 道（0 旗 1 道") and "未进候选 1 道（等覆盖完 1 道）" in got
+
+
+# ---- 回捞名额（2026-12-24，P0-1 的第一小步：给 0 旗题留一个槽） ----
+
+def _r(pid, *, flags=0, attempts=1, used=None, budget=3600):
+    return {"id": pid, "flags": flags, "attempts": attempts,
+            "elapsed_sec": used, "budget_sec": budget}
+
+
+def test_reserve_picks_the_starved_zero_flag_problem():
+    rows = [_r("a", used=60), _r("b", used=1000)]
+    assert pr.reserve_ids(rows, limit=1) == ["a"]
+    assert pr.reserve_ids(rows, limit=2) == ["a", "b"]
+
+
+def test_reserve_skips_solved_never_run_and_well_fed():
+    rows = [
+        _r("solved", flags=1, used=10),      # 有旗：不用救
+        _r("never", attempts=0, used=0),     # 没跑过：那叫"覆盖"，不叫"回捞"
+        _r("fed", used=3000),                # 预算已用 >30%：它跑够了
+    ]
+    assert pr.reserve_ids(rows, limit=2) == []
+
+
+def test_reserve_default_is_one_and_zero_disables():
+    rows = [_r("a", used=1), _r("b", used=2), _r("c", used=3)]
+    assert len(pr.reserve_ids(rows)) == 1          # 默认只给 1 个名额
+    assert pr.reserve_ids(rows, limit=0) == []     # 0 = 旧行为
+
+
+def test_reserve_unknown_elapsed_sorts_last():
+    rows = [_r("unknown", used=None), _r("known", used=5)]
+    assert pr.reserve_ids(rows, limit=1) == ["known"]
+
+
+def test_pass_line_mentions_reserve():
+    line = pr.pass_line([{"id": "a", "flags": 0, "attempts": 1}], [],
+                        budget_sec=3600, reserve_n=1)
+    assert "回捞 1 道" in line
+
+
+def test_include_in_autopilot_reserve_only_rescues_zero_flag():
+    from ctfagent import benchmark as bmk
+
+    # 覆盖期（还有没开过的题）：平时老题一律被挡
+    assert bmk.include_in_autopilot(attempts=1, correct_flags=0, any_fresh=True) is False
+    # 拿到名额且 0 旗 → 放行
+    assert bmk.include_in_autopilot(attempts=1, correct_flags=0, any_fresh=True,
+                                    reserved=True) is True
+    # 名额给了有旗的题也不放行（名额只用于"还没开张"的题）
+    assert bmk.include_in_autopilot(attempts=1, correct_flags=2, any_fresh=True,
+                                    reserved=True) is False
+    # 没开过的题永远放行，不受名额影响
+    assert bmk.include_in_autopilot(attempts=0, correct_flags=0, any_fresh=True,
+                                    reserved=False) is True
+
+
+def test_reserve_wiring_anchor_in_benchmark():
+    import pathlib
+
+    src = (pathlib.Path(__file__).resolve().parents[1] / "benchmark.py").read_text(encoding="utf-8")
+    assert "from .engine.pass_replan import reserve_ids as _reserve_pick" in src
+    assert "reserved=s[\"id\"] in _reserve_set" in src
+    assert "reserve_n=len(_reserve_set & {s[\"id\"] for s in candidates})" in src
+    # 名额默认 1、可关：写在配置里，别写死在函数里
+    cfg = (pathlib.Path(__file__).resolve().parents[1] / "config.py").read_text(encoding="utf-8")
+    assert "benchmark_replan_reserve: int = 1" in cfg

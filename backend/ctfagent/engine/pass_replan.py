@@ -16,6 +16,12 @@ T-Vuls 那轮最贵的结构性浪费不是打不动，是「**遍间只回两�
 
 同一行连着出现就不重复打（`note()`），否则每轮都刷一条会把日志淹没。
 
+## 2026-12-24 加的两块（都还是"小步"，不是重写调度）
+
+- `early_exclusions()`：**没**进候选的题也要点名（候选 N 道 与 总数 8 道之间那个黑洞）；
+- `reserve_ids()`：覆盖期给"0 旗 + 已尝试 + 预算用 <30%"的题留**一个**槽（默认 1），
+  让它们不会被"还有没开过的题"这条规则永久挡住。并发上限与跨池配比**没动**。
+
 不做事：
 - 不改顺序、不改并发、不改让槽（那是下一件事，要有基线才敢动）；
 - 不按题目知识打标（判据只看旗数/耗时/次数）；
@@ -142,8 +148,48 @@ def exclusions_line(rows, *, any_fresh: bool = False, second_pass: bool = True) 
     return f"；未进候选 {n} 道（{'、'.join(parts)}）"
 
 
+def reserve_ids(rows, *, limit: int = 1) -> list:
+    """覆盖期该给谁留一个槽（纯函数）—— 这是"重排"的第一小步，不是重写调度。
+
+    `include_in_autopilot` 的规则是：**只要还有一道从没开过的题，已尝试过的题一律不进候选**。
+    对"覆盖面"这是对的，对"0 旗的题"就太狠了：T-Vuls 那轮 8 道 0 旗的题第 1 遍各跑了 3–8% 预算，
+    之后再没被排过（第 2–7 遍只剩两道题）。所以这里给**极少量的名额**（默认 1 个）：
+    只挑「0 旗 + 已尝试过 + 本遍预算用 <30%（或未知）」的题，按"预算用得少 → 次数少"排序。
+
+    为什么只给 1 个：名额多了就是偷偷改并发与跨池配比，那两件事本轮不动。
+    """
+    out = []
+    try:
+        cap = max(0, int(limit))
+    except (TypeError, ValueError):
+        cap = 0
+    if cap <= 0:
+        return out
+    picked = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            flags = int(row.get("flags") or 0)
+            attempts = int(row.get("attempts") or 0)
+        except (TypeError, ValueError):
+            continue
+        if flags > 0 or attempts <= 0:
+            continue                      # 有旗的不用救；没跑过的不叫"回捞"
+        used = _num(row.get("elapsed_sec"))
+        budget = _num(row.get("budget_sec")) or 0.0
+        if used is not None and budget > 0 and used >= LOW_RATIO * budget:
+            continue                      # 预算已经用掉三成以上：它跑够了，先让给没跑过的
+        pid = str(row.get("id") or "")
+        if not pid:
+            continue
+        picked.append((used if used is not None else 1e9, attempts, pid))
+    picked.sort()
+    return [pid for _, _, pid in picked[:cap]]
+
+
 def pass_line(cand_rows, ex_rows, *, budget_sec=0, any_fresh: bool = False,
-              second_pass: bool = True) -> str:
+              second_pass: bool = True, reserve_n: int = 0) -> str:
     """整行：候选 + 未进候选（纯字符串）。
 
     候选为空而**有**被挡的题时也要说话 —— "0 道候选、8 道被挡"正是 T-Vuls 那轮的形状，
@@ -151,6 +197,12 @@ def pass_line(cand_rows, ex_rows, *, budget_sec=0, any_fresh: bool = False,
     """
     head = candidates_line(cand_rows, budget_sec=budget_sec)
     tail = exclusions_line(ex_rows, any_fresh=any_fresh, second_pass=second_pass)
+    try:
+        n_res = max(0, int(reserve_n))
+    except (TypeError, ValueError):
+        n_res = 0
+    if n_res:
+        tail += f"；回捞 {n_res} 道（0 旗、本遍预算用 <30%，覆盖期也给它们槽）"
     if not head and not tail:
         return ""
     return (head or "🛈 本遍候选：0 道") + tail

@@ -491,6 +491,9 @@ class Settings(BaseSettings):
     # 连续命中这么多次才建议"打断"（默认只警告，不打断）。
     observer_interrupt_after: int = 2
     benchmark_autopilot_second_pass: bool = True
+    # 覆盖期"回捞名额"（2026-12-24）：还有没开过的题时，给"0 旗 + 已尝试 + 预算用 <30%"
+    # 的题留几个槽。默认 1；设 0 就是旧行为（已尝试的一律不进候选）。
+    benchmark_replan_reserve: int = 1
     benchmark_max_attempts: int = 8
     # 短会话不计入 real attempt；仍需独立的总启动上限，防止秒停→重排死循环。
     benchmark_max_launch_attempts: int = 12
