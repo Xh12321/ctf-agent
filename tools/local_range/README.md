@@ -166,6 +166,12 @@ python3 tools/local_range/e2e_demo.py --keep --backdate-minutes 30 \
 `⏱ 时间盒已超支（≥150%）…本回合的动作预算只有 1 次`；**下一个回合开头又放行一发**（回合重置）。
 这一轮自检会 ❌（交旗那一发被闸挡了），这是预期，不是回归。
 
+顺便能在 `events` 里看到两行提示清单（同一发 e2e 就有）：
+`🛈 本回合提示：tail-resume（合计 150 字）`（回合开头）与
+`🛈 回合中提示（run_cmd）：deadline-clamp（合计 73 字）`（工具返回后）。
+**没触发过的**：`captcha-hint` / `small-set` —— 本地靶场不出图形码、也没做"小集合没扫完就否证"，
+这两条只有单测与接线锚定在守。
+
 > 计数键是 `(project_id, run_id)`，而一个 run 里有很多回合：所以"每回合 1 次"必须靠
 > `engine/loop.py` 回合开头的 `reset_timebox_turn` 兑现。2026-12-31 第一次跑这个剧本时
 > 它还没接上，`entry_probe` 连发 25 次全被挡 —— 这就是"整跑 1 次"，一眼能看出来。

@@ -76,3 +76,45 @@ def test_loop_marks_each_hint_and_emits_one_line():
         assert f"_hint_mark(project_id, '{key}'" in src, key
     i = src.index("_hint_line = _ht.line(_ht.take(project_id))")
     assert '"message": _hint_line' in src[i:i + 300]
+
+
+# --------------------------------------------------- 回合中那行（工具侧 / 墙钟）
+def test_mark_side_returns_text_and_dedupes():
+    text = "🧩 响应像图形验证码，仓库里有现成识别工具"
+    assert ht.mark_side("p1", "captcha-hint", text) is text
+    assert ht.mark_side("p1", "captcha-hint") == ""
+    # 同一个工具的同一 key 只算一条（字数取最长的那次）
+    ht.mark_side("p1", "captcha-hint", text + "（附命令）")
+    assert dict(ht.take_side("p1"))["captcha-hint"] == len(text) + 5
+    assert ht.take_side("p1") == []          # 取空后不残留
+
+
+def test_side_bucket_is_separate_from_turn_bucket():
+    """两桶不能混：混了就会把这一发的提示报成**下一回合**注入的。"""
+    ht.mark("p1", "entry-drift", "x")
+    ht.mark_side("p1", "deadline-clamp", "y")
+    assert [k for k, _ in ht.take("p1")] == ["entry-drift"]
+    assert [k for k, _ in ht.take_side("p1")] == ["deadline-clamp"]
+
+
+def test_line_side_names_the_source_tool():
+    line = ht.line_side([("deadline-clamp", 87)], source="run_cmd")
+    assert line == "🛈 回合中提示（run_cmd）：deadline-clamp（合计 87 字）"
+    two = ht.line_side([("captcha-hint", 40), ("small-set", 60)], source="http_request")
+    assert "captcha-hint、small-set" in two and "100 字" in two
+    assert ht.line_side([], source="run_cmd") == ""
+    # 没有来源（比如回合墙钟那条）就不带括号
+    assert ht.line_side([("turn-budget", 9)]).startswith("🛈 回合中提示：")
+
+
+def test_tool_side_hints_are_wired():
+    """接线锚定：三处工具侧提示都过 `_tool_hint`，包装器每发工具返回后打一行。"""
+    tools_src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
+    for key in ("deadline-clamp", "captcha-hint", "small-set"):
+        assert f'_tool_hint(ctx, "{key}"' in tools_src, key
+    i = tools_src.index("line = _flush_tool_hints(ctx, name)")
+    assert '"message": line' in tools_src[i:i + 400]
+    # 包装器要包住**每一发**工具（构造处的统一加壳），不能只挂在某几个工具里
+    assert "_with_timebox_gate(ctx, _with_evidence_record(" in tools_src
+    loop_src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
+    assert '_ht_b.line_side([("turn-budget"' in loop_src

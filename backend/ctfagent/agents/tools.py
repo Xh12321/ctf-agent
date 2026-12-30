@@ -1836,6 +1836,32 @@ def _timebox_cap_error(ctx, tool: str) -> str:
         return ""
 
 
+def _tool_hint(ctx, key: str, text: str) -> str:
+    """工具输出里追加一条提示：原样返回，同时记一笔（由包装器打成一行日志）。
+
+    以前这些提示只活在工具输出的正文里 —— 复盘时"注入了没照做"和"根本没注入"
+    长得一样（都得去翻 20k 字符的 tool_result）。现在每次工具返回后一行
+    `🛈 回合中提示（run_cmd）：deadline-clamp（合计 87 字）` 就够对账。
+    """
+    try:
+        from ..engine import hint_trace
+
+        return hint_trace.mark_side(getattr(ctx, "project_id", ""), key, text)
+    except Exception:
+        return text
+
+
+def _flush_tool_hints(ctx, tool: str) -> str:
+    """取空这一发记下的回合中提示，拼成一行（调用方负责 emit）。"""
+    try:
+        from ..engine import hint_trace
+
+        return hint_trace.line_side(hint_trace.take_side(getattr(ctx, "project_id", "")),
+                                    source=tool)
+    except Exception:
+        return ""
+
+
 def reset_timebox_turn(ctx) -> None:
     """回合开始：把本路的动作计数清零。由 `engine/loop.py` 在每回合开头调用。
 
@@ -2041,6 +2067,7 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             _remaining = ctx.turn_remaining() if callable(getattr(ctx, "turn_remaining", None)) else None
             timeout, _deadline_note = _dc.clamp(timeout, _remaining)
             if _deadline_note:
+                _deadline_note = _tool_hint(ctx, "deadline-clamp", _deadline_note)
                 await emit(ctx.project_id, "log",
                            {"level": "info", "message": _deadline_note}, run_id=ctx.run_id)
         except Exception:
@@ -2461,7 +2488,7 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
 
             _cap_note = _ch.note(res.get("body") or "", res.get("headers"))
             if _cap_note:
-                body = body + _cap_note
+                body = body + _tool_hint(ctx, "captcha-hint", _cap_note)
         except Exception:
             pass
         # 小集合没扫完就否证：验证码/重置码这类 ≤20 条的集合（2026-12-30）
@@ -2476,7 +2503,7 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                 failed=int(res.get("status") or 0) >= 400,
             )
             if _ss_note:
-                body = body + "\n" + _ss_note
+                body = body + "\n" + _tool_hint(ctx, "small-set", _ss_note)
         except Exception:
             pass
         landed = await maybe_autoland_shell(ctx, body)
@@ -6474,7 +6501,16 @@ def _with_timebox_gate(ctx, fn):
         err = _timebox_cap_error(ctx, name)
         if err:
             return _text(err, is_error=True)
-        return await fn(args)
+        out = await fn(args)
+        # 回合中提示的可观测：这一发到底往输出里塞了哪几条（只记录，不改输出）。
+        line = _flush_tool_hints(ctx, name)
+        if line:
+            try:
+                await emit(ctx.project_id, "log", {"level": "info", "message": line},
+                           run_id=getattr(ctx, "run_id", None))
+            except Exception:
+                pass
+        return out
 
     wrapper._ctfagent_name = name
     wrapper._ctfagent_description = getattr(fn, "_ctfagent_description", "")

@@ -2719,6 +2719,20 @@ async def _run_turn_guarded(
     except Exception:
         _budget_note = ""
     if _budget_note:
+        # 回合中提示的可观测（2026-12-31）：这条是在回合开头那行 `🛈 本回合提示` 之后
+        # 才拼进去的（它依赖 turn_timeout，而 turn_timeout 在更下面才算出来），
+        # 所以进"回合中"那一桶，就地打一行，别让它跑到下一回合的清单里。
+        try:
+            from . import hint_trace as _ht_b
+
+            # 不进 pending 桶：这条当场就拼进指令，就地打完这行即可；
+            # 放进桶里会被下一个工具包装器顺手取走，报成那个工具的提示。
+            _b_line = _ht_b.line_side([("turn-budget", len(_budget_note or ""))], source="turn")
+            if _b_line:
+                await emit(project_id, "log", {"level": "info", "message": _b_line},
+                           run_id=str(getattr(agent, "run_id", "") or "") or None)
+        except Exception:
+            pass
         instruction = f"{_budget_note}\n\n{instruction}"
     # 回合截止时刻（2026-12-31）：工具层据此把"这一发要跑多久"压进本回合剩下的时间。
     # 不设时（timeout<=0）留 0 = 不压。以前工具层根本看不到回合还剩多久，于是

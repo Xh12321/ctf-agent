@@ -72,4 +72,4 @@ def test_http_request_wires_the_note():
     src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
     i = src.index("from ..engine import small_set as _ss")
     assert "failed=int(res.get(\"status\") or 0) >= 400" in src[i:i + 600]
-    assert "body = body + \"\\n\" + _ss_note" in src[i:i + 900]
+    assert 'body = body + "\\n" + _tool_hint(ctx, "small-set", _ss_note)' in src[i:i + 900]

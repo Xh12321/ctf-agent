@@ -55,4 +55,5 @@ def test_http_request_wires_the_hint():
     src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
     i = src.index("from ..engine import captcha_hint as _ch")
     assert "_ch.note(res.get(\"body\") or \"\"" in src[i:i + 300]
-    assert "body = body + _cap_note" in src[i:i + 500]
+    # 仍然原样追加给模型，同时记一笔"回合中提示"（`_tool_hint` 原样返回文本）
+    assert 'body = body + _tool_hint(ctx, "captcha-hint", _cap_note)' in src[i:i + 500]
