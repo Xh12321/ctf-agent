@@ -2710,6 +2710,16 @@ async def _run_turn_guarded(
     人工强制指令走同一隔离流程，绝不与旧任务共享 AgentContext/PiSession。
     清理由 _terminate_turn_tasks 执行 interrupt(halt=False)，不会停后台 review。
     """
+    # 回合预算（2026-12-30 接线）：模型此前从不知道这一回合有多长，于是会起手
+    # 需要长时间窗口的时序动作，被砍在中途、刚拿到的量过期。这里只说预算与排法。
+    try:
+        from . import turn_window
+
+        _budget_note = turn_window.note(timeout)
+    except Exception:
+        _budget_note = ""
+    if _budget_note:
+        instruction = f"{_budget_note}\n\n{instruction}"
     task = asyncio.create_task(agent.run_turn(
         instruction, worker_splits=worker_splits,
         worker_instruction=worker_instruction,

@@ -397,6 +397,10 @@ WRONG_FLAG_CAP_STOP_REASON = "wrong_flag_cap"
 _CALLER_ROLE_UNSET = object()
 
 
+# 窗口量级的去重表：(project, 需要的秒数, 回合上限) —— 同一组合只记一次，别刷屏。
+_WINDOW_WARNED: set[tuple[str, int, int]] = set()
+
+
 def _caller_role() -> str:
     """取当前调用方角色；未进 HTTP 角色上下文的传统直接调用等同于 lead。"""
     try:
@@ -1955,6 +1959,23 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         await emit(ctx.project_id, "tool", {
             "tool": "run_cmd", "command": command, "rationale": rationale,
         }, run_id=ctx.run_id)
+        # 窗口量级（2026-12-30）：命令自己要的窗口 ≥ 回合上限的 90% 时记一笔。
+        # 只记账，不拦、不改命令 —— 用来事后看"是不是总在短回合里起手长窗口动作"。
+        try:
+            from ..engine import turn_window as _tw
+
+            _need = _tw.parse_need(command)
+            _limit = float(getattr(settings, "turn_max_seconds", 0) or 0)
+            _wkey = (str(ctx.project_id or ""), int(_need or 0), int(_limit))
+            if _tw.should_warn(_need, _limit) and _wkey not in _WINDOW_WARNED:
+                _WINDOW_WARNED.add(_wkey)
+                await emit(ctx.project_id, "log", {
+                    "level": "info",
+                    "message": (f"窗口量级：这条命令自己要 {int(_need)} 秒，"
+                                f"回合上限 {int(_limit)} 秒 —— 被砍在中途会连带丢掉它拿到的状态。"),
+                }, run_id=ctx.run_id)
+        except Exception:
+            pass
         # P68-5 重复命令提醒（同一命令第三次起）
         try:
             _rep = await _repeat_command_note(ctx, command)
