@@ -27,8 +27,9 @@ _LOCK = threading.Lock()
 # project -> {"hosts": {host: n}, "listened": bool, "nudged": {host}}
 _SEEN: dict[str, dict] = {}
 
-_THRESHOLDS = (6, 20)     # 第 6 / 20 次鉴权类拒绝时提示
+_THRESHOLDS = (6, 20)     # 第 6 / 20 次鉴权类拒绝时提示（第 2 档是"算账"口气）
 _MAX_HOSTS = 64           # 单项目最多记这么多目标，防止长跑把内存吃光
+_MAX_SIGS = 200           # 单目标最多记这么多"写法"签名
 
 # 监听器的启动形态：tools/oob/listen.py、nc -l / -lvnp、socat TCP-LISTEN、python -m http.server
 _LISTEN_RE = re.compile(
@@ -46,6 +47,10 @@ _AUTH_RE = re.compile(
 )
 _HOST_RE = re.compile(r"\b((?:\d{1,3}\.){3}\d{1,3}|[a-z0-9][a-z0-9.-]*\.[a-z]{2,})\b", re.I)
 _URL_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"<>|;)]+", re.I)
+_METHOD_RE = re.compile(r"(?:-X|--request)\s+([A-Za-z]+)")
+_HTTP_RE = re.compile(r"^\s*http\s+([A-Za-z]+)\s+(\S+)", re.I)
+_HEADER_RE = re.compile(r"-H\s+['\"]?([A-Za-z0-9_.-]+)\s*:")
+_CODE_RE = re.compile(r"\b(4\d\d)\b")
 
 
 def reset() -> None:
@@ -72,6 +77,32 @@ def host_of(target: str) -> str:
     return m2.group(1).lower() if m2 else ""
 
 
+def variant_of(blob: str) -> tuple:
+    """一发请求的"写法签名"：（方法, 路径, 查询参数名, 头名）。
+
+    值不同**不算**换维度（`?token=a` 与 `?token=b` 是同一种写法）——
+    判定"只换写法"靠的就是这条：签名种类涨得慢、状态码种类不涨，说明没换维度。
+    """
+    text = str(blob or "")
+    m = _HTTP_RE.match(text)
+    if m:
+        method, url = m.group(1).upper(), m.group(2)
+    else:
+        mm = _METHOD_RE.search(text)
+        method = mm.group(1).upper() if mm else "GET"
+        u = _URL_RE.search(text)
+        url = u.group(0) if u else ""
+    try:
+        parts = urlparse(url)
+        path = parts.path or ""
+        keys = tuple(sorted({kv.split("=", 1)[0]
+                             for kv in (parts.query or "").split("&") if kv}))
+    except Exception:
+        path, keys = url, ()
+    heads = tuple(sorted({h.lower() for h in _HEADER_RE.findall(text)}))
+    return (method, path, keys, heads)
+
+
 def is_listener(blob: str) -> bool:
     """这段命令/文本是不是在起回调监听。"""
     return bool(_LISTEN_RE.search(str(blob or "")))
@@ -90,7 +121,9 @@ def observe(project_id, *, host: str = "", status: int = 0, text: str = "",
     """
     pid = str(project_id or "")
     with _LOCK:
-        rec = _SEEN.setdefault(pid, {"hosts": {}, "listened": False, "nudged": set()})
+        rec = _SEEN.setdefault(
+            pid, {"hosts": {}, "sig": {}, "codes": {}, "listened": False, "nudged": set()}
+        )
         if is_listener(command):
             _mark_listened(rec)
             return ""
@@ -105,16 +138,27 @@ def observe(project_id, *, host: str = "", status: int = 0, text: str = "",
             return ""
         hosts[h] = hosts.get(h, 0) + 1
         n = hosts[h]
+        sigs = rec["sig"].setdefault(h, set())
+        if len(sigs) < _MAX_SIGS:
+            sigs.add(variant_of(command or text))
+        codes = rec["codes"].setdefault(h, set())
+        code = int(status or 0) or int((_CODE_RE.search(str(text or "")[:1500]) or [0, 0])[1] or 0)
+        if code:
+            codes.add(code)
         if n not in _THRESHOLDS or rec["listened"] or (h, n) in rec["nudged"]:
             return ""
         rec["nudged"].add((h, n))
-    return nudge_text(h, n, listened=False)
+        n_variants, seen_codes = len(sigs), tuple(sorted(codes))
+    return nudge_text(h, n, listened=False, variants=n_variants, codes=seen_codes)
 
 
-def nudge_text(host: str, n: int, *, listened: bool = False) -> str:
-    """提示正文（纯字符串，可单独测）。"""
+def nudge_text(host: str, n: int, *, listened: bool = False,
+               variants: int = 0, codes: tuple = ()) -> str:
+    """提示正文（纯字符串，可单独测）。第 20 次那一档是"算账"口气（403 分诊）。"""
     if listened:
         return ""
+    if n >= 20:
+        return _triage_text(host, n, variants=variants, codes=tuple(codes))
     return (
         f"⏱ 换维度：{host} 上已经有 {n} 次 401/403 类拒绝，而这一轮还没起过任何回调监听。"
         "这类拒绝通常不是 URL 写法问题，别再换编码/写法了，按顺序换三个维度：\n"
@@ -126,6 +170,27 @@ def nudge_text(host: str, n: int, *, listened: bool = False) -> str:
     )
 
 
+def _triage_text(host: str, n: int, *, variants: int, codes: tuple) -> str:
+    """第 2 档：把"换了多少种写法、状态码变了几种"摊开，再给四条换维度的具体动作。"""
+    code_txt = "/".join(str(c) for c in codes) if codes else "同一个状态码"
+    if variants <= 1:
+        shape = "而且连写法都没换（同一发重放）"
+    else:
+        shape = f"其中 {variants} 种不同写法"
+    return (
+        f"⏱ 换维度（第 2 档·算账）：{host} 上这个结果已经拿到 {n} 次，{shape}，"
+        f"状态码只有 {len(codes) if codes else 1} 种（{code_txt}）。\n"
+        "结论：变的是**写法**，不是**维度**。下面四条各来一发就够，别再改 URL/编码/头值：\n"
+        "① 换方法：同一路径 GET/POST/PUT 各一次（`Content-Type` 跟着方法变）；\n"
+        "② 换认证载体：`Cookie` / `Authorization: Bearer` / 自定义头各一次 —— "
+        "值从这层自己的配置、源码或回显里读，**不猜头名、不换大小写**；\n"
+        "③ 找这层自己的说明书：`/openapi.json`、`/swagger`、`/docs`、`/v2/api-docs`、robots、"
+        "错误页里的栈帧 —— 路由清单本来就在那里，别靠猜路径；\n"
+        "④ 换目标层：403 可能是前置代理/WAF 写的，把同一发打到后端端口、真实域名或另一台同族主机上再看。\n"
+        "（这一轮还没起过监听的话，先 `python3 tools/oob/listen.py --port 8888` 再来一遍。）"
+    )
+
+
 def stats() -> dict:
     """成绩单用：每个项目被记下的目标与拒绝次数。"""
     with _LOCK:
@@ -134,6 +199,8 @@ def stats() -> dict:
                 "listened": rec["listened"],
                 "nudged": sorted(f"{h}@{n}" for h, n in rec["nudged"]),
                 "hosts": dict(sorted(rec["hosts"].items(), key=lambda kv: -kv[1])[:5]),
+                "variants": {h: len(v) for h, v in (rec.get("sig") or {}).items()},
+                "codes": {h: sorted(v) for h, v in (rec.get("codes") or {}).items()},
             }
             for pid, rec in _SEEN.items()
             if rec["hosts"] or rec["listened"]

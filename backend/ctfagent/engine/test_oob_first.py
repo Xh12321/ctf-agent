@@ -109,3 +109,84 @@ def test_run_cmd_and_http_request_both_wire_it():
     assert "_http_status_from_stdout" in src[i:i + 900]
     j = src.index("from ..engine import oob_first as _ob", i + 1)
     assert 'status=int(res.get("status") or 0)' in src[j:j + 500]
+
+# ---- 第 2 档：403 分诊（算账口径，2026-12-24）----
+
+MIXED = [
+    "http GET http://t/api/flag",
+    "http GET http://t/api/flag?token=1",
+    "http GET http://t/api/flag?token=2",
+    "http GET http://t/api//flag",
+    "curl -s -H 'X-Forwarded-For: 127.0.0.1' http://t/api/flag",
+    "curl -s -X POST http://t/api/flag",
+]
+
+
+def test_variant_of_ignores_values_keeps_shape():
+    """值不同不算换维度：`?token=1` 与 `?token=2` 是同一种写法。"""
+    a = oob_first.variant_of("http GET http://t/api/flag?token=1")
+    b = oob_first.variant_of("http GET http://t/api/flag?token=2")
+    assert a == b
+    assert a == ("GET", "/api/flag", ("token",), ())
+
+
+def test_variant_of_sees_method_path_and_header():
+    base = ("GET", "/api/flag", (), ())
+    assert oob_first.variant_of("curl -s -X POST http://t/api/flag")[0] == "POST"
+    assert oob_first.variant_of("http GET http://t/api//flag")[1] == "/api//flag"
+    assert oob_first.variant_of(
+        "curl -H 'X-Real-IP: 127.0.0.1' http://t/api/flag")[3] == ("x-real-ip",)
+    assert oob_first.variant_of("http GET http://t/api/flag") == base
+
+
+def test_second_tier_does_the_arithmetic():
+    oob_first.reset()
+    fired = []
+    for i in range(20):
+        out = oob_first.observe("p1", host="t", status=403, command=MIXED[i % len(MIXED)])
+        if out:
+            fired.append((i + 1, out))
+    assert [n for n, _ in fired] == [6, 20]
+    txt = fired[1][1]
+    assert "第 2 档" in txt
+    assert "5 种不同写法" in txt              # 6 条命令里 5 种签名（token 值不同不算）
+    assert "状态码只有 1 种" in txt and "403" in txt
+    assert "变的是**写法**，不是**维度**" in txt
+    # 四条换维度的动作 + 监听兜底
+    for kw in ("换方法", "换认证载体", "说明书", "openapi.json", "换目标层",
+               "tools/oob/listen.py"):
+        assert kw in txt, kw
+    # 第 1 档的口气不能被顶掉
+    assert "第 2 档" not in fired[0][1] and "换维度" in fired[0][1]
+
+
+def test_second_tier_says_so_when_nothing_was_even_reworded():
+    oob_first.reset()
+    out = ""
+    for _ in range(20):
+        out = oob_first.observe("p1", host="t", status=403)
+    assert "连写法都没换" in out
+
+
+def test_second_tier_still_silent_after_listening():
+    oob_first.reset()
+    oob_first.observe("p1", command="python3 tools/oob/listen.py --port 8888 &")
+    assert _fail(n=30) == ""
+
+
+def test_stats_exposes_variants_and_codes():
+    oob_first.reset()
+    for i in range(3):
+        oob_first.observe("p1", host="t", status=403, command=MIXED[i])
+    st = oob_first.stats()["p1"]
+    assert st["variants"] == {"t": 2}         # 前两条同签名（token 值不同），第三条换参数名
+    assert st["codes"] == {"t": [403]}
+
+
+def test_codes_come_from_text_when_status_missing():
+    oob_first.reset()
+    for _ in range(6):
+        out = oob_first.observe("p1", host="t", status=0,
+                                text="HTTP/1.1 403 Forbidden\n{\"error\":\"forbidden\"}")
+    assert "换维度" in out
+    assert oob_first.stats()["p1"]["codes"] == {"t": [403]}
