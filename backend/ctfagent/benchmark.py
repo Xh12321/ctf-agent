@@ -3245,6 +3245,30 @@ async def autopilot_tick(parent_id: str) -> dict:
             _rows, _ex_rows, budget_sec=_budget_sec, any_fresh=bool(any_fresh),
             second_pass=bool(settings.benchmark_autopilot_second_pass),
             reserve_n=len(_reserve_set & {s["id"] for s in candidates}))
+        # 遍次读数（2026-12-24）：0 旗的题停在第几遍、有没有被挡。
+        # 上一格的悬案（候选/开单都通了、`跑过 ≥2 遍` 仍是 0）就卡在这儿：
+        # 第二遍只在"上一遍预算被判耗尽"之后才存在，其余结束原因都留在第一遍。
+        try:
+            from .engine.pass_replan import pass_state_line as _pass_state_line
+
+            _ps_rows = []
+            for s in scope:
+                _pi = _pass_info(s)
+                _ps_rows.append({
+                    "id": s["id"],
+                    "flags": int(progress.get(s["id"], 0) or 0),
+                    "pass_n": int((_pi.get("hunt") or {}).get("pass_n") or 1),
+                    "allowed": bool(_pi.get("allowed")),
+                    "block_reason": str(_pi.get("block_reason") or ""),
+                })
+            _ps = _pass_state_line(_ps_rows)
+            if _ps and _replan_note((parent or {}).get("id") or "", _ps):
+                from .events import emit as _emit_pass_state
+
+                await _emit_pass_state((parent or {}).get("id") or "", "log",
+                                       {"level": "info", "message": _ps})
+        except Exception:
+            pass
         # 0 旗题"回没回来"的读数（2026-12-24）：一条独立的"一遍一读"，只在数字变化时打。
         # 它跟 `本遍候选` 用同一个 note 空间但不同 key（前缀不同），所以不会互相顶掉。
         try:

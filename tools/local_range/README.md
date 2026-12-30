@@ -374,6 +374,20 @@ python3 tools/local_range/e2e_demo.py --keep --no-start-all --challenges 3 --tim
 `--challenges 6` + 2 槽 + 200 秒的实测：`跑过 ≥2 遍` 仍是 0（session 一直转到超时，
 覆盖 6 道 + 首遍就吃掉了全部时间，第二遍还没轮到）—— 这是**本地未能真触发**，不是已生效。
 
+第十八个（2026-12-24，纯读数）：看"0 旗的题停在第几遍"。它解释了一件容易误判的事——
+**第二遍不是想开就开**，只在上一遍预算被判耗尽（`completion_reason=runtime_cap`）后才存在：
+
+```bash
+CTF_AGENT_BENCHMARK_MAX_CONCURRENCY=2 CTF_AGENT_BENCHMARK_SCENE_SLOTS=2 \
+CTF_AGENT_BENCHMARK_TOTAL_SLOTS=2 CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 \
+python3 tools/local_range/e2e_demo.py --keep --no-start-all --challenges 4 --timeout 150 \
+    --script tools/local_range/scenarios/zero_action_spin.json
+```
+
+实测读到 `🛈 遍次读数：0 旗 4 道（第 1 遍 4）；被挡 0 道`，四道题收场时都是
+`completion_reason=zero_action_stop`、`pass_n=1`、`pass_budget_exhausted=False`。
+所以本地**第二遍从未存在**，`跑过 ≥2 遍` 必然是 0 —— 不是回捞没生效，是没有第二遍可回。
+
 第十七个（2026-12-24，纯读数）：看"连续多少发没碰目标"。用读税剧本最省事——它先写一次笔记、
 再连着读 8 次，正好把连发堆起来：
 

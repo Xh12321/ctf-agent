@@ -192,6 +192,55 @@ def reserve_ids(rows, *, limit: int = 1) -> list:
     return [pid for _, _, pid in picked[:cap]]
 
 
+def pass_state_stats(rows) -> dict:
+    """遍次读数（纯函数）：0 旗的题到底停在**第几遍**、有没有被挡住。
+
+    上一格留了个悬案：候选有了、开单队列也排上了，`跑过 ≥2 遍` 还是 0。
+    这里把"第二遍到底存不存在"摊开 —— 判据全在 `engine/hunt_clock.resolve_pass_state()`：
+
+    - `pass_n`：这道题现在处于第几遍；**只有上一遍的预算被判定耗尽（`completion_reason ==
+      "runtime_cap"` → `pass_budget_exhausted`）才会 +1**，其余结束原因都留在第一遍；
+    - `allowed` / `block_reason`：`False` 时是被 `targeted_retry_required`（第三遍要人工授权）
+      或 `pass_budget_exhausted`（第三遍之后不再自动延伸）挡住。
+    """
+    n = 0
+    by_pass: dict[int, int] = {}
+    blocked: list[str] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            flags = int(row.get("flags") or 0)
+            pn = max(1, int(row.get("pass_n") or 1))
+        except (TypeError, ValueError):
+            continue
+        if flags > 0:
+            continue
+        n += 1
+        by_pass[pn] = by_pass.get(pn, 0) + 1
+        if row.get("allowed") is False:
+            blocked.append(str(row.get("block_reason") or "?"))
+    return {"zero": n, "by_pass": by_pass, "blocked": len(blocked),
+            "reasons": sorted(set(blocked))}
+
+
+def pass_state_line(rows) -> str:
+    """一行读数；没有 0 旗题就不打。
+
+    形态：`🛈 遍次读数：0 旗 6 道（第 1 遍 6、第 2 遍 0）；被挡 0 道`。
+    `第 2 遍 0` 一直不变 = 第二遍还没**存在**（上一遍预算没被判定耗尽），
+    这时"回捞/开单队列"再灵也开不出第二遍 —— 这是那两个读数之间的因果链。
+    """
+    st = pass_state_stats(rows)
+    if not st["zero"]:
+        return ""
+    dist = "、".join(f"第 {pn} 遍 {cnt}" for pn, cnt in sorted(st["by_pass"].items()))
+    tail = f"；被挡 {st['blocked']} 道" if st["blocked"] else "；被挡 0 道"
+    if st["reasons"]:
+        tail += f"（{'-'.join(st['reasons'])}）"
+    return f"🛈 遍次读数：0 旗 {st['zero']} 道（{dist}）{tail}"
+
+
 def rework_stats(rows) -> dict:
     """0 旗题"回没回来"的读数（纯函数，只读不判）。
 

@@ -342,3 +342,37 @@ def test_schedule_reserve_wiring_anchor():
     src = (pathlib.Path(__file__).resolve().parents[1] / "benchmark.py").read_text(encoding="utf-8")
     assert "reserve_ids=_reserve_set," in src
     assert "def _tail(base: list[dict]) -> list[str]:" in src
+
+
+# ---- 遍次读数（2026-12-24）：0 旗题停在第几遍 ----
+
+def test_pass_state_counts_by_pass_and_ignores_solved():
+    rows = [
+        {"id": "a", "flags": 0, "pass_n": 1, "allowed": True},
+        {"id": "b", "flags": 0, "pass_n": 1, "allowed": True},
+        {"id": "c", "flags": 0, "pass_n": 2, "allowed": True},
+        {"id": "d", "flags": 1, "pass_n": 3, "allowed": False, "block_reason": "targeted_retry_required"},
+    ]
+    st = pr.pass_state_stats(rows)
+    assert st["zero"] == 3 and st["by_pass"] == {1: 2, 2: 1} and st["blocked"] == 0
+    line = pr.pass_state_line(rows)
+    assert "0 旗 3 道" in line and "第 1 遍 2" in line and "第 2 遍 1" in line and "被挡 0 道" in line
+
+
+def test_pass_state_reports_block_reason():
+    rows = [{"id": "a", "flags": 0, "pass_n": 3, "allowed": False,
+             "block_reason": "targeted_retry_required"}]
+    line = pr.pass_state_line(rows)
+    assert "被挡 1 道" in line and "targeted_retry_required" in line
+
+
+def test_pass_state_silent_without_zero_flag():
+    assert pr.pass_state_line([{"id": "x", "flags": 2, "pass_n": 1, "allowed": True}]) == ""
+
+
+def test_pass_state_wiring_anchor():
+    import pathlib
+
+    src = (pathlib.Path(__file__).resolve().parents[1] / "benchmark.py").read_text(encoding="utf-8")
+    assert "from .engine.pass_replan import pass_state_line as _pass_state_line" in src
+    assert '"pass_n": int((_pi.get("hunt") or {}).get("pass_n") or 1),' in src
