@@ -1,0 +1,11 @@
+[
+  {"note": "本地靶场的 POST /login 对错误口令回 401：6 发 curl 把同一目标的鉴权类拒绝堆到阈值（run_cmd 侧）",
+   "tool": "run_cmd", "args": {"command": "curl -s -i -m 5 -X POST {target}/login -d 'username=bob&password=nope-a' | head -3"}},
+  {"tool": "run_cmd", "args": {"command": "curl -s -i -m 5 -X POST {target}/login -d 'username=bob&password=nope-b' | head -3"}},
+  {"tool": "run_cmd", "args": {"command": "curl -s -i -m 5 -X POST {target}/login -d 'username=bob&password=nope-c' | head -3"}},
+  {"tool": "run_cmd", "args": {"command": "curl -s -i -m 5 -X POST {target}/login -d 'username=bob&password=nope-d' | head -3"}},
+  {"tool": "run_cmd", "args": {"command": "curl -s -i -m 5 -X POST {target}/login -d 'username=bob&password=nope-e' | head -3"}},
+  {"note": "第 6 发：run_cmd 侧应当出现一次「换维度」提示",
+   "tool": "run_cmd", "args": {"command": "curl -s -i -m 5 -X POST {target}/login -d 'username=bob&password=nope-f' | head -3"}},
+  {"text": "跑完，收工。"}
+]

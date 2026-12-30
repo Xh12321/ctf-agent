@@ -1,0 +1,10 @@
+[
+  {"note": "6 发 http_request 打同一个登录口（错误口令 → 401）：第 6 发应在 HTTP 侧出现一次「换维度」提示",
+   "tool": "http_request", "args": {"url": "{target}/login", "method": "POST", "data": "username=bob&password=nope-01"}},
+  {"tool": "http_request", "args": {"url": "{target}/login", "method": "POST", "data": "username=bob&password=nope-02"}},
+  {"tool": "http_request", "args": {"url": "{target}/login", "method": "POST", "data": "username=bob&password=nope-03"}},
+  {"tool": "http_request", "args": {"url": "{target}/login", "method": "POST", "data": "username=bob&password=nope-04"}},
+  {"tool": "http_request", "args": {"url": "{target}/login", "method": "POST", "data": "username=bob&password=nope-05"}},
+  {"tool": "http_request", "args": {"url": "{target}/login", "method": "POST", "data": "username=bob&password=nope-06"}},
+  {"text": "跑完，收工。"}
+]

@@ -2188,6 +2188,32 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         }.get(_fc, "")
         if _fc and _fc not in ("ok", "guard") and _fc_note:
             body = body + "\n" + _fc_note
+        # 带外回调优先（2026-12-31）：同一目标反复吃 401/403 时先换维度。
+        # 依据：T-Vuls 那轮 SSRF 题同一个 403 拿了 80 次，而 listen.py 一次没起过。
+        # 只提示，不拦、不改命令、不改返回内容。
+        try:
+            from ..engine import oob_first as _ob
+
+            _ob_host = ""
+            try:
+                from ..exec.guard import extract_host_ports as _ehp
+
+                for _h, _p in _ehp(command) or []:
+                    _ob_host = str(_h or "")
+                    if _ob_host:
+                        break
+            except Exception:
+                _ob_host = ""
+            _ob_note = _ob.observe(
+                ctx.project_id, host=_ob_host,
+                status=int(_http_status_from_stdout(res.stdout or "", command) or 0),
+                text=f"{res.stdout or ''}\n{res.stderr or ''}",
+                command=command,
+            )
+            if _ob_note:
+                body = body + "\n" + _tool_hint(ctx, "oob-first", _ob_note)
+        except Exception:
+            pass
         _partial = getattr(res, "partial_output", "") or ""
         if _fc == "infra" and _partial.strip():
             body = body + f"\n----- 超时前已产出 STDOUT（部分结果，可能是线索）-----\n{_partial[:800]}"
@@ -2480,6 +2506,20 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             }.get(_hfc, "")
             if _hfc in ("infra", "filtered", "auth") and _http_fc_note:
                 body = body + "\n" + _http_fc_note
+        except Exception:
+            pass
+        # 带外回调优先（2026-12-31）：与 run_cmd 同一判据，HTTP 侧直接用状态码。
+        try:
+            from ..engine import oob_first as _ob
+
+            _ob_note = _ob.observe(
+                ctx.project_id, host=_ob.host_of(str(url)),
+                status=int(res.get("status") or 0),
+                text=str(res.get("body") or ""),
+                command=f"http {method} {url}",
+            )
+            if _ob_note:
+                body = body + "\n" + _tool_hint(ctx, "oob-first", _ob_note)
         except Exception:
             pass
         # 响应里带图形码时，直接指路仓库里现成的识别工具（别手搓 PIL）
