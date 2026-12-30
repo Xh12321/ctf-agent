@@ -326,6 +326,21 @@ CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 python3 tools/local_range/e2e_demo.py --keep 
 只用了 12 秒、监督一次没请，所以什么都没读到）。
 不带 `--challenges` 时行为不变（17 项自检照样全绿）。
 
+第十五个（2026-12-24 新加的）：`scenarios/read_tax_twice.json` 验**切片税两档** —— 先写一份笔记，
+再读它 8 次：第 3 次出第一档「要定位就 grep -n」，第 8 次出第二档「先别读，先把已确认的 3 条写下来」，
+之后静默（每档每路径各一次）：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
+    --script tools/local_range/scenarios/read_tax_twice.json
+```
+
+读数（实测）：`events` 里第 3 次 `read_file` 的回执带 `⚠ 切片税：notes.md 你已读 3 次…`；
+第 8 次换成 `⚠ 切片税（第二档）：notes.md 你已读 8 次…这一步先别读…`；第 9/10 次静默。
+正文进了模型输入（`mock_calls.jsonl` 里可搜「第二档」）。
+想看整轮的重复读占比：`read_tax.stats()` 的 `paths` / `escalated` / `repeat_ratio`
+（本地一次跑只能看到几条，真读数要等平台跑次）。**它只提示、不拦**，第 9 次照读不误。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
