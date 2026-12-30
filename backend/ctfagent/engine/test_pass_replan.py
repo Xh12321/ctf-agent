@@ -243,3 +243,46 @@ def test_reserve_wiring_anchor_in_benchmark():
     # 名额默认 1、可关：写在配置里，别写死在函数里
     cfg = (pathlib.Path(__file__).resolve().parents[1] / "config.py").read_text(encoding="utf-8")
     assert "benchmark_replan_reserve: int = 1" in cfg
+
+
+# ---- 0 旗题"回没回来"的读数（2026-12-24） ----
+
+def test_rework_stats_counts_rerun_and_turned():
+    rows = [
+        {"id": "a", "flags": 0, "attempts": 1, "turn": 0},          # 起跑但没回合
+        {"id": "b", "flags": 0, "attempts": 2, "turn": 5},          # 回来了
+        {"id": "c", "flags": 1, "attempts": 3, "turn": 9},          # 有旗，不算
+    ]
+    st = pr.rework_stats(rows)
+    assert st["zero"] == 2 and st["rerun"] == 1 and st["turned"] == 1
+
+
+def test_rework_stats_starved_uses_reserve_judgement():
+    rows = [
+        {"id": "a", "flags": 0, "attempts": 1, "elapsed_sec": 60, "budget_sec": 3600},
+        {"id": "b", "flags": 0, "attempts": 1, "elapsed_sec": 3000, "budget_sec": 3600},
+        {"id": "c", "flags": 0, "attempts": 0, "elapsed_sec": 0, "budget_sec": 3600},
+    ]
+    # 只算"跑过但没喂饱"的：c 一次都没跑过（那叫覆盖，不叫回捞），b 已喂饱
+    assert pr.rework_stats(rows)["starved"] == 1
+    assert pr.rework_stats(rows)["zero"] == 3
+
+
+def test_rework_line_silent_without_zero_flag_problems():
+    assert pr.rework_line([{"id": "x", "flags": 2, "attempts": 1}]) == ""
+    line = pr.rework_line([{"id": "x", "flags": 0, "attempts": 2, "turn": 3}])
+    assert "0 旗题读数：1 道" in line and "跑过 ≥2 遍 1 道" in line and "本遍拿到回合 1 道" in line
+
+
+def test_rework_wiring_anchor_in_benchmark():
+    import pathlib
+
+    src = (pathlib.Path(__file__).resolve().parents[1] / "benchmark.py").read_text(encoding="utf-8")
+    assert "from .engine.pass_replan import rework_line as _rework_line" in src
+    assert "for s in scope" in src and '"turn": (((_cfg(s) or {}).get("hunt")' in src
+
+
+def test_reserve_skips_just_launched_zero_elapsed():
+    # 本地首次 A/B 的坑：刚 bump 了 attempts、pass_elapsed 还是 0 的题会抢走名额，等于白给。
+    rows = [_r("just_launched", used=0), _r("starved", used=42)]
+    assert pr.reserve_ids(rows, limit=1) == ["starved"]

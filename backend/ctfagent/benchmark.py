@@ -3223,6 +3223,28 @@ async def autopilot_tick(parent_id: str) -> dict:
             _rows, _ex_rows, budget_sec=_budget_sec, any_fresh=bool(any_fresh),
             second_pass=bool(settings.benchmark_autopilot_second_pass),
             reserve_n=len(_reserve_set & {s["id"] for s in candidates}))
+        # 0 旗题"回没回来"的读数（2026-12-24）：一条独立的"一遍一读"，只在数字变化时打。
+        # 它跟 `本遍候选` 用同一个 note 空间但不同 key（前缀不同），所以不会互相顶掉。
+        try:
+            from .engine.pass_replan import rework_line as _rework_line
+
+            _rw_rows = [{
+                "id": s["id"],
+                "flags": int(progress.get(s["id"], 0) or 0),
+                "attempts": coverage_attempt_count(_cfg(s)),
+                "turn": (((_cfg(s) or {}).get("hunt") or {}).get("turn")
+                         if isinstance((_cfg(s) or {}).get("hunt"), dict) else 0),
+                "elapsed_sec": _pass_used_sec(s),
+                "budget_sec": _budget_sec,
+            } for s in scope]
+            _rw = _rework_line(_rw_rows)
+            if _rw and _replan_note((parent or {}).get("id") or "", _rw):
+                from .events import emit as _emit_rework
+
+                await _emit_rework((parent or {}).get("id") or "", "log",
+                                   {"level": "info", "message": _rw})
+        except Exception:
+            pass
         if _line and _replan_note((parent or {}).get("id") or "", _line):
             # `emit` 在这个函数里是局部导入（后面才赋值），这里必须自己导一次，
             # 否则会 UnboundLocalError —— 本地 e2e 第一次跑就是被这个吞掉的。

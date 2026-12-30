@@ -178,6 +178,10 @@ def reserve_ids(rows, *, limit: int = 1) -> list:
             continue                      # 有旗的不用救；没跑过的不叫"回捞"
         used = _num(row.get("elapsed_sec"))
         budget = _num(row.get("budget_sec")) or 0.0
+        if used is not None and used <= 0:
+            # 本遍一秒都没跑：这不是"被挡住的老题"，是刚起跑、还没轮到（槽本来就满）。
+            # 本地首次 A/B 就是被它混进来的 —— 名额被一道"刚要跑"的题占了，等于白给。
+            continue
         if used is not None and budget > 0 and used >= LOW_RATIO * budget:
             continue                      # 预算已经用掉三成以上：它跑够了，先让给没跑过的
         pid = str(row.get("id") or "")
@@ -186,6 +190,53 @@ def reserve_ids(rows, *, limit: int = 1) -> list:
         picked.append((used if used is not None else 1e9, attempts, pid))
     picked.sort()
     return [pid for _, _, pid in picked[:cap]]
+
+
+def rework_stats(rows) -> dict:
+    """0 旗题"回没回来"的读数（纯函数，只读不判）。
+
+    上一轮的病根是：8 道 0 旗题第 1 遍各只用了 3–8% 预算，之后**再没被排过**。
+    所以真正要盯的不是"候选几道"，而是这三个数：
+
+    - `zero`：0 旗的题有几道；
+    - `rerun`：0 旗且**跑过 ≥2 遍**的有几道 —— 这就是"回没回来"，跟 P0-1 的修法一一对应；
+    - `turned`：0 旗且**本遍拿到回合**（`hunt.turn > 0`）的有几道 —— 起跑了不代表真跑过；
+    - `starved`：0 旗、跑过、预算用 <30% 的有几道（与 `reserve_ids` 同一判据）。
+    """
+    zero = rerun = turned = starved = 0
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            flags = int(row.get("flags") or 0)
+        except (TypeError, ValueError):
+            continue
+        if flags > 0:
+            continue
+        zero += 1
+        try:
+            attempts = int(row.get("attempts") or 0)
+            turn = int(row.get("turn") or 0)
+        except (TypeError, ValueError):
+            attempts, turn = 0, 0
+        if attempts >= 2:
+            rerun += 1
+        if turn > 0:
+            turned += 1
+        used = _num(row.get("elapsed_sec"))
+        budget = _num(row.get("budget_sec")) or 0.0
+        if attempts > 0 and (used is None or budget <= 0 or used < LOW_RATIO * budget):
+            starved += 1
+    return {"zero": zero, "rerun": rerun, "turned": turned, "starved": starved}
+
+
+def rework_line(rows) -> str:
+    """一行读数；没有 0 旗题就不打（别刷日志）。"""
+    st = rework_stats(rows)
+    if not st["zero"]:
+        return ""
+    return (f"🛈 0 旗题读数：{st['zero']} 道（跑过 ≥2 遍 {st['rerun']} 道、"
+            f"本遍拿到回合 {st['turned']} 道、预算用 <30% {st['starved']} 道）")
 
 
 def pass_line(cand_rows, ex_rows, *, budget_sec=0, any_fresh: bool = False,
