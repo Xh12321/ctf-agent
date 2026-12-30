@@ -32,6 +32,21 @@ from typing import Any, Iterable
 
 DEFAULT_MIN_SILENCE = 180.0
 
+# 记账类工具：它们没有结果也**不该**让下一回合"原样重放"。
+# 2026-12-29 hideonbush 那一轮唯一一次命中 `⏱ 上一回合停在动作口`，pending 是 `coverage_mark`
+# —— 模型被要求先重放一个不影响解题的记账调用。真正该续的是动作。
+BOOKKEEPING_TOOLS = frozenset({
+    "coverage_mark", "note_scan_coverage", "add_node", "add_edge", "note",
+    "resolve_intent", "propose_intents", "search_intent_log", "intel_read", "intel_share",
+    "kb_search", "vuln_search", "submit_methods", "write_handoff",
+    "report_finding", "report_shell", "report_pivot_capability", "lease_workspace",
+})
+
+
+def is_bookkeeping(name: object) -> bool:
+    """这个工具是不是记账/查询类（是就不该触发"重放上一发"）。"""
+    return str(name or "").strip().lower() in BOOKKEEPING_TOOLS
+
 # 「这一发不是失败了，是被砍了」的标记。普通失败（connection refused / exit 1）不算 ——
 # 那种要换手法，不是要重放。
 _CUT_REASONS = {"timeout", "no_activity", "killed", "cancelled", "aborted", "forced"}
@@ -245,4 +260,5 @@ def line(v: dict[str, Any]) -> str:
     return ""
 
 
-__all__ = ["DEFAULT_MIN_SILENCE", "pending_call", "cut_at", "silent_tail", "verdict", "line"]
+__all__ = ["DEFAULT_MIN_SILENCE", "BOOKKEEPING_TOOLS", "is_bookkeeping",
+           "pending_call", "cut_at", "silent_tail", "verdict", "line"]

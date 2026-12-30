@@ -7595,6 +7595,11 @@ async def _tail_resume_note(project_id: str, *, min_age: float = 20.0) -> str:
         if last_age < min_age and not forced:
             return ""
         v = tail_resume.verdict(items, forced=forced)
+        # 记账类调用（coverage_mark / add_node / kb_search…）断了不必"原样重放"：
+        # 2026-12-29 那轮唯一一次命中就是 coverage_mark，白占一行提示。
+        _pend_name = ((v.get("pending") or {}) or {}).get("name") if v.get("pending") else ""
+        if _pend_name and tail_resume.is_bookkeeping(_pend_name):
+            v = {"reason": "", "pending": None, "silence": float(v.get("silence") or 0)}
         note = tail_resume.line(v)
         # 同一条命令反复被砍：第 2 次起必须升级（否则就是每回合再等一个完整超时）。
         if note and str(v.get("reason") or "") == "cut_mid_action":

@@ -161,3 +161,27 @@ def test_loop_passes_forced_close_into_the_verdict():
     assert "'turn_stat'" in block                    # SQL 里要读 turn_stat
     assert "tail_resume.verdict(items, forced=forced)" in block
     assert 'rows[0].get("type")' in block            # 旧回合的 forced 不能沿用
+
+
+# ---------------------------------------------------------------- 6) 记账类调用不该触发"重放"
+
+def test_bookkeeping_tools_are_recognised():
+    for name in ("coverage_mark", "add_node", "note", "kb_search", "intel_read",
+                 "resolve_intent", "submit_methods", "lease_workspace"):
+        assert tr.is_bookkeeping(name), name
+    for name in ("run_cmd", "http_request", "interactive_session", "entry_probe", ""):
+        assert not tr.is_bookkeeping(name), name
+
+
+def test_pending_bookkeeping_call_still_reports_pending_but_wiring_filters_it():
+    """`verdict` 仍如实报 pending（它是形状判定）；**过滤是接线侧的策略**。
+
+    2026-12-29 hideonbush 那轮唯一一次 `⏱ 上一回合停在动作口` 的 pending 是 `coverage_mark`，
+    提示让模型先重放一个记账调用 —— 白占一行。loop 侧因此把记账类统一压掉。
+    """
+    v = tr.verdict([{"kind": "tool_call", "name": "coverage_mark", "args": {}}])
+    assert v["reason"] == "pending_call"
+    src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
+    i = src.index("async def _tail_resume_note")
+    block = src[i:i + 5200]
+    assert "is_bookkeeping(_pend_name)" in block
