@@ -21,6 +21,31 @@ PYTHONPATH=/tmp/pylibs python3 tools/notecheck.py
 | 僵尸救援 | `benchmark.py` 里 `sweep(..., revive=True)` | 改成 `revive=False` → 回到"只报不救" |
 | 时间盒硬闸 | `engine/timebox_cap.py` 的 `ACTIONS_PER_TURN` | 调大（如 99）= 事实上关闭 |
 
+## 0.5 机制读数（跑完一条命令，别手抠）
+
+```bash
+python3 -m backend.ctfagent.bench_report --db <ctfagent.db> [--parent <父项目id>]
+```
+
+跑分表末尾会多一节 **机制读数**（`bench_report._mech_signals`，全部从 `events` 的日志行读）：
+
+```
+**机制读数**（本轮的日志行，一项一行）：
+- 提示注入：回合开头 27 行（must-act×25、tail-resume×2）；回合中 49 行（run_cmd: deadline-clamp×17；turn: turn-budget×32）
+- 时间盒闸：挡回 55 次（http_request×26、run_cmd×17、entry_probe×12）；这一跑最多撞到第 55 次
+- 回合截止夹钳：23 次（命令被压进本回合剩余时间）
+- 零工具回合停：1 次（先要动作，再收本遍）
+- 排队：1 次 status=queued（等并发槽）
+```
+
+判读（三句话，按顺序）：
+
+1. **有行 = 接了线且真的触发过**；整节不出现 = 一条都没触发（先查阶段/条件，别先怀疑接线）。
+2. 时间盒挡回的**工具分布**比总数有用：集中在同一个工具 = 那条路一直撞闸；分散在多个工具 = 模型在换工具试收尾。
+3. "最多撞到第 N 次"是**这一跑**的累计（`timebox_cap.blocked()` 不吃回合重置），N 大而分数没动 = 闸挡住的不是浪费，是模型没别的事可做。
+
+> 这一节是本轮（2026-12-31）补的：以前这些数只能人工 grep `events.payload`，一轮 A/B 就是一遍手抠。
+
 ## 1. 真跑后必看的 6 个数
 
 ```bash

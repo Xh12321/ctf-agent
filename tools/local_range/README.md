@@ -166,6 +166,14 @@ python3 tools/local_range/e2e_demo.py --keep --backdate-minutes 30 \
 `⏱ 时间盒已超支（≥150%）…本回合的动作预算只有 1 次`；**下一个回合开头又放行一发**（回合重置）。
 这一轮自检会 ❌（交旗那一发被闸挡了），这是预期，不是回归。
 
+跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
+
+```bash
+python3 -m backend.ctfagent.bench_report --db /tmp/ctfagent-e2e-<ts>/data/ctfagent.db
+```
+
+它会把提示注入、时间盒挡回（按工具分布）、回合截止夹钳、零工具回合停、排队次数摊成五行。
+
 顺便能在 `events` 里看到两行提示清单（同一发 e2e 就有）：
 `🛈 本回合提示：tail-resume（合计 150 字）`（回合开头）与
 `🛈 回合中提示（run_cmd）：deadline-clamp（合计 73 字）`（工具返回后）。

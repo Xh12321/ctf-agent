@@ -398,3 +398,71 @@ def test_dirty_environment_without_hits_does_not_excuse_failures(tmp_path):
     assert agg["env_blocked"] == []
     assert agg["graded"]["questions"] == agg["questions"]
     assert "能力口径" not in BR.render(BR.collect(path, "parent"))
+
+
+# ------------------------------------------------------ 机制读数（2026-12-31）
+def _log(conn, pid, msg, *, ts=T0, typ="log"):
+    conn.execute(
+        "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+        (pid, f"{pid}-r0", ts, typ, json.dumps({"level": "info", "message": msg},
+                                               ensure_ascii=False)),
+    )
+
+
+def test_mech_section_counts_every_new_signal(tmp_path):
+    """这几轮加的机制，各自数得出来 —— 否则"接线了"和"跑起来了"永远分不清。"""
+    path = _db(tmp_path)
+    conn = sqlite3.connect(path)
+    pid = "p_pace-01"
+    _log(conn, pid, "🛈 本回合提示：tail-resume、must-act（合计 512 字）")
+    _log(conn, pid, "🛈 本回合提示：must-act（合计 111 字）")
+    _log(conn, pid, "🛈 回合中提示（run_cmd）：deadline-clamp（合计 73 字）")
+    _log(conn, pid, "🛈 回合中提示（turn）：turn-budget（合计 125 字）")
+    _log(conn, pid, "⏱ 动作被时间盒闸挡回（run_cmd，本跑第 3 次）：只允许收尾。")
+    _log(conn, pid, "⏱ 动作被时间盒闸挡回（http_request，本跑第 7 次）：只允许收尾。")
+    _log(conn, pid, "⏱ 本回合只剩 29 秒，已把这条命令的超时从 不限时 压到 27 秒。")
+    _log(conn, pid, "连续 6 个回合没有任何工具调用（只有文字），结束本遍，交由自动重试的新会话。")
+    conn.execute(
+        "INSERT INTO events(project_id,run_id,ts,type,payload) VALUES (?,?,?,?,?)",
+        (pid, f"{pid}-r0", T0, "status", json.dumps({"status": "queued", "reason": "concurrency"})),
+    )
+    conn.commit()
+    conn.close()
+
+    mech = BR.collect(path, "parent")["aggregate"]["mech"]
+    assert mech["turn_hint_lines"] == 2
+    assert mech["hints"] == {"tail-resume": 1, "must-act": 2}      # 同 key 累加
+    assert mech["side_hint_lines"] == 2
+    assert mech["side_hints"]["run_cmd"] == {"deadline-clamp": 1}
+    assert mech["side_hints"]["turn"] == {"turn-budget": 1}
+    assert mech["blocked_total"] == 2
+    assert mech["blocked_by_tool"] == {"run_cmd": 1, "http_request": 1}
+    assert mech["blocked_max"] == 7            # "本跑第 N 次"里最大的那个
+    assert mech["clamped"] == 1
+    assert mech["zero_action_stops"] == 1
+    assert mech["queued"] == 1
+
+    text = BR.render(BR.collect(path, "parent"))
+    assert "**机制读数**" in text
+    assert "must-act×2" in text and "deadline-clamp×1" in text
+    assert "挡回 2 次" in text and "第 7 次" in text
+
+
+def test_mech_section_is_silent_when_nothing_fired(tmp_path):
+    """一条都没触发就不占版面 —— 免得把"没跑起来"读成"跑了但没数"。"""
+    data = BR.collect(_db(tmp_path), "parent")
+    assert data["aggregate"]["mech"]["blocked_total"] == 0
+    assert "**机制读数**" not in BR.render(data)
+
+
+def test_hint_line_parsers_are_pinned():
+    """两种日志行的格式是 `hint_trace` 定死的；解析按它写，别的地方改格式这里要跟着红。"""
+    assert BR._hint_keys("🛈 本回合提示：tail-resume、entry-drift（合计 512 字）") == [
+        "tail-resume", "entry-drift"]
+    assert BR._hint_keys("🛈 回合中提示（run_cmd）：deadline-clamp（合计 73 字）") == [
+        "deadline-clamp"]
+    # "等 N 条" 是截断标记，不是 key
+    assert BR._hint_keys("🛈 本回合提示：a、b、等 13 条（合计 91 字）") == ["a", "b"]
+    assert BR._side_source("🛈 回合中提示（run_cmd）：deadline-clamp") == "run_cmd"
+    assert BR._side_source("⏱ 动作被时间盒闸挡回（http_request，本跑第 3 次）") == "http_request"
+    assert BR._side_source("🛈 本回合提示：a") == ""

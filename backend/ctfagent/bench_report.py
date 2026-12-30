@@ -324,6 +324,150 @@ def _missing_hits(conn: sqlite3.Connection, pid: str) -> int:
     return int(scan(rows).get("signals") or 0)
 
 
+# ---------------------------------------------------------------- 机制读数
+# 这几行都是"机制到底有没有真的跑起来"的证据，口径写死在这里，避免每次手抠。
+# 全部从 `events.payload.message` 里读 —— 它们本来就是人读的日志行，格式在
+# `hint_trace` / `timebox_cap` / `tools._with_timebox_gate` 里定死。
+TURN_HINT_PREFIX = "🛈 本回合提示："
+SIDE_HINT_PREFIX = "🛈 回合中提示"
+BLOCK_MARK = "⏱ 动作被时间盒闸挡回"
+CLAMP_MARK = "⏱ 本回合只剩"
+ZERO_STOP_MARK = "个回合没有任何工具调用"
+
+
+def _hint_keys(text: str) -> list[str]:
+    """从一行提示清单里拆出 key：`🛈 …（run_cmd）：a、b（合计 87 字）` → [a, b]。"""
+    body = str(text or "")
+    for mark in ("（合计", "(合计"):
+        if mark in body:
+            body = body.split(mark)[0]
+            break
+    if "：" in body:
+        body = body.rsplit("：", 1)[1]
+    if ":" in body:
+        body = body.rsplit(":", 1)[1]
+    out = []
+    for raw in body.replace("，", "、").split("、"):
+        key = raw.strip()
+        if not key or key.startswith("等 ") or key.endswith("条"):
+            continue
+        out.append(key)
+    return out
+
+
+def _side_source(text: str) -> str:
+    """括号里那一截的来源名。
+
+    `🛈 回合中提示（run_cmd）：…` → `run_cmd`
+    `⏱ 动作被时间盒闸挡回（run_cmd，本跑第 3 次）` → `run_cmd`（逗号后面是附注，不是工具名）
+    """
+    body = str(text or "")
+    start = body.find("（")
+    if start < 0:
+        return ""
+    end = body.find("）", start)
+    if end <= start:
+        return ""
+    inner = body[start + 1:end]
+    for sep in ("，", ","):
+        if sep in inner:
+            inner = inner.split(sep)[0]
+            break
+    return inner.strip()
+
+
+def _mech_signals(conn: sqlite3.Connection, pids: list[str]) -> dict:
+    """这几轮新加的机制在本轮各触发了几次（只数日志行，不猜语义）。"""
+    from collections import Counter
+
+    turn_hints: Counter = Counter()
+    side_hints: dict[str, Counter] = {}
+    blocked: Counter = Counter()
+    mech = {"turn_hint_lines": 0, "side_hint_lines": 0, "blocked_hints": 0,
+            "blocked_total": 0, "blocked_max": 0, "clamped": 0, "zero_action_stops": 0,
+            "queued": 0, "hints": {}, "side_hints": {}, "blocked_by_tool": {}}
+    if not pids:
+        return mech
+    marks = ",".join("?" * len(pids))
+    rows = conn.execute(
+        f"SELECT type, payload FROM events WHERE project_id IN ({marks}) "
+        "AND type IN ('log','status') ORDER BY ts, id",
+        pids,
+    ).fetchall()
+    for typ, raw in rows:
+        try:
+            payload = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if typ == "status":
+            if str(payload.get("status") or "") == "queued":
+                mech["queued"] += 1
+            continue
+        msg = str(payload.get("message") or "")
+        if msg.startswith(TURN_HINT_PREFIX):
+            mech["turn_hint_lines"] += 1
+            turn_hints.update(_hint_keys(msg))
+        elif msg.startswith(SIDE_HINT_PREFIX):
+            mech["side_hint_lines"] += 1
+            src = _side_source(msg) or "turn"
+            side_hints.setdefault(src, Counter()).update(_hint_keys(msg))
+        elif msg.startswith(BLOCK_MARK):
+            mech["blocked_hints"] += 1
+            src = _side_source(msg) or "?"
+            blocked[src] += 1
+            # "本跑第 N 次"：最大值就是这一跑一共撞了多少下（比行数更抗日志截断）
+            digits = "".join(ch for ch in msg.split("第")[-1].split("次")[0] if ch.isdigit())
+            if digits:
+                mech["blocked_max"] = max(mech["blocked_max"], int(digits))
+        elif msg.startswith(CLAMP_MARK):
+            mech["clamped"] += 1
+        elif ZERO_STOP_MARK in msg:
+            mech["zero_action_stops"] += 1
+    mech["hints"] = dict(turn_hints)
+    mech["side_hints"] = {k: dict(v) for k, v in side_hints.items()}
+    mech["blocked_by_tool"] = dict(blocked)
+    mech["blocked_total"] = sum(blocked.values())
+    return mech
+
+
+def _mech_lines(mech: dict) -> list[str]:
+    """把机制读数拼成一小节；一条都没触发时返回空（不占版面）。"""
+    if not mech:
+        return []
+
+    def _top(counter: dict, limit: int = 4) -> str:
+        items = sorted((counter or {}).items(), key=lambda kv: -kv[1])[:limit]
+        return "、".join(f"{k}×{v}" for k, v in items)
+
+    lines = []
+    if mech.get("turn_hint_lines") or mech.get("side_hint_lines"):
+        detail = []
+        if mech.get("turn_hint_lines"):
+            detail.append(f"回合开头 {mech['turn_hint_lines']} 行（{_top(mech.get('hints') or {})}）")
+        if mech.get("side_hint_lines"):
+            side = "；".join(f"{src}: {_top(cnt, 3)}"
+                            for src, cnt in sorted((mech.get("side_hints") or {}).items()))
+            detail.append(f"回合中 {mech['side_hint_lines']} 行（{side}）")
+        lines.append("提示注入：" + "；".join(detail))
+    if mech.get("blocked_total"):
+        lines.append(
+            f"时间盒闸：挡回 {mech['blocked_total']} 次"
+            f"（{_top(mech.get('blocked_by_tool') or {}, 6)}）；"
+            f"这一跑最多撞到第 {mech.get('blocked_max') or mech['blocked_total']} 次"
+        )
+    if mech.get("clamped"):
+        lines.append(f"回合截止夹钳：{mech['clamped']} 次（命令被压进本回合剩余时间）")
+    if mech.get("zero_action_stops"):
+        lines.append(f"零工具回合停：{mech['zero_action_stops']} 次（先要动作，再收本遍）")
+    if mech.get("queued"):
+        lines.append(f"排队：{mech['queued']} 次 status=queued（等并发槽）")
+    if not lines:
+        return []
+    return ["", "**机制读数**（本轮的日志行，一项一行）：", *[f"- {ln}" for ln in lines]]
+
+
 def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
             waste_tokens: int = 30_000) -> dict:
     """读库，返回 {parent, questions[], aggregate{}}。"""
@@ -413,6 +557,8 @@ def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
         )
         agg["missing_tools"] = ledger
         agg["env_snapshot"] = snapshot
+        # 机制读数：与分数表同源同库，避免"分数一张表、机制另开一摊"。
+        agg["mech"] = _mech_signals(conn, [q.project_id for q in questions])
         rot = _rotation_summary(conn, [q.project_id for q in questions])
         agg["rotations"] = rot["rotations"]
         agg["rotation_cold_tokens"] = rot["cold_extra_total"]
@@ -503,6 +649,7 @@ def render(data: dict) -> str:
         "",
         *([_missing_section(agg["missing_tools"], agg.get("env_snapshot") or {})]
           if ((agg.get("missing_tools") or {}).get("signals") or agg.get("env_snapshot")) else []),
+        *_mech_lines(agg.get("mech") or {}),
         f"**结论**：{verdict(agg)}",
     ]
     return "\n".join(lines)
