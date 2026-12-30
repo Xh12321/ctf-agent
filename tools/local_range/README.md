@@ -374,6 +374,12 @@ python3 tools/local_range/e2e_demo.py --keep --no-start-all --challenges 3 --tim
 `--challenges 6` + 2 槽 + 200 秒的实测：`跑过 ≥2 遍` 仍是 0（session 一直转到超时，
 覆盖 6 道 + 首遍就吃掉了全部时间，第二遍还没轮到）—— 这是**本地未能真触发**，不是已生效。
 
+**注意**：第十九个 / 第十八个为了把读数逼出来都设了 `CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0`，
+又用纯文本零工具剧本 —— 所以本地几乎总是 `zero_action_stop` 收场。
+**那是造出来的**，不能当成真靶场的原因分布；真靶场看 `遍末读数` 那行自己的括号内容。
+每种原因在什么条件下判定、会不会推进第二遍，见 `CAPABILITY-LOOP-2026-12-24.md` §35 的表
+（`engine/test_pass_end_criteria.py` 是它的可执行版本）。
+
 第十九个（2026-12-24，纯读数）：看"这一遍是怎么结束的"。第十八个回答了"停在第几遍"，
 这个回答"为什么停在那"——只有 `runtime_cap` 会把题推进第二遍，其余收尾都留在第一遍：
 

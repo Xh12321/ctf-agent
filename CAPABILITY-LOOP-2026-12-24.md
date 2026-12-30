@@ -885,3 +885,39 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
     **没验证的**：真靶场上 `runtime_cap` 出现的频率（本地剧本里恒为 0）。下一格就靠这行判：
     若真靶场 `runtime_cap` 也是 0、而 `本遍用时最长` 停在个位数百分比，那"8 道题只回两道"的根
     就在**收尾判据太早**（`zero_action_stop`/`graph_idle`/`empty_rounds` 之一），不在调度。
+35. **收尾判据表：每种 `completion_reason` 会不会把题推进第二遍（2026-12-24，纯判据核对 + 可执行表）**。
+    §33/§34 只说"只有 `runtime_cap` 会推进第二遍"，这一条把**每一条收尾路径**钉在代码位置上，
+    并写成可执行测试（`engine/test_pass_end_criteria.py`，10 条），免得代码改了表没改。
+
+    | 原因码 | 在哪判 | 触发条件 / 阈值 | 推进第二遍？ |
+    |---|---|---|---|
+    | `runtime_cap` | `engine/loop.py:4036`、`:4062`（还有 `benchmark_run_budget_sec` 那条） | `budget_elapsed >= runtime_hard`（`runtime_hard_stop_sec`）或达到单题时间预算；**且 `pass_budget_exhausted = ctf_clocks`** | **是**（唯一开关） |
+    | `turn_cap` | `loop.py:4040`、`:6637` | 回合数达到 `max_turns` | 否（留在第一遍） |
+    | `zero_action_stop` | `loop.py:5920`（判据在 `engine/zero_action.should_stop`） | 连续 `STOP_AFTER=6` 个零工具回合，**且已过最短猎面 `min_hunt_sec`**；先在第 `FORCE_AFTER=2` 个回合给"必须动手"的硬指令 | 否 |
+    | `empty_rounds` | `loop.py:5868` / `:6164`（`empty_streak >= 5`） | 连续 5 个"空回合"（秒回空、`tool_uses==0` 且文本极短） | 否 |
+    | `graph_idle` | `engine/escalation.py:49` + `engine/hunt_clock.py` 的 `graph_idle_pause_due` / `graph_idle_plans_due` | 图闲置超过阈值 / 空计划数到 `graph_idle_empty_plans`（默认 6） | 否 |
+    | `goal_reached` / `environment_blocked` / `entry_dead` / `wrong_flag_cap` 等 | `loop.py` / `benchmark.py` 各自处 | 通关、环境到期、入口死、错旗熔断 | 否 |
+
+    两条必须记住的实现细节（都在测试里钉了）：
+    - **`resolve_pass_state()` 不读 cfg 里的 `completion_reason`**，原因必须显式传入
+      （`benchmark._pass_info` 就是这么传的）。我第一次写测试就漏了这一点，导致 `runtime_cap` 判成"不推进"。
+    - 推进开关是 `pass_budget_exhausted = ctf_clocks` —— **只有 CTF 时钟**才认，红队/SRC 时钟不算；
+      且必须真的走到预算上限那一条分支，`turn_cap` 先触发的话 `pass_budget_exhausted` 永远是 False。
+
+    本地核对（纯函数，直接打印七种原因的三种字段）：
+    ```
+    runtime_cap        advanced=True  pass_n=2 allowed=True
+    turn_cap           advanced=False pass_n=1 allowed=True
+    graph_idle         advanced=False pass_n=1 allowed=True
+    empty_rounds       advanced=False pass_n=1 allowed=True
+    zero_action_stop   advanced=False pass_n=1 allowed=True
+    stall              advanced=False pass_n=1 allowed=True
+    run_end            advanced=False pass_n=1 allowed=True
+    zero_action: FORCE_AFTER=2 STOP_AFTER=6
+    ```
+    **对 §34 的一处订正（必须写下来）**：本地那四道题以 `zero_action_stop` 收场，
+    并不代表真靶场也这样 —— 本地为了造读数设了 `CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0`，
+    又用了**纯文本零工具**的剧本，等于同时满足了"连续 6 个零工具回合"和"已过最短猎面"。
+    真靶场里会话绝大多数回合都在调工具，`zero_action_stop` 基本不会触发。
+    所以 §34 的正确读法是："这条路径在本地是被我**造**出来的，能证明读数会动，**不能**证明真靶场是这个原因收尾。"
+    真靶场要靠 §34 的 `遍末读数` 行自己说话（那行里 `已收场 …（<原因> 次数…）` 就是分布）。
