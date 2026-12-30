@@ -6739,6 +6739,18 @@ def _with_timebox_gate(ctx, fn):
                 pass
             return _text(err, is_error=True)
         out = await fn(args)
+        # "连续多少发没碰目标"的读数（2026-12-24）：这里的包装层是全工具唯一入口，
+        # 所以计数放在这儿不会有漏网通道。判据直接用既有的 ACTION_TOOL_NAMES，不另起名单；
+        # 只打点（emit 一行），不拦、不改输出。
+        try:
+            from ..engine import target_touch as _tt
+
+            _tt_line = _tt.bump(ctx.project_id, name, is_action=(name in ACTION_TOOL_NAMES))
+            if _tt_line:
+                await emit(ctx.project_id, "log", {"level": "info", "message": _tt_line},
+                           run_id=getattr(ctx, "run_id", None))
+        except Exception:
+            pass
         # 回合中提示的可观测：这一发到底往输出里塞了哪几条（只记录，不改输出）。
         line = _flush_tool_hints(ctx, name)
         if line:

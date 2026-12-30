@@ -374,6 +374,24 @@ python3 tools/local_range/e2e_demo.py --keep --no-start-all --challenges 3 --tim
 `--challenges 6` + 2 槽 + 200 秒的实测：`跑过 ≥2 遍` 仍是 0（session 一直转到超时，
 覆盖 6 道 + 首遍就吃掉了全部时间，第二遍还没轮到）—— 这是**本地未能真触发**，不是已生效。
 
+第十七个（2026-12-24，纯读数）：看"连续多少发没碰目标"。用读税剧本最省事——它先写一次笔记、
+再连着读 8 次，正好把连发堆起来：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
+    --script tools/local_range/scenarios/read_tax_twice.json
+```
+
+实测（8.1 秒，23 条事件）读到两行：
+
+```
+🛈 连发读数：已经连续 8 发没碰目标（8 发里 read_file 7 发、write_file 1 发） —— 回合还在走，但靶面一点没动。
+🛈 连发读数：刚才连续 12 发没碰目标（12 发里 read_file 10 发、write_file 2 发），这一发（http_request）回到靶面上了。
+```
+
+判据是既有的 `ACTION_TOOL_NAMES`（不在里面就算没碰目标），阈值 8 发；只打点，不拦不改输出。
+命中 `🛈 连发读数` 行数 = 这一段"在自己身上打转"的次数。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
