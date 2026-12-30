@@ -473,10 +473,23 @@ async def _tool_output_blob(ctx, *, limit_events: int = 120) -> str:
         import glob as _glob
 
         raw_dir = _os.path.join(str(getattr(ctx, "workspace_dir", "") or ""), "raw")
-        for fp in sorted(_glob.glob(_os.path.join(raw_dir, "raw-*.txt")))[-60:]:
+        # 2026-12-30：原来 `sorted(glob)[-60:]` 是**按文件名（哈希）**取 60 个，
+        # 跑久了 raw 文件上百个时，真正刚写下的那个可能根本不在切片里 —— 实测丢过旗。
+        # 改成按 mtime 取最近 80 个；大文件读尾部（旗常在输出末尾）。
+        files = _glob.glob(_os.path.join(raw_dir, "raw-*.txt"))
+        try:
+            files.sort(key=lambda p: _os.path.getmtime(p))
+        except Exception:
+            files.sort()
+        for fp in files[-80:]:
             try:
+                size = _os.path.getsize(fp)
                 with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                    parts.append(f.read(200000))
+                    if size > 400000:
+                        f.seek(max(0, size - 400000))
+                        parts.append(f.read())
+                    else:
+                        parts.append(f.read(400000))
             except Exception:
                 continue
     except Exception:
@@ -2027,7 +2040,12 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             "status": _http_status_from_stdout(res.stdout, command),
             "exit_code": res.exit_code, "blocked": res.blocked,
             "reason": res.reason, "category": res.category,
-            "stdout_preview": res.stdout[:1500], "stderr_preview": res.stderr[:800],
+            # 2026-12-30：原来只存 1.5KB 预览且**不带 flag_hits**，于是"旗在输出
+            # 15KB 处"这种最常见的情况在旗闸门眼里等于"没出现过"（实测丢过一面真旗：
+            # docx XXE 读 /etc/passwd，dbrepl 那行在 3KB 之后，闸门判"编的"）。
+            "stdout_preview": (res.stdout or "")[:20000],
+            "stderr_preview": (res.stderr or "")[:800],
+            "flag_hits": flag_hits((res.stdout or "") + "\n" + (res.stderr or "")),
             "duration": getattr(res, "duration", None),
             "raw_stdout_path": str(getattr(res, "raw_stdout_path", "") or ""),
             "raw_stderr_path": str(getattr(res, "raw_stderr_path", "") or ""),
@@ -3718,7 +3736,11 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         # P68-1 旗闸门（rui-ctf-agent 的 CTF-ABACUS 做法）：旗必须在工具输出里真的出现过。
         # 只在命令入参里出现（模型自己 echo 的）或纯模型自述的，一律不交。
         try:
-            if not await _flag_appears_in_output(ctx, flag):
+            # 自动扫描（`_auto_flag_scan`）的候选是**代码从工具输出文本里扫出来的**，
+            # 它的出处就是输出本身；再拿"历史输出缓冲区"去复核只会因为截断而误杀。
+            # 用 ctx 上的私有集合传递来源，不用工具入参，避免模型自己声明"我是自动的"。
+            _auto_proven = flag in (getattr(ctx, "_auto_flag_proven", None) or set())
+            if not _auto_proven and not await _flag_appears_in_output(ctx, flag):
                 try:
                     await emit(ctx.project_id, "log", {
                         "level": "warn",
@@ -3726,10 +3748,14 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                     })
                 except Exception:
                     pass
+                _auto = bool((args or {}).get("auto"))
                 return _text(
-                    "⛔ 这个值没有出现在任何工具输出里（只在你的命令入参或自述中出现）——"
-                    "按规矩不交：它多半是你编出来的。"
-                    "先把旗从题目/附件/服务里真正读出来，工具输出里出现过再交。",
+                    ("⛔ 自动扫描到的值复核失败（历史输出缓冲区里没找到，多半是被截断了）——"
+                     "本次没交。用 read_file 回读那份原始输出，再带 evidence 手动交一次。"
+                     if _auto else
+                     "⛔ 这个值没有出现在任何工具输出里（只在你的命令入参或自述中出现）——"
+                     "按规矩不交：它多半是你编出来的。"
+                     "先把旗从题目/附件/服务里真正读出来，工具输出里出现过再交。"),
                     is_error=True,
                 )
         except Exception:
@@ -6283,6 +6309,14 @@ async def _auto_submit_flags(ctx, submitter, text: str, args=None) -> str:
             lines.append(f"【旗·自检】{c[:60]} → 这面旗在别的题上已经验过（跨题串味），本题不再重交")
             continue
         try:
+            # 记下"这个值是代码从工具输出里扫出来的"：旗闸门据此跳过
+            # "是否出现在输出里"的复核（那一步只会因缓冲区截断而误杀）。
+            try:
+                _prov = set(getattr(ctx, "_auto_flag_proven", None) or set())
+                _prov.add(c)
+                ctx._auto_flag_proven = _prov
+            except Exception:
+                pass
             res = await submitter({"flag": c, "host": getattr(ctx, "active_host", "") or "",
                                    "auto": True, "evidence": "代码自动扫描工具输出"})
         except Exception as e:  # 闸门/平台异常都不能把工具调用打崩
