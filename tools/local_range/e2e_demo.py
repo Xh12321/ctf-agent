@@ -200,6 +200,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=180.0, help="里层等待超时秒数")
     ap.add_argument("--workdir", default="", help="指定工作目录（默认临时目录）")
     ap.add_argument("--script", default="", help="mock 模型剧本 JSON（默认两轮：打题 → 交旗）")
+    ap.add_argument("--no-start-all", action="store_true",
+                    help="不主动 start_all，交给 autopilot 自己填槽（验「本遍候选」这类只读打点用）")
     ap.add_argument("--flag-count", type=int, default=1,
                     help="本题旗数（默认 1；验 reconcile 时要配 --pre-accepted，"
                          "否则一面不留会直接被判满分停跑）")
@@ -318,10 +320,15 @@ def main(argv: list[str] | None = None) -> int:
                       _timebox_stage(db_path, sub_id) == "over",
                       f"回拨 {args.backdate_minutes:g} 分钟")
 
-        st, started = _api(backend_port, f"/api/projects/{pid}/start_all", method="POST")
-        check.add("autopilot 起题成功", st == 200 and started.get("started") == ["local-sqli-01"],
-                  f"{st} {started.get('started')}")
-        check.mark(f"起题 {started.get('started')}")
+        if args.no_start_all:
+            # 交给 autopilot 自己填槽：这样第一跳就一定走 `candidates` 那一支，
+            # 「本遍候选」这类只读打点才有读数（start_all 会先把题全起满，槽位立刻归零）。
+            check.add("本轮跳过 start_all（交给 autopilot 填槽）", True, "--no-start-all")
+        else:
+            st, started = _api(backend_port, f"/api/projects/{pid}/start_all", method="POST")
+            check.add("autopilot 起题成功", st == 200 and started.get("started") == ["local-sqli-01"],
+                      f"{st} {started.get('started')}")
+            check.mark(f"起题 {started.get('started')}")
 
         # 等平台判对 + 容器收起（收口）
         judged = closed = False
