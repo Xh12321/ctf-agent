@@ -1811,6 +1811,18 @@ async def _interactive_wait_read(
     return sess.read()
 
 
+def _timebox_cap_error(ctx, tool: str) -> str:
+    """超支到 150% 后这一回合只再给 1 次动作（只挡 run_cmd / http_request）。"""
+    try:
+        from ..engine import timebox_cap
+
+        return timebox_cap.check(tool, getattr(ctx, "project", None),
+                                 str(getattr(ctx, "project_id", "") or ""),
+                                 str(getattr(ctx, "run_id", "") or ""))
+    except Exception:
+        return ""
+
+
 def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
     @tool(
         "run_cmd",
@@ -1830,6 +1842,9 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         halted = halt_if_full_score(ctx)
         if halted:
             return halted
+        _cap = _timebox_cap_error(ctx, "run_cmd")
+        if _cap:
+            return _text(_cap, is_error=True)
         if _caller_role() == "research":
             denied = research_command_error(str((args or {}).get("command") or ""))
             if denied:
@@ -2267,6 +2282,9 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         halted = halt_if_full_score(ctx)
         if halted:
             return halted
+        _cap = _timebox_cap_error(ctx, "http_request")
+        if _cap:
+            return _text(_cap, is_error=True)
         if _caller_role() == "research":
             denied = research_call_error("http_request", args)
             if denied:
