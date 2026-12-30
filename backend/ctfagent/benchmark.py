@@ -3333,7 +3333,28 @@ async def autopilot_tick(parent_id: str) -> dict:
         except Exception as e:
             print(f"[autopilot] watchdog 补齐失败: {e}")
 
+    # 饿死检测：题在排队/在跑但没人给它回合时，谁都不会知道（2026-12 那轮有一道题
+    # 只跑了 14 分钟就再没开局，收工时和"没开过局"长得一样）。这里只报，不动题。
+    starve_line = ""
+    try:
+        from .engine.starve_guard import sweep as _starve_sweep
+        _busy = {str((s or {}).get("id") or "") for s in (running or [])}
+        _busy |= {str(x or "") for x in (started or [])}
+        _starve = await _starve_sweep(
+            parent_id,
+            running_ids=_busy,
+            slots=int(getattr(getattr(manager, "ctf_sem", None), "limit", 0) or 0),
+            total=len(scope or []),
+        )
+        starve_line = str(_starve.get("line") or "")
+        if starve_line:
+            from .events import emit as _emit
+            await _emit(parent_id, "log", {"level": "warn", "message": starve_line})
+    except Exception as e:
+        print(f"[autopilot] 饿死检测跳过: {e}")
+
     return {
+        "starve": starve_line,
         "running": len(running),
         "started": len(started),
         "stopped": stopped,
