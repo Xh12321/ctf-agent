@@ -205,3 +205,55 @@ def test_errors_alone_are_enough_to_explain():
     msg = fl.reconcile(_proj(rows, platform=1))
     assert "重交一次" in msg and "判过重复" not in msg
     fs.reset()
+
+
+# ---- 换箱重打（2026-12-24）：旧值作废之后，别重走全链 ----
+
+def test_epoch_change_tells_it_to_verify_with_one_shot_first():
+    rows = [_row("accepted", surface="cos-keys", epoch=0),
+            _row("accepted", surface="db-dump", epoch=0)]
+    p = _proj(rows, epoch=1)
+    msg = fl.epoch_note(p)
+    assert "换箱重打" in msg and "2 条" in msg and "epoch=1" in msg
+    assert "不要重走全链" in msg
+    assert "一发" in msg and "断点" in msg
+    assert "不要直接复交" in msg
+
+
+def test_no_epoch_no_guess():
+    rows = [_row("accepted", surface="a", epoch=0)]
+    assert fl.epoch_note(_proj(rows)) == ""              # 没 epoch 概念：不说话
+    assert fl.epoch_note({}) == ""
+
+
+def test_same_epoch_is_silent():
+    rows = [_row("accepted", surface="a", epoch=2)]
+    assert fl.epoch_note(_proj(rows, epoch=2)) == ""
+
+
+def test_cleared_ledger_without_rows_still_speaks():
+    cfg = _proj([], epoch=3)
+    cfg["config"]["flag_epoch_cleared"] = True
+    msg = fl.epoch_note(cfg)
+    assert "被清零" in msg and "epoch=3" in msg and "不要重走全链" in msg
+
+
+def test_epoch_note_is_wired_into_the_brief():
+    src = (REPO / "backend/ctfagent/agents/prompts.py").read_text(encoding="utf-8")
+    assert "from ..flag_ledger import epoch_note as _epoch_note" in src
+    i = src.index("from ..flag_ledger import epoch_note as _epoch_note")
+    assert "_epoch_note(project or cfg)" in src[i:i + 400]
+
+
+def test_brief_composition_really_contains_the_epoch_line():
+    """组合层证据：`build_brief()` 的产物里真有这一行（不是只在纯函数里存在）。"""
+    from backend.ctfagent.agents.prompts import build_brief
+
+    proj = {"id": "p1", "config": {
+        "objective": "flag", "flag_count": 2, "instance_epoch": 2,
+        "flag_ledger": [{"h": "abc", "v": "accepted", "surface": "cos-keys",
+                         "awarded": 100, "ts": 1000.0, "epoch": 1}],
+    }}
+    txt = build_brief(proj, None)
+    assert "旧实例值 1 条" in txt          # 账本行先说了它是旧值
+    assert "换箱重打" in txt and "不要重走全链" in txt

@@ -523,7 +523,45 @@ def reconcile(project: Any, *, platform: int | None = None, project_id: str = ""
     return ""
 
 
+# ------------------------------------------------------ 换箱重打（2026-12-24）
+#
+# T-Vuls 那轮 22 分钟处换箱（`instance_epoch` 变了）：账本里上一实例的 accepted 全部作废，
+# 但"作废"不等于"要重走全链"。实测的浪费有两种：
+#   - 把旧值直接复交（判错 + 污染错旗账本）；
+#   - 从入口把整条链重打一遍（明明壳/令牌还在，一发就能验回来）。
+# 这里只补一句"先一发验证、别重走全链"，与 `engine/state_loss.py` 分工：
+# 那条靠"文件读不到了"这个**信号**触发，讲的是"别信旧值"；这条靠 **epoch 变化**触发，
+# 讲的是"旧值作废之后怎么以最低成本接上"。
+
+def epoch_note(project: Any) -> str:
+    """换箱（`instance_epoch` 变了 / 被清零）时返回一句"先一发验证、别重走全链"；否则空串。
+
+    判据只用两个已有的东西：账本行上的 `epoch` 与配置里的 `flag_epoch_cleared`。
+    没有 epoch 概念的项目（老库/非托管局）一律返回空串 —— 不猜。
+    """
+    cfg = _cfg_of(project)
+    epoch = _epoch_of(cfg)
+    if epoch is None:
+        return ""
+    rows = entries(cfg)
+    stale = [r for r in rows if "epoch" in r and r.get("epoch") != epoch]
+    cleared = bool(cfg.get("flag_epoch_cleared"))
+    if not stale and not cleared:
+        return ""
+    if stale:
+        head = (f"⚠ 换箱重打：账本里有 **{len(stale)} 条**上一实例的回执（当前 epoch={epoch}），"
+                "这些值平台已经不认。")
+    else:
+        head = (f"⚠ 换箱重打：本题的账本在换箱时被清零（当前 epoch={epoch}），"
+                "上一实例的进度一律作废。")
+    return (head
+            + "**不要重走全链**：先用**一发**验证旧立足点/旧入口还在不在"
+            "（入口打一次指纹、壳上跑一条 `id` 或 `ls`），在就从上次的断点直取；"
+            "不在才从入口重来。旧值不要直接复交 —— 会被判错，还会污染错旗账本。")
+
+
 __all__ = ["LEDGER_KEY", "MAX_ENTRIES", "VERDICTS", "SURFACE_MAX", "value_hash",
            "looks_like_extraction_artifact", "closing_claim_warning", "partial_state",
            "remaining_fields", "partial_close_warning", "surface_of", "entries",
-           "record", "summary", "summary_line", "platform_correct", "reconcile"]
+           "record", "summary", "summary_line", "platform_correct", "reconcile",
+           "epoch_note"]

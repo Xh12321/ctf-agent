@@ -885,6 +885,15 @@ def build_brief(project: dict | None, graph: dict | None = None) -> str:
                                        project_id=str((project or {}).get("id") or ""))
             if _recon:
                 ledger_line = (ledger_line + "\n" + _recon) if ledger_line else _recon
+            # 换箱：旧值作废之后怎么以最低成本接上（别重走全链）。
+            try:
+                from ..flag_ledger import epoch_note as _epoch_note
+
+                _ep = _epoch_note(project or cfg)
+                if _ep:
+                    ledger_line = (ledger_line + "\n" + _ep) if ledger_line else _ep
+            except Exception:
+                pass
         except Exception:
             ledger_line = ""
     ctf_block = ""
