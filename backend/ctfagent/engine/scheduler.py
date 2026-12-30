@@ -108,18 +108,27 @@ async def _write_intent_steer(intent_id: str, message: str) -> None:
 
 
 async def acquire_slot_fifo(project_id: str, sem) -> None:
-    """按项目 queued_at 的提交顺序拿并发槽。暂停、删除、超时走句柄释放。"""
+    """按**饿度**（累计等待 + 本轮等待）拿并发槽。暂停、删除、超时走句柄释放。
+
+    2026-12-31：原来按 `queued_at` 纯 FIFO，而每次状态迁移都会把它重置 ——
+    僵尸被救援改回排队时带着全新的排队时刻回到队尾，**救活了却永远轮不到槽**
+    （真平台那轮有题 14 分钟后再没回合）。现在按 `engine/queue_order.py` 的饿度排：
+    反复排队却没拿到槽的题，饿度一直涨，迟早压过刚进队的题。
+    """
+    import time as _time
+
     from ..db import db
+    from . import queue_order
 
     while True:
         async with _QUEUE_LINE:
-            row = await db.fetchone(
-                """SELECT id FROM projects
-                   WHERE status='queued' AND IFNULL(archived,0)=0
-                   ORDER BY COALESCE(queued_at, updated_at) ASC
-                   LIMIT 1"""
+            rows = await db.fetchall(
+                """SELECT id, waited_total, first_queued_at, queued_at, updated_at
+                   FROM projects
+                   WHERE status='queued' AND IFNULL(archived,0)=0"""
             )
-            head = str((row or {}).get("id") or "")
+            head = queue_order.pick_next(
+                [dict(r) for r in (rows or [])], now=_time.time())
             if head in ("", project_id):
                 await sem.acquire()
                 return

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from pathlib import Path
 
 from ..config import settings
@@ -168,13 +169,25 @@ def cancel_project_status(
 
 
 async def resume_queued(manager) -> int:
-    """重启后按提交顺序把仍在排队的项目重新放进并发槽。"""
+    """重启后把仍在排队的项目重新放进并发槽 —— 按饿度（累计等待 + 本轮等待）叫号。
+
+    一开始的几道题谁先谁后不重要（这一轮都会进队），但一旦并发槽是满的，
+    后面再 start 的题就靠这个顺序决定了；所以这里与 `scheduler.acquire_slot_fifo`
+    用同一套口径（见 `engine/queue_order.py`）。
+    """
     from ..db import db
 
     rows = await db.fetchall(
-        """SELECT id FROM projects
-           WHERE status='queued' AND IFNULL(archived,0)=0
-           ORDER BY COALESCE(queued_at, updated_at) ASC"""
+        """SELECT id, waited_total, first_queued_at, queued_at, updated_at
+           FROM projects
+           WHERE status='queued' AND IFNULL(archived,0)=0"""
+    )
+    from . import queue_order as _qo
+
+    _now = time.time()
+    rows = sorted(
+        [dict(r) for r in (rows or [])],
+        key=lambda r: (-_qo.hunger(r, _now), _qo.wait_since(r), str(r.get("id") or "")),
     )
     started = 0
     for row in rows:

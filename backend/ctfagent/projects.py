@@ -318,14 +318,23 @@ async def update_status(pid: str, status: str) -> None:
     if status == "queued":
         await db.execute(
             """UPDATE projects SET status=?, updated_at=?,
-                   queued_at=COALESCE(queued_at, ?)
+                   queued_at=COALESCE(queued_at, ?),
+                   first_queued_at=COALESCE(first_queued_at, ?)
                WHERE id=?""",
-            (status, ts, ts, pid),
+            (status, ts, ts, ts, pid),
         )
         return
+    # 离开排队：把这一轮排了多久累加进饿度，再清零本轮起点。
+    # 这样"反复排队但始终没拿到槽"的题饿度一直涨，迟早压过刚进队的题
+    # （见 engine/queue_order.py：救活≠拿到槽）。
     await db.execute(
-        "UPDATE projects SET status=?, updated_at=?, queued_at=NULL WHERE id=?",
-        (status, ts, pid),
+        """UPDATE projects SET status=?, updated_at=?, queued_at=NULL,
+               waited_total=IFNULL(waited_total, 0) +
+                   CASE WHEN first_queued_at IS NOT NULL
+                        THEN MAX(0.0, ? - first_queued_at) ELSE 0 END,
+               first_queued_at=NULL
+           WHERE id=?""",
+        (status, ts, ts, pid),
     )
 
 

@@ -479,6 +479,11 @@ class Database:
             ("category", "TEXT"),
             ("archived", "INTEGER NOT NULL DEFAULT 0"),
             ("queued_at", "REAL"),
+            # 饿度两列，见 engine/queue_order.py：
+            #   waited_total   累计在排队里待过的时间（离开排队时累加，只增不减）
+            #   first_queued_at 本轮排队从什么时候开始（进队盖戳，离开清零）
+            ("first_queued_at", "REAL"),
+            ("waited_total", "REAL"),
             ("vendor_id", "TEXT"),
         ):
             if name not in pcols:
