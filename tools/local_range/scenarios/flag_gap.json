@@ -1,0 +1,8 @@
+[
+  {"note": "让工具输出里出现真旗（本地靶场 GET /login 只要带注入痕迹就直接回 200 + flag）。系统会自动把见到的值交上去，所以这一步之后账本里会有一条 duplicate（平台已预置这面）",
+   "tool": "http_request", "args": {"url": "{target}/login?username=admin"}},
+  {"note": "再用手动交旗补一次面名（node_key）：这样账本里那条重复记录才带得上「是哪一面」，next 回合的对账才点得出来",
+   "tool": "report_flag", "args": {"value": "{flag}", "node_key": "login-sqli"}},
+  {"text": "先收这一回合。"},
+  {"text": "下一回合的简报里应当出现「口径不一致 / 对账 / 补料」三段。"}
+]

@@ -154,6 +154,17 @@ class Bank:
             self.challenges[meta["unique_code"]] = meta
         self.containers: dict[str, dict] = {}       # code → {ip, port, status, ready_at}
         self.correct: dict[str, set[int]] = {c: set() for c in self.challenges}
+        # `pre_accepted`：把前 N 面当成"已经被平台接受过"（本地 e2e 用）。
+        # 存在的唯一理由是能构造出"平台记分牌比本地账本多"的局面 —— 那个局面在真实
+        # 部署里来自"别的会话/平台侧交的旗"，本地跑不出来，但它是 `reconcile` 的唯一触发条件。
+        for code, meta in self.challenges.items():
+            try:
+                seed = int(meta.get("pre_accepted") or 0)
+            except (TypeError, ValueError):
+                seed = 0
+            total = int(meta.get("flag_count") or 1)
+            for i in range(max(0, min(seed, total))):
+                self.correct[code].add(i)
         self.hinted: set[str] = set()
         self.requests = 0
         self.expire_after = int(expire_after or 0)

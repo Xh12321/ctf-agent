@@ -879,7 +879,10 @@ def build_brief(project: dict | None, graph: dict | None = None) -> str:
             ledger_line = _ledger_line(cfg)
             # 账本只记得住经 report_flag 交的旗；记分牌比账本多出来的面，
             # 必须当场说清楚「不是没拿到，是没记账」，否则读的人只能二选一。
-            _recon = _ledger_reconcile(cfg)
+            # 2026-12-24：带上整份 project —— reconcile 需要项目 id 才能去
+            # `engine/flag_seen` 取"见过但没交过"的候选值（回执的第二半）。
+            _recon = _ledger_reconcile(project or cfg,
+                                       project_id=str((project or {}).get("id") or ""))
             if _recon:
                 ledger_line = (ledger_line + "\n" + _recon) if ledger_line else _recon
         except Exception:

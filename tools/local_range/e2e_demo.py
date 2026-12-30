@@ -200,6 +200,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=180.0, help="里层等待超时秒数")
     ap.add_argument("--workdir", default="", help="指定工作目录（默认临时目录）")
     ap.add_argument("--script", default="", help="mock 模型剧本 JSON（默认两轮：打题 → 交旗）")
+    ap.add_argument("--flag-count", type=int, default=1,
+                    help="本题旗数（默认 1；验 reconcile 时要配 --pre-accepted，"
+                         "否则一面不留会直接被判满分停跑）")
+    ap.add_argument("--pre-accepted", type=int, default=0,
+                    help="把前 N 面当成平台已接受（构造\"记分牌比账本多\"的局面，"
+                         "验 reconcile 的回执第二半）")
     ap.add_argument("--backdate-minutes", type=float, default=0.0,
                     help="把子题的 created_at 往前推这么多分钟（>22.5 即可让时间盒进入 over，"
                          "用来在本地真题链路上验「超支硬闸」）")
@@ -229,7 +235,12 @@ def main(argv: list[str] | None = None) -> int:
         "unique_code": "local-sqli-01",
         "description": "本地演示题：登录口 SQL 注入",
         "difficulty": "easy", "level": 1, "total_score": 250,
-        "flags": [flag], "addrs": [challenge_addr], "ctf_category": "web",
+        # 只有第一面是本地靶场真的会吐出来的；其余是"我们碰不到的旗"，
+        # 用来构造"平台已接受、账本没有"的局面。
+        "flags": [flag] + [f"flag{{local_demo_extra_{i}_{os.urandom(3).hex()}}}"
+                           for i in range(max(0, int(args.flag_count or 1) - 1))],
+        "addrs": [challenge_addr], "ctf_category": "web",
+        "pre_accepted": int(args.pre_accepted or 0),
     }])
     stub, _b, token = STUB.serve(0, bank=bank)
     threading.Thread(target=lambda: stub.serve_forever(0.05), daemon=True).start()

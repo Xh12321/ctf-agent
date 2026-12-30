@@ -497,6 +497,20 @@ async def _tool_output_blob(ctx, *, limit_events: int = 120) -> str:
     return "\n".join(parts)
 
 
+def _note_flag_seen(ctx, hits, *, where: str = "") -> None:
+    """把工具输出里的候选旗记进 `engine/flag_seen`（只存哈希 + 来处，不存原文）。
+
+    对账用：平台记分牌比账本多出几面时，这些"见过但从没交过"的值就是唯一能补的料。
+    任何异常都吞掉 —— 记账设施不能反过来弄挂工具。
+    """
+    try:
+        from ..engine import flag_seen
+
+        flag_seen.note(getattr(ctx, "project_id", ""), hits, where=where)
+    except Exception:
+        pass
+
+
 _FLAG_LIKE_RE = re.compile(r"[A-Za-z0-9_]{2,16}\{[ -~]{4,200}?\}")
 
 
@@ -2172,6 +2186,7 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             "output_limit": dict(getattr(res, "output_limit", None) or {}),
         }
         await emit(ctx.project_id, "tool_result", payload, run_id=ctx.run_id)
+        _note_flag_seen(ctx, payload.get("flag_hits"), where="run_cmd")
         try:
             from ..config import settings as _st
             dur = float(getattr(res, "duration", 0) or 0)
@@ -2543,6 +2558,7 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             # outsum 落盘的 raw 文件兜底；一旦没落盘（缓存命中/大响应）真旗会被误拒。
             "body": _body[:4000], "flag_hits": flag_hits(_body),
         }, run_id=ctx.run_id)
+        _note_flag_seen(ctx, flag_hits(_body), where=f"http {str(url)[:48]}")
         if res.get("blocked"):
             return _text(res["error"], is_error=True)
         if res.get("error"):

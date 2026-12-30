@@ -448,8 +448,29 @@ def platform_correct(project: Any) -> int | None:
     return None
 
 
-def reconcile(project: Any, *, platform: int | None = None) -> str:
-    """账本 accepted 与平台记分牌对不上时，返回一句说明；对得上（或没数据）返回空串。"""
+def _observed_pending(project: Any, cfg: dict, project_id: str = "") -> list[dict]:
+    """账本里没有、但工具输出里出现过的候选值（哈希 + 来处）。取不到就返回空列表。"""
+    pid = str(project_id or "")
+    if not pid and isinstance(project, dict):
+        pid = str(project.get("id") or "")
+    if not pid:
+        return []
+    try:
+        from .engine import flag_seen
+
+        known = {str(r.get("h") or "") for r in entries(cfg)}
+        return flag_seen.pending(pid, known)
+    except Exception:
+        return []
+
+
+def reconcile(project: Any, *, platform: int | None = None, project_id: str = "") -> str:
+    """账本 accepted 与平台记分牌对不上时，返回一句说明；对得上（或没数据）返回空串。
+
+    平台多出来的那几面，账本**补不出是哪一面**（它们没经过 `report_flag`）。能补的是
+    另一类证据：工具输出里出现过、却从没交过的候选值（`engine/flag_seen.py` 记的哈希）。
+    有就点名让它去核对原文；没有就直说"这轮没有能补的料"，别让人以为还有暗账。
+    """
     pc = platform_correct(project) if platform is None else platform
     if pc is None:
         return ""
@@ -460,10 +481,41 @@ def reconcile(project: Any, *, platform: int | None = None) -> str:
     acc = int(summary(project).get("accepted") or 0)
     if pc > acc:
         gap = pc - acc
-        return (f"⚠ 口径不一致：平台记分牌 **{pc} 面**已接受，本地账本只有 **{acc} 面**。"
-                f"差的 {gap} 面不是没拿到，是**没记账**（平台侧交的 / 上一片会话交的 / 换箱前交的）。"
-                "后果：账本里的「面」清单不完整，**不能拿它去排除还没打的面**。"
-                "先从记分牌取「还缺哪几面」，再决定往哪打；以后交旗务必带 `node_key`，账本才补得回来。")
+        msg = (f"⚠ 口径不一致：平台记分牌 **{pc} 面**已接受，本地账本只有 **{acc} 面**。"
+               f"差的 {gap} 面不是没拿到，是**没记账**（平台侧交的 / 上一片会话交的 / 换箱前交的）。"
+               "后果：账本里的「面」清单不完整，**不能拿它去排除还没打的面**。"
+               "先从记分牌取「还缺哪几面」，再决定往哪打；以后交旗务必带 `node_key`，账本才补得回来。")
+        cfg = _cfg_of(project)
+        # 差距里能对上账的部分：判过重复的面（平台早就有了）+ 平台报错的面（重交就能补）。
+        rows = entries(cfg)
+        dup_surfaces = {str(r.get("surface") or "").strip() for r in rows
+                        if str(r.get("v") or "") == "duplicate" and str(r.get("surface") or "").strip()}
+        err_surfaces = {str(r.get("surface") or "").strip() for r in rows
+                        if str(r.get("v") or "") == "error" and str(r.get("surface") or "").strip()}
+        explained = dup_surfaces | err_surfaces
+        if explained:
+            dup_n, err_n = len(dup_surfaces), len(err_surfaces)
+            left = max(0, gap - len(explained))
+            bits = []
+            if dup_n:
+                bits.append(f"判过重复的 {dup_n} 面（平台早就有了，**别再打**）")
+            if err_n:
+                bits.append(f"平台报错的 {err_n} 面（**重交一次**就能补上账）")
+            msg += ("\n对账：差的 %d 面里有 %d 面在账本里留过痕迹 —— %s；"
+                    % (gap, len(explained), "；".join(bits)))
+            if left:
+                msg += f"剩下 {left} 面没有任何痕迹，只能靠自己打出来。"
+        cand = _observed_pending(project, cfg, project_id)
+        if cand:
+            names = "、".join(
+                f"`{c['h']}`" + (f"（{c['where']}）" if c.get("where") else "") for c in cand)
+            msg += (f"\n补料：另有 **{len(cand)} 个候选值**在工具输出里出现过、却从没交过（哈希 {names}）——"
+                    "它们很可能就是差的那几面。原文就在 `flag_hits` 与 raw 文件里：**先核对、再交**，"
+                    "别照着哈希猜，也别为了对齐数字去补写账本行。")
+        else:
+            msg += ("\n补料：这一轮没有记录到未交的候选值（工具输出里没出现像旗的串），"
+                    "差的那几面只能靠平台回执 —— 别自己编一个值去试。")
+        return msg
     if acc > pc:
         return (f"⚠ 口径不一致：本地账本 **{acc} 面** accepted，平台记分牌只有 **{pc} 面**。"
                 "账本里混进了旧实例/已被重置的值。**以记分牌为准** —— "

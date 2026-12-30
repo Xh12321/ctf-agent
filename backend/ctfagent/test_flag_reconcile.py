@@ -25,6 +25,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from backend.ctfagent import flag_ledger as fl  # noqa: E402
+from backend.ctfagent.engine import flag_seen as fs  # noqa: E402
 
 
 def _proj(rows, *, epoch=None, platform=None):
@@ -126,7 +127,81 @@ def test_error_verdict_is_recorded_and_deduped(monkeypatch):
 def test_wiring_in_brief_and_report_flag():
     prompts = (REPO / "backend/ctfagent/agents/prompts.py").read_text(encoding="utf-8")
     i = prompts.index("from ..flag_ledger import reconcile as _ledger_reconcile")
-    assert "_ledger_reconcile(cfg)" in prompts[i:i + 900]
+    # 2026-12-24：改成传整份 project + 项目 id（reconcile 要靠 id 去取未交的候选值）
+    assert "_ledger_reconcile(project or cfg" in prompts[i:i + 1200]
     tools = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
     j = tools.index('verdict="error"')
     assert "dedupe_s=300.0" in tools[j:j + 400]
+
+
+# ---- 回执的第二半（2026-12-24）：账本补不出面，就用"见过但没交过"的候选值补 ----
+
+def test_gap_points_at_observed_but_unsubmitted_values():
+    fs.reset()
+    fs.note("p1", ["flag{seen-but-never-sent}"], where="http http://10.0.171.18:80/api/flag")
+    p = _proj([_row("accepted", surface="cos-keys")], platform=2)
+    msg = fl.reconcile(p)
+    assert "补料" in msg
+    assert fl.value_hash("flag{seen-but-never-sent}") in msg
+    assert "10.0.171.18:80" in msg
+    assert "先核对、再交" in msg and "别为了对齐数字去补写账本行" in msg
+    fs.reset()
+
+
+def test_gap_says_so_when_there_is_nothing_to_add():
+    fs.reset()
+    p = _proj([_row("accepted", surface="cos-keys")], platform=2)
+    msg = fl.reconcile(p)
+    assert "没有记录到未交的候选值" in msg
+    assert "别自己编一个值" in msg
+
+
+def test_candidates_already_in_the_ledger_do_not_count():
+    fs.reset()
+    value = "flag{already-accepted}"
+    fs.note("p1", [value])
+    p = _proj([_row("accepted", surface="cos-keys", h=fl.value_hash(value))], platform=2)
+    msg = fl.reconcile(p)
+    assert "没有记录到未交的候选值" in msg
+    fs.reset()
+
+
+def test_no_gap_no_extra_noise():
+    fs.reset()
+    fs.note("p1", ["flag{x}"])
+    p = _proj([_row("accepted", surface="a")], platform=1)
+    assert fl.reconcile(p) == ""
+    fs.reset()
+
+
+def test_tools_record_observed_values_on_both_paths():
+    """接线锚定：run_cmd 与 http_request 落完 events 就把候选值记进 flag_seen。"""
+    src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
+    assert src.count("_note_flag_seen(") == 3        # 定义一处 + 两处调用
+    assert 'where="run_cmd"' in src
+    assert 'where=f"http {str(url)[:48]}"' in src
+
+
+def test_gap_explains_what_the_ledger_can_account_for():
+    """差的几面里，判过重复的面 = 平台早就有（别再打）；平台报错的面 = 重交就能补。"""
+    fs.reset()
+    rows = [
+        _row("accepted", surface="cos-keys"),
+        _row("duplicate", surface="db-dump", h="d1"),
+        _row("error", surface="api-flag", h="e1"),
+    ]
+    p = _proj(rows, platform=4)
+    msg = fl.reconcile(p)
+    assert "对账" in msg and "差的 3 面里有 2 面" in msg
+    assert "判过重复的 1 面" in msg and "别再打" in msg
+    assert "平台报错的 1 面" in msg and "重交一次" in msg
+    assert "剩下 1 面没有任何痕迹" in msg
+    fs.reset()
+
+
+def test_errors_alone_are_enough_to_explain():
+    fs.reset()
+    rows = [_row("error", surface="api-flag", h="e1")]
+    msg = fl.reconcile(_proj(rows, platform=1))
+    assert "重交一次" in msg and "判过重复" not in msg
+    fs.reset()
