@@ -53,12 +53,23 @@ FREE_TOOLS = (
 )
 
 _COUNT: dict[tuple[str, str], int] = {}
+# 被挡回去的次数（按 run 累计）：这是**唯一**能数出"超支后一直在撞闸"的地方 ——
+# 被挡的调用不落 tool_result（没干活就不该进证据），所以不记就完全看不见。
+_BLOCKED: dict[tuple[str, str], int] = {}
 _LOCK = threading.Lock()
 
 
 def reset() -> None:
     with _LOCK:
         _COUNT.clear()
+        _BLOCKED.clear()
+
+
+def blocked(project_id, run_id) -> int:
+    """这一路（project+run）被这道闸挡回去过几次。"""
+    key = (str(project_id or ""), str(run_id or ""))
+    with _LOCK:
+        return int(_BLOCKED.get(key, 0) or 0)
 
 
 def reset_turn(project_id: str, run_id: str) -> None:
@@ -103,6 +114,8 @@ def check(tool: str, project, project_id: str, run_id: str, *,
         n = _COUNT[key]
     if n <= ACTIONS_PER_TURN:
         return ""
+    with _LOCK:
+        _BLOCKED[key] = _BLOCKED.get(key, 0) + 1
     return (
         f"⏱ 时间盒已超支（≥150%）：本回合的动作预算只有 {ACTIONS_PER_TURN} 次，已经用完。"
         "现在只剩收尾：把这一回合已经拿到的可复核事实写进 FINDINGS/evidence，"
@@ -116,5 +129,11 @@ def stats() -> dict:
         return {f"{pid}#{rid}": n for (pid, rid), n in _COUNT.items() if n}
 
 
+def blocked_stats() -> dict:
+    with _LOCK:
+        return {f"{pid}#{rid}": n for (pid, rid), n in _BLOCKED.items() if n}
+
+
 __all__ = ["CAP_AT_STAGE", "ACTIONS_PER_TURN", "GATED_TOOLS", "FREE_TOOLS",
-           "stage_of", "check", "stats", "reset", "reset_turn"]
+           "stage_of", "check", "stats", "blocked_stats", "blocked", "reset",
+           "reset_turn"]

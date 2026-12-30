@@ -6500,6 +6500,18 @@ def _with_timebox_gate(ctx, fn):
     async def wrapper(args):
         err = _timebox_cap_error(ctx, name)
         if err:
+            # 被挡的调用**不落 tool_result**（没干活就不该进证据），所以这一行是
+            # 复盘里唯一能数出"超支后一直在撞闸"的地方。带上累计次数，一眼看得出是第几次。
+            try:
+                from ..engine import timebox_cap as _tc
+
+                _hit = _tc.blocked(getattr(ctx, "project_id", ""), getattr(ctx, "run_id", ""))
+                await emit(ctx.project_id, "log", {
+                    "level": "warn",
+                    "message": f"⏱ 动作被时间盒闸挡回（{name}，本跑第 {_hit} 次）：只允许收尾。",
+                }, run_id=getattr(ctx, "run_id", None))
+            except Exception:
+                pass
             return _text(err, is_error=True)
         out = await fn(args)
         # 回合中提示的可观测：这一发到底往输出里塞了哪几条（只记录，不改输出）。

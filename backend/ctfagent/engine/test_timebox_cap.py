@@ -114,6 +114,33 @@ def test_budget_comes_back_every_turn():
     assert "时间盒已超支" in tc.check("run_cmd", p, "p2", "r2")
 
 
+def test_blocked_calls_are_countable_per_run():
+    """被挡的调用不落 tool_result，所以必须另有一本账 —— 否则"超支后一直撞闸"看不见。"""
+    tc.reset()
+    p = _project(elapsed_ratio=2.0)
+    assert tc.blocked("p1", "r1") == 0
+    assert tc.check("run_cmd", p, "p1", "r1") == ""        # 放行那次不算
+    for i in range(1, 4):
+        assert "时间盒已超支" in tc.check("delegate", p, "p1", "r1")
+        assert tc.blocked("p1", "r1") == i
+    # 分路记账：别的 run 不受影响
+    assert tc.blocked("p1", "r2") == 0
+    assert tc.blocked_stats() == {"p1#r1": 3}
+    # 回合重置不清这本账（它记的是"这一跑撞了多少次"，不是本回合额度）
+    tc.reset_turn("p1", "r1")
+    assert tc.blocked("p1", "r1") == 3
+
+
+def test_every_block_emits_one_log_line():
+    """挡回时要落一行日志（带第几次）：这是复盘唯一的入口。"""
+    src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
+    i = src.index("def _with_timebox_gate(ctx, fn)")
+    block = src[i:i + 2000]
+    assert "动作被时间盒闸挡回" in block
+    assert "_tc.blocked(" in block
+    assert '"message": f"⏱ 动作被时间盒闸挡回' in block
+
+
 def test_tool_lists_only_name_real_tools():
     """清单漂移守门：两个清单里的每个名字都必须是 `tools.py` 里真有的工具。
 
