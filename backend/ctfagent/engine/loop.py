@@ -7682,6 +7682,18 @@ async def _tail_resume_note(project_id: str, *, min_age: float = 20.0) -> str:
         _pend_name = ((v.get("pending") or {}) or {}).get("name") if v.get("pending") else ""
         if _pend_name and tail_resume.is_bookkeeping(_pend_name):
             v = {"reason": "", "pending": None, "silence": float(v.get("silence") or 0)}
+        # 与"造工具成本"互斥：pending 是一条**本地脚本/源码写入**、且最近连续在造工具时，
+        # 不该让模型"原样重放"这一发 —— 那正是 tooling_cost 要它停下的动作。
+        if v.get("pending"):
+            try:
+                from . import tooling_cost as _tc
+
+                _pend = v.get("pending") or {}
+                if _tc.is_authoring(_pend.get("name"), _pend.get("args") or {}) \
+                        and _tc.streak(items) >= _tc.STREAK_MIN:
+                    v = {"reason": "", "pending": None, "silence": float(v.get("silence") or 0)}
+            except Exception:
+                pass
         note = tail_resume.line(v)
         # 同一条命令反复被砍：第 2 次起必须升级（否则就是每回合再等一个完整超时）。
         if note and str(v.get("reason") or "") == "cut_mid_action":

@@ -207,7 +207,7 @@
 | 题目给了多架构 libc / 需要交叉调试（ARM/MIPS 固件） | `python3 {T}/tools/pwnkit.py info <firmware-binary>` | qemu-user-static + gdb-multiarch 已在镜像里；先 `info` 认架构再选 qemu 参数 |
 | 需要符号执行/约束求解才有解（迷宫、校验、VM 题） | `python3 {T}/tools/deskb.py doc CTF实战配方` | z3 已在 venv（`import z3`）；把校验逻辑翻成约束，别暴力枚举 |
 
-## 未收录路由的工具（163 个，需补触发形状）
+## 未收录路由的工具（164 个，需补触发形状）
 
 - `tools/ab_partition.py`
 - `tools/backfill_hints.py`
@@ -343,6 +343,7 @@
 - `tools/local_range/start_pacebench.py`
 - `tools/make_hosted_seed.py`
 - `tools/migrate_skill_refs.py`
+- `tools/notecheck.py`
 - `tools/protocol/calib.py`
 - `tools/protocol/protolib.py`
 - `tools/protocol/query.py`
