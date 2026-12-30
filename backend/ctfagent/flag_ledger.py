@@ -317,8 +317,13 @@ async def record(
     awarded: float = 0.0,
     source: str = "",
     now: float | None = None,
+    dedupe_s: float = 0.0,
 ) -> None:
-    """追加一条回执。任何异常都吞掉 —— 账本是观测设施，不能反过来弄挂交旗。"""
+    """追加一条回执。任何异常都吞掉 —— 账本是观测设施，不能反过来弄挂交旗。
+
+    `dedupe_s > 0` 时，若上一条的身份（同值哈希 + 同 verdict）就在这么久以内，
+    这次不写 —— 平台连续报错（网络抖动）不该把 200 条上限里的 accepted 挤掉。
+    """
     if not pid or not str(value or "").strip():
         return
     verdict = verdict if verdict in VERDICTS else "error"
@@ -336,6 +341,15 @@ async def record(
             "awarded": float(awarded or 0.0),
             "ts": float(now if now is not None else time.time()),
         }
+        if dedupe_s and rows:
+            last = rows[-1]
+            try:
+                gap = row["ts"] - float(last.get("ts") or 0.0)
+            except (TypeError, ValueError):
+                gap = 1e9
+            if (str(last.get("v") or "") == verdict
+                    and str(last.get("h") or "") == row["h"] and gap < float(dedupe_s)):
+                return
         epoch = _epoch_of(cfg)
         if epoch is not None:
             row["epoch"] = epoch
@@ -400,3 +414,64 @@ def summary_line(project: Any) -> str:
     if s["stale"]:
         parts.append(f"旧实例值 {s['stale']} 条（换箱前，不作进度）")
     return "账本：" + " · ".join(parts) + "。"
+
+
+# ------------------------------------------------------ 记分牌对账（2026-12-31）
+#
+# 账本只记得住**经 `report_flag` 交出去的**回执。旗还有别的来路：平台侧提交、
+# 上一片会话交的、人的手交、换箱前交的。这些面在账本里根本不存在，于是
+# `summary_line` 说「已接受 6」，而平台记分牌是 9 —— 两边都不算错，错的是
+# 没人指出这个差，读的人（模型或人）只能二选一，然后按错的那边做决定。
+#
+# 实测两种叫法都出现过：
+#   「平台记分牌 0/9」+ 图上 ✓ +100  → 以为是换箱残留，其实旗是别的路径交的；
+#   「账本 7 面」+ 记分牌 5 面     → 账本里有旧实例的值，差点按账本收工。
+#
+# 所以这里只做一件事：把两个数字摆在一起，说明缺的那几面**不是没拿到，是没记账**，
+# 并指明以哪边为准。不改 `summary`、不动 `accepted_flags`、不伪造行。
+
+def platform_correct(project: Any) -> int | None:
+    """平台记分牌的「已接受面数」；项目里没有这个数就返回 None（不猜、不兜底）。"""
+    cfg = _cfg_of(project)
+    for src in (cfg.get("benchmark"), cfg):
+        if not isinstance(src, dict):
+            continue
+        raw = src.get("correct_flag_count")
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if val >= 0:
+            return val
+    return None
+
+
+def reconcile(project: Any, *, platform: int | None = None) -> str:
+    """账本 accepted 与平台记分牌对不上时，返回一句说明；对得上（或没数据）返回空串。"""
+    pc = platform_correct(project) if platform is None else platform
+    if pc is None:
+        return ""
+    try:
+        pc = int(pc)
+    except (TypeError, ValueError):
+        return ""
+    acc = int(summary(project).get("accepted") or 0)
+    if pc > acc:
+        gap = pc - acc
+        return (f"⚠ 口径不一致：平台记分牌 **{pc} 面**已接受，本地账本只有 **{acc} 面**。"
+                f"差的 {gap} 面不是没拿到，是**没记账**（平台侧交的 / 上一片会话交的 / 换箱前交的）。"
+                "后果：账本里的「面」清单不完整，**不能拿它去排除还没打的面**。"
+                "先从记分牌取「还缺哪几面」，再决定往哪打；以后交旗务必带 `node_key`，账本才补得回来。")
+    if acc > pc:
+        return (f"⚠ 口径不一致：本地账本 **{acc} 面** accepted，平台记分牌只有 **{pc} 面**。"
+                "账本里混进了旧实例/已被重置的值。**以记分牌为准** —— "
+                "不要按账本判满分、写收尾或跳过还没拿的面；先拉一次平台状态再说话。")
+    return ""
+
+
+__all__ = ["LEDGER_KEY", "MAX_ENTRIES", "VERDICTS", "SURFACE_MAX", "value_hash",
+           "looks_like_extraction_artifact", "closing_claim_warning", "partial_state",
+           "remaining_fields", "partial_close_warning", "surface_of", "entries",
+           "record", "summary", "summary_line", "platform_correct", "reconcile"]

@@ -3835,6 +3835,20 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                 if res.get("duplicate"):
                     duplicate = True
                 else:
+                    # 平台/网络错误也记账：这一面**什么都没证明**。以前这条路径直接 return，
+                    # 账本里连一条 error 都没有 → 复盘时看不出「交了但平台没答」，
+                    # 只能看到进度原地不动，误判成"没交过"。5 分钟内同值同错不重复写。
+                    try:
+                        from .. import flag_ledger as _ledger_e
+                        await _ledger_e.record(
+                            ctx.project_id, value=flag, verdict="error",
+                            surface=_ledger_e.surface_of(
+                                args.get("node_key"), args.get("host"), args.get("evidence")),
+                            source=str(args.get("node_key") or args.get("host") or "report_flag"),
+                            dedupe_s=300.0,
+                        )
+                    except Exception:
+                        pass
                     await emit(ctx.project_id, "flag",
                                {"value": flag[:80], "correct": False, "error": res.get("error"),
                                 "message": res.get("message")}, run_id=ctx.run_id)

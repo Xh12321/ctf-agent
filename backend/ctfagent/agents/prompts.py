@@ -874,8 +874,14 @@ def build_brief(project: dict | None, graph: dict | None = None) -> str:
     ledger_line = ""
     if objective_allows_flag(str(_obj or cfg.get("track") or "")):
         try:
+            from ..flag_ledger import reconcile as _ledger_reconcile
             from ..flag_ledger import summary_line as _ledger_line
             ledger_line = _ledger_line(cfg)
+            # 账本只记得住经 report_flag 交的旗；记分牌比账本多出来的面，
+            # 必须当场说清楚「不是没拿到，是没记账」，否则读的人只能二选一。
+            _recon = _ledger_reconcile(cfg)
+            if _recon:
+                ledger_line = (ledger_line + "\n" + _recon) if ledger_line else _recon
         except Exception:
             ledger_line = ""
     ctf_block = ""
