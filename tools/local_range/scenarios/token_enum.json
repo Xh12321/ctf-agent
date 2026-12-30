@@ -1,0 +1,13 @@
+[
+  {"note": "带凭据的请求先拿一个 2xx：本地靶场的 GET /login 无条件 200（`?token=` 让判据认得出这是带凭据的一发）",
+   "tool": "http_request", "args": {"url": "{target}/login?token=abc"}},
+  {"note": "令牌已通之后开始猜路径：第 1 个 404",
+   "tool": "http_request", "args": {"url": "{target}/nope-1"}},
+  {"note": "第 2 个 404（还不该说话）",
+   "tool": "http_request", "args": {"url": "{target}/nope-2"}},
+  {"note": "第 3 个 404：应当出现「令牌已通，别用猜路径给它判死」",
+   "tool": "http_request", "args": {"url": "{target}/nope-3"}},
+  {"note": "第 4 个 404：同一项目只提示一次，应当静默",
+   "tool": "http_request", "args": {"url": "{target}/nope-4"}},
+  {"text": "跑完，收工。"}
+]

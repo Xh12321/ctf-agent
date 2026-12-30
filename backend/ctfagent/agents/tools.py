@@ -2229,6 +2229,31 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                 body = body + "\n" + _tool_hint(ctx, "foothold-view", _fv_note)
         except Exception:
             pass
+        # 令牌已通却靠猜路径（2026-12-24）：带凭据的请求回过 2xx 之后又连吃 404，
+        # 而这一轮没问过服务自己的路由清单 → 提醒去读清单/配置，别用猜的路径判死。
+        try:
+            from ..engine import token_enum as _te
+
+            _te_host = ""
+            try:
+                from ..exec.guard import extract_host_ports as _ehp2
+
+                for _h2, _p2 in _ehp2(command) or []:
+                    _te_host = str(_h2 or "")
+                    if _te_host:
+                        break
+            except Exception:
+                _te_host = ""
+            _te_note = _te.observe(
+                ctx.project_id, host=_te_host,
+                status=int(_http_status_from_stdout(res.stdout or "", command) or 0),
+                text=f"{res.stdout or ''}\n{res.stderr or ''}",
+                command=command,
+            )
+            if _te_note:
+                body = body + "\n" + _tool_hint(ctx, "token-enum", _te_note)
+        except Exception:
+            pass
         _partial = getattr(res, "partial_output", "") or ""
         if _fc == "infra" and _partial.strip():
             body = body + f"\n----- 超时前已产出 STDOUT（部分结果，可能是线索）-----\n{_partial[:800]}"
@@ -2549,6 +2574,36 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             )
             if _fv_note:
                 body = body + _tool_hint(ctx, "foothold-view", _fv_note)
+        except Exception:
+            pass
+        # 令牌已通却靠猜路径（2026-12-24）：HTTP 侧把请求头也拼进判据，
+        # 否则 `X-Core-Token` 这类头的成功会被当成"没带凭据"。
+        try:
+            from ..engine import token_enum as _te
+
+            _te_blob = f"http {method} {url}"
+            try:
+                if headers:
+                    _te_blob += " " + " ".join(
+                        f"{_k}: {_v}" for _k, _v in dict(headers).items())
+            except Exception:
+                pass
+            _te_host = ""
+            try:
+                from urllib.parse import urlparse as _up
+
+                _te_host = (_up(str(url)).hostname or "").lower()
+            except Exception:
+                _te_host = ""
+            _te_note = _te.observe(
+                ctx.project_id,
+                host=_te_host,
+                status=int(res.get("status") or 0),
+                text=str(res.get("body") or ""),
+                command=_te_blob,
+            )
+            if _te_note:
+                body = body + _tool_hint(ctx, "token-enum", _te_note)
         except Exception:
             pass
         # 响应里带图形码时，直接指路仓库里现成的识别工具（别手搓 PIL）
