@@ -1389,6 +1389,74 @@ def _note_http404(ctx: AgentContext, url: str, status) -> str:
     return ""
 
 
+_SESSION_STATUS_RE = re.compile(r"HTTP/(?:\d(?:\.\d)?)\s+(\d{3})\b")
+
+
+def _status_from_session_output(text: str) -> int:
+    """从会话输出里抠最后一个 HTTP 状态码（`nc`/`curl -i` 在会话里跑时很常见）。
+
+    取**最后一个**，因为一次 `send` 可能带着前几发的回显；状态码 0 表示没看出来。
+    """
+    hits = _SESSION_STATUS_RE.findall(str(text or "")[-8000:])
+    try:
+        return int(hits[-1]) if hits else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _session_engine_notes(ctx: AgentContext, args: dict, res: dict) -> str:
+    """给 `interactive_session` 的返回挂三条引擎提示（run_cmd / http_request 已有同样的三条）。
+
+    webshell、`ssh`/`nc` 拿到的 shell、会话里跑的 `curl`，都要和一次性命令走同一批判据 ——
+    否则同一个动作换个通道就整条机制失效（2026-12-24 之前就是这样漏的）。
+    只读返回文本，不碰会话状态；任何异常都吞掉（提示永远不能把工具弄挂）。
+    """
+    try:
+        parts = res.get("content") or []
+        body = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+    except Exception:
+        return ""
+    if not body:
+        return ""
+    try:
+        blob = " ".join(str((args or {}).get(k) or "") for k in ("command", "data")).strip()
+    except Exception:
+        blob = ""
+    try:
+        from ..engine import oob_first as _ob
+
+        host = _ob.host_of(blob) or _ob.host_of(body)
+    except Exception:
+        host = ""
+    status = _status_from_session_output(body)
+    notes: list[str] = []
+    try:
+        from ..engine import foothold_view as _fv
+
+        note = _fv.observe(ctx.project_id, text=body, command=blob)
+        if note:
+            notes.append(_tool_hint(ctx, "foothold-view", note))
+    except Exception:
+        pass
+    try:
+        from ..engine import oob_first as _ob2
+
+        note = _ob2.observe(ctx.project_id, host=host, status=status, text=body, command=blob)
+        if note:
+            notes.append(_tool_hint(ctx, "oob-first", note))
+    except Exception:
+        pass
+    try:
+        from ..engine import token_enum as _te
+
+        note = _te.observe(ctx.project_id, host=host, status=status, text=body, command=blob)
+        if note:
+            notes.append(_tool_hint(ctx, "token-enum", note))
+    except Exception:
+        pass
+    return "".join("\n" + n for n in notes if n)
+
+
 async def _refresh_entry_guards(ctx: AgentContext) -> None:
     """守卫用的「本题入口」快照必须最新（P37-3）。
 
@@ -6035,7 +6103,7 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             "required": ["action"],
         },
     )
-    async def interactive_session(args: dict) -> dict:
+    async def _interactive_session_impl(args: dict) -> dict:
         halted = halt_if_full_score(ctx)
         if halted:
             return halted
@@ -6168,6 +6236,23 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             return _text(f"会话 {name} 已关闭")
 
         return _text("action 必须是 start|send|read|close|list", is_error=True)
+
+    @tool("interactive_session",
+          _interactive_session_impl._ctfagent_description,
+          _interactive_session_impl._ctfagent_schema)
+    async def interactive_session(args: dict) -> dict:
+        """交互式会话的出口；实现体是 `_interactive_session_impl`（2026-12-24 拆出来，
+        只为在返回前挂 `foothold-view` / `oob-first` / `token-enum` 三条引擎提示）。"""
+        res = await _interactive_session_impl(args)
+        try:
+            hint = _session_engine_notes(ctx, args, res)
+            if hint and isinstance(res, dict) and isinstance(res.get("content"), list):
+                first = res["content"][0]
+                if isinstance(first, dict):
+                    first["text"] = str(first.get("text") or "") + hint
+        except Exception:
+            pass
+        return res
 
     tools = [
         run_cmd, http_request, entry_probe, sensitive_api_probe, add_node, add_edge,

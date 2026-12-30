@@ -114,10 +114,14 @@ def test_nudge_text_is_plain_string():
     assert "不要从攻机直连" in txt
 
 
-def test_wired_into_both_tool_paths():
-    """接线锚定：run_cmd 与 http_request 两条路径各挂一次。"""
+def test_wired_into_three_tool_paths():
+    """接线锚定：run_cmd / http_request / interactive_session 三条路径各挂一次。
+
+    第三条（2026-12-24 补）：webshell 与 ssh/nc 的 shell 多半走交互式会话。
+    """
     src = (
         Path(__file__).resolve().parents[1] / "agents" / "tools.py"
     ).read_text(encoding="utf-8")
     assert src.count('_tool_hint(ctx, "foothold-view", _fv_note)') == 2
-    assert src.count("from ..engine import foothold_view as _fv") == 2
+    assert src.count("from ..engine import foothold_view as _fv") == 3
+    assert src.count('_tool_hint(ctx, "foothold-view", note)') == 1

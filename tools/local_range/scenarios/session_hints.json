@@ -1,0 +1,20 @@
+[
+  {"note": "交互式会话这条通道（webshell / ssh / nc 多半走它）：起一个 sh，关掉自动 sweep，免得自动侦察里的 ip/ss 把「没看过视角」这条判据提前满足",
+   "tool": "interactive_session",
+   "args": {"action": "start", "name": "s1", "command": "sh", "sweep": false, "wait_ms": 600}},
+  {"note": "合成标记：会话回显里出现远端 uid（本机是 uid=1001(user)，www-data 只可能是远端）→ 应出「立足点视角」",
+   "tool": "interactive_session",
+   "args": {"action": "send", "name": "s1",
+            "data": "printf 'SHELL_OK\\nuid=33(www-data) gid=33(www-data)\\n'",
+            "wait_ms": 600}},
+  {"note": "同类回显第二次：同一项目只提示一次，应当静默",
+   "tool": "interactive_session",
+   "args": {"action": "send", "name": "s1",
+            "data": "printf 'uid=33(www-data)\\n'", "wait_ms": 400}},
+  {"note": "补一发视角命令（会话里发）：看过之后这条判据不再提示",
+   "tool": "interactive_session",
+   "args": {"action": "send", "name": "s1", "data": "cat /etc/hosts | head -3",
+            "wait_ms": 400}},
+  {"tool": "interactive_session", "args": {"action": "close", "name": "s1"}},
+  {"text": "跑完，收工。"}
+]

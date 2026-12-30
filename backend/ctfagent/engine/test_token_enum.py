@@ -117,8 +117,12 @@ def test_stats_shape():
     assert te.stats() == {}
 
 
-def test_wired_into_both_tool_paths():
-    """接线锚定：run_cmd 与 http_request 两条路径各挂一次，都走 `_tool_hint`。"""
+def test_wired_into_three_tool_paths():
+    """接线锚定：run_cmd / http_request / interactive_session 三条路径各挂一次。
+
+    第三条（2026-12-24 补）：会话里 `curl -H 'X-*-Token: …'` 也要算"带凭据"。
+    """
     src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
     assert src.count('_tool_hint(ctx, "token-enum", _te_note)') == 2
-    assert src.count("from ..engine import token_enum as _te") == 2
+    assert src.count("from ..engine import token_enum as _te") == 3
+    assert src.count('_tool_hint(ctx, "token-enum", note)') == 1

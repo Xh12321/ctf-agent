@@ -99,16 +99,22 @@ def test_observe_never_blocks_anything():
         assert isinstance(oob_first.observe("p1", host="a1", status=403), str)
 
 
-def test_run_cmd_and_http_request_both_wire_it():
-    """接线锚定：两个出口都要挂，且都走 `_tool_hint`（⑧ 可观测的前缀）。"""
+def test_all_three_tool_paths_wire_it():
+    """接线锚定：run_cmd / http_request / interactive_session 三条出口都要挂，
+    且都走 `_tool_hint`（⑧ 可观测的前缀）。
+
+    2026-12-24 之前只有前两条 —— webshell、ssh/nc 的 shell、会话里跑的 curl 全漏。
+    """
     src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
-    assert src.count("from ..engine import oob_first as _ob") == 2
+    # 前两条各一处（`_ob_note`），第三条在共用助手里（`note`）—— 认提示调用点，不数 import。
     assert src.count('_tool_hint(ctx, "oob-first", _ob_note)') == 2
-    # run_cmd 侧用自己的状态解析，http_request 侧用 res 的状态码
-    i = src.index("from ..engine import oob_first as _ob")
-    assert "_http_status_from_stdout" in src[i:i + 900]
-    j = src.index("from ..engine import oob_first as _ob", i + 1)
-    assert 'status=int(res.get("status") or 0)' in src[j:j + 500]
+    assert "_session_engine_notes" in src
+    assert src.count('_tool_hint(ctx, "oob-first", note)') == 1
+    # 从前两处提示调用点往前看：run_cmd 侧用自己的状态解析，http_request 侧用 res 的状态码
+    i = src.index('_tool_hint(ctx, "oob-first", _ob_note)')
+    assert "_http_status_from_stdout" in src[i - 900:i]
+    j = src.index('_tool_hint(ctx, "oob-first", _ob_note)', i + 1)
+    assert 'status=int(res.get("status") or 0)' in src[j - 500:j]
 
 # ---- 第 2 档：403 分诊（算账口径，2026-12-24）----
 
