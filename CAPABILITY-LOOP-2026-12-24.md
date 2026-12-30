@@ -377,3 +377,14 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
    **已知缺口**：`flag_ledger` 只在 `report_flag` 里写。若部署把交旗放在平台侧（agent 侧从不调
    `report_flag`），账本永远是 0，本纪律不会触发，诱饵识别/错旗熔断（`wrong_n ≥3 / ≥6 / 20`）同样不会。
    `flag_discipline.verdicts_observed()` 就是给这种情况做的体检项。
+12. **尺子 + 三处最小接线（2026-12-30）**：先把尺子补上，再接三条与题目无关的机制。
+    ① `tools/runmetrics.py` 加两栏：**守卫拦截家族**（selfdata / sshbanner / destructive / outofscope / spray / other）
+    与 **read_file 重读率**（读次数 / 路径数 / 重读数 / 占比 / 最热三份）。读数：hideonbush1 拦截 82
+    （selfdata 53、sshbanner 12）、read_file 1,305 次 / 656 路径 / 重读 649 次（50%）。
+    ② `engine/read_tax.py`（已接线）：同一文件第 3 次读给一次"grep -n / 换 offset"提示，只提示不改内容，
+    失败读取不计数；`test_read_tax` 5 条。**没做**：挡掉重读、缓存旧读取结果。
+    ③ `engine/block_streak.py`（已接线）：同一道守卫门第 3/6/12 次拦时，在回执后追加该家族的替代面；
+    不改任何拦截判据、不放行；`test_block_streak` 6 条。
+    ④ `tools/notecheck.py` 扩到五条提示同现（预算/续跑/漂移/造工具/错旗），684 字 < 1,800，
+    每条一次，6 个局面全过；`test_note_stack` 加一条同现用例。
+    全部**只是离线验收**：真实靶场效果要看下一轮的 selfdata 拦截数、重读率、以及 `verdicts_observed()`。

@@ -144,3 +144,34 @@ def test_stack_wiring_order_puts_the_newest_advice_on_top():
     a = block.index("_drift_note = _entry_drift_note")
     b = block.index("_author_note = await _tooling_cost_note")
     assert a < b, "入口漂移先接线、造工具后接线（后者拼在最上面，是当下最该看的一句）"
+
+
+def test_five_notes_coexist_within_budget(tmp_path, monkeypatch):
+    """五条同现：预算 / 续跑 / 入口漂移 / 造工具成本 / 错旗纪律。"""
+    from ctfagent.engine import turn_window
+
+    L._FLAG_NOTE_AT.clear()
+    project = {"id": PID, "config": {"flag_ledger": [
+        {"v": "rejected", "surface": "s1", "flag": "flag{a}"},
+        {"v": "rejected", "surface": "s2", "flag": "flag{b}"},
+    ]}}
+    with _Env(tmp_path, monkeypatch) as env:
+        for i in range(4):
+            env.event("tool", _call("write_file", path=f"m{i}.py"), age=120 - i)
+        # 命令与上一个用例不同：续跑提示的内容不同，才不会被 broadcast 的去重指针替代
+        env.event("tool", _call("run_cmd", command="python3 probe.py --once"), age=64)
+        (env.ws / "entry_addrs.json").write_text(json.dumps({"addrs": ["10.9.9.7:22"]}))
+
+        budget = turn_window.note(1500)
+        tail = _run(L._tail_resume_note(PID))
+        drift = L._entry_drift_note(_cfg(tmp_path), str(env.ws))
+        author = _run(L._tooling_cost_note(PID))
+        flag_note = _run(L._flag_discipline_note(PID, project, gap_sec=0.0))
+
+        notes = [n for n in (budget, tail, drift, author, flag_note) if n]
+        assert len(notes) == 5, [n[:20] for n in notes]
+        stack = "\n\n".join(notes)
+        assert len(stack) < 1800, f"五条拼起来 {len(stack)} 字，超上限"
+        for marker in ("⏱ 本回合预算", "⏱ 上一回合停在动作口", "⚠ 入口集合变了",
+                       "造工具不是进度", "独立判据"):
+            assert stack.count(marker) == 1, f"{marker} | [{stack}]"

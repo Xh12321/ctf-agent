@@ -2028,9 +2028,17 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         except Exception:
             pass
         if res.blocked:
+            # 同一道门反复拦：第 3/6/12 次起给一段"换面"（只提示，不放行）
+            try:
+                from ..engine import block_streak as _bs
+
+                _bs_note = _bs.note(ctx.project_id, res.category, detail=str(command or ""))
+            except Exception:
+                _bs_note = ""
             return _text(
                 f"[已拦截 · {res.category}] {res.reason}"
-                + (f"\n{_route_note}" if _route_note else ""), is_error=True,
+                + (f"\n{_route_note}" if _route_note else "")
+                + (f"\n{_bs_note}" if _bs_note else ""), is_error=True,
             )
         # 命令执行完成；仅有效路由记录可过闸，后续不再重复拦截
         try:
@@ -4470,6 +4478,16 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         if offset + len(chunk) - 1 < total:
             header += f"（还有 {total - (offset + len(chunk) - 1)} 行，用 offset 继续）"
         body = "\n".join(f"{offset + i:5d}\t{ln}" for i, ln in enumerate(chunk))
+        # 切片税：同一文件反复整份重读时给一次提示（只提示，不拦不改内容）
+        try:
+            from ..engine import read_tax
+
+            _hint = read_tax.hint(ctx.project_id, str(path), offset=offset,
+                                  total=total, window=len(chunk))
+        except Exception:
+            _hint = ""
+        if _hint:
+            header = f"{header}\n{_hint}"
         return _text(f"{header}\n{body}")
 
     @tool(

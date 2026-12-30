@@ -75,6 +75,7 @@ DIRECTION = {
     "paginated_sessions": 0, "tail_blind_sessions": 0,
     "span_min": 0, "timeout_sessions": 0, "timeout_min": 0,
     "steps_total": 0, "steps_captured": 0,
+    "blocked": -1, "read_calls": -1, "read_paths": 0, "read_repeat": -1, "read_repeat_ratio": -1,
 }
 
 _FLAG_RE = re.compile(r"flag\{", re.I)
@@ -93,6 +94,22 @@ def _ts(text) -> float | None:
         return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+def _block_family(text: str) -> str:
+    """把一次"已拦截"归到家族 —— 用来区分"守卫在保护"和"守卫在误伤"。"""
+    t = str(text or "")
+    if "疑似读取本机敏感数据" in t:
+        return "selfdata"
+    if "还没有 SSH 横幅" in t or "转发端口还没有" in t:
+        return "sshbanner"
+    if "破坏性操作" in t:
+        return "destructive"
+    if "越界" in t:
+        return "outofscope"
+    if "口令喷洒" in t or "mega" in t.lower():
+        return "spray"
+    return "other"
 
 
 def _sig(name: str, args) -> str:
@@ -164,6 +181,8 @@ def summarize(logs: list[dict]) -> dict:
     flags_per_task: Counter = Counter()
     tasks: dict[str, dict] = {}
     zero_tok = 0
+    blocks: Counter = Counter()      # policy 拦截家族
+    reads: Counter = Counter()       # read_file 目标（决定"切片税"有多大）
     sigs: Counter = Counter()
     loose_sigs: Counter = Counter()
     target_sigs: Counter = Counter()
@@ -239,8 +258,16 @@ def summarize(logs: list[dict]) -> dict:
                     sigs[_sig(name, it.get("args"))] += 1
                     loose_sigs[_sig_loose(name, it.get("args"))] += 1
                     target_sigs[_sig_target(name, it.get("args"))] += 1
+                if str(it.get("kind") or "") == "tool_call" and str(it.get("name") or "") == "read_file":
+                    _rp = str(((it.get("args") or {}) if isinstance(it.get("args"), dict) else {}).get("path") or "")
+                    if _rp:
+                        # 按「任务 + 路径」计数：不同题都有 FINDINGS.md/BRIEF.md，
+                        # 只用路径会把跨题同名文件算成"重复读"。
+                        reads[(task, _rp)] += 1
                 text = it.get("text") or ""
                 if text:
+                    if str(it.get("kind") or "") == "tool_result" and "已拦截" in text:
+                        blocks[_block_family(text)] += 1
                     hits = len(_FLAG_RE.findall(text))
                     if hits:
                         sess_flags += hits
@@ -280,6 +307,13 @@ def summarize(logs: list[dict]) -> dict:
     totals["tools_distinct"] = len(tools)
     totals["wall_min"] = round((g_last - g_first) / 60.0, 1) if (g_first and g_last) else 0.0
     totals["sessions_flag_seen"] = _flag_sessions
+    totals["blocked"] = sum(blocks.values())
+    totals["read_calls"] = sum(reads.values())
+    totals["read_paths"] = len(reads)
+    totals["read_repeat"] = sum(c - 1 for c in reads.values() if c > 1)
+    totals["read_repeat_ratio"] = (
+        round(totals["read_repeat"] / totals["read_calls"], 4) if totals["read_calls"] else 0.0
+    )
 
     task_rows = []
     for name, t in tasks.items():
@@ -296,6 +330,8 @@ def summarize(logs: list[dict]) -> dict:
     out["tasks"] = task_rows
     out["gates"] = dict(gate)
     out["top_tools"] = tools.most_common(12)
+    out["block_families"] = dict(blocks)
+    out["read_top"] = [[k[1], v] for k, v in reads.most_common(5)]
     out["sessions_with_flags"] = _flag_sessions
     return out
 
@@ -343,6 +379,16 @@ def render(res: dict, flags: int | None = None, top: int = 10) -> str:
         L.append(f"回合被砍 {res['timeout_sessions']} 个会话（{res['timeout_min']:.0f} 分钟 / "
                  f"全程 {res['span_min']:.0f} 分钟 = {share:.0f}%）：这部分是"
                  "「干到一半被墙钟关掉」，下一回合要重新拿到现场")
+    if res.get("blocked"):
+        fam = res.get("block_families") or {}
+        detail = " · ".join(f"{k} {v}" for k, v in sorted(fam.items(), key=lambda kv: -kv[1]))
+        L.append(f"守卫拦截 {res['blocked']} 次：{detail}")
+    if res.get("read_calls"):
+        rt = res.get("read_top") or []
+        top_reads = ("（最常重读：" + " · ".join(f"{n.split('/')[-1]}×{c}" for n, c in rt[:3]) + "）") if rt else ""
+        L.append(f"read_file {res['read_calls']} 次 / {res.get('read_paths', 0)} 个文件 · "
+                 f"重复读 {res.get('read_repeat', 0)} 次"
+                 f"（{res.get('read_repeat_ratio', 0) * 100:.0f}%）{top_reads}")
     if res.get("gates"):
         g = " · ".join(f"{k} {v}" for k, v in sorted(res["gates"].items(), key=lambda kv: -kv[1]))
         L.append(f"闸门触发：{g}")
