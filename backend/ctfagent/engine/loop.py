@@ -5365,6 +5365,14 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 _drift_note = ""
             if _drift_note:
                 instruction = f"{_drift_note}\n\n{instruction}"
+            # 造工具成本（2026-12-30 接线）：连续几发都在写本地脚本/二进制、
+            # 却没有一条对目标的新事实时，提醒先找更便宜的判据。只提醒，不拦。
+            try:
+                _author_note = await _tooling_cost_note(project_id)
+            except Exception:
+                _author_note = ""
+            if _author_note:
+                instruction = f"{_author_note}\n\n{instruction}"
 
             await emit(project_id, "status", {"status": "running", "turn": turn}, run_id=rid)
             yield_to_advisor = False
@@ -7529,6 +7537,56 @@ async def _restore_flag_progress(agent, project_id: str) -> int:
         return n
     except Exception:
         return 0
+
+
+_AUTHOR_NOTE_AT: dict[str, float] = {}
+
+
+async def _tooling_cost_note(project_id: str, *, gap_sec: float = 600.0,
+                              lookback: int = 40) -> str:
+    """连续在写本地脚本却没新事实时给一行；同一项目 gap 秒内只说一次。"""
+    pid = str(project_id or "")
+    if not pid:
+        return ""
+    try:
+        from ..db import db as _db
+
+        rows = await _db.fetchall(
+            "SELECT type, payload FROM events WHERE project_id=? "
+            "AND type IN ('tool','tool_result') ORDER BY id DESC LIMIT ?",
+            (pid, int(lookback)),
+        )
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    import time as _time
+
+    now = _time.time()
+    last = _AUTHOR_NOTE_AT.get(pid)
+    if last is not None and (now - last) < float(gap_sec):
+        return ""
+    items = []
+    for r in reversed(list(rows or [])):
+        try:
+            pl = json.loads(r.get("payload") or "{}") if isinstance(r.get("payload"), str) else (r.get("payload") or {})
+        except Exception:
+            pl = {}
+        kind = str(r.get("type") or "")
+        args = pl.get("args") if isinstance(pl.get("args"), dict) else {
+            k: pl.get(k) for k in ("command", "path", "file") if pl.get(k)
+        }
+        items.append({
+            "kind": "tool_call" if kind == "tool" else "tool_result",
+            "name": str(pl.get("tool") or pl.get("name") or ""),
+            "args": args or {},
+        })
+    from . import tooling_cost
+
+    note = tooling_cost.evaluate(items)
+    if note:
+        _AUTHOR_NOTE_AT[pid] = now
+    return note
 
 
 def _entry_drift_note(project: dict | None, workspace_dir: str) -> str:
