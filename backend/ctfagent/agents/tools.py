@@ -2020,6 +2020,19 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             _trace_off = _trace_mark(_trace_p)
         except Exception:
             _trace_p = None
+        # 回合截止夹钳（2026-12-31）：这一发要跑多久，不能超过本回合剩下的时间。
+        # 以前 `timeout=0`（不限时）会一路跑进墙钟，回合到点连锅端掉 → 输出全丢。
+        _deadline_note = ""
+        try:
+            from ..engine import deadline_cap as _dc
+
+            _remaining = ctx.turn_remaining() if callable(getattr(ctx, "turn_remaining", None)) else None
+            timeout, _deadline_note = _dc.clamp(timeout, _remaining)
+            if _deadline_note:
+                await emit(ctx.project_id, "log",
+                           {"level": "info", "message": _deadline_note}, run_id=ctx.run_id)
+        except Exception:
+            _deadline_note = ""
         res = await ctx.run_command(command, timeout=timeout)
         # 跑通了就把"这条命令被砍过 N 次"的账清掉（不是被砍的退出码都算跑通）。
         try:
@@ -2104,6 +2117,9 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         )
         if _route_note:
             body += "\n" + _route_note
+        if _deadline_note:
+            # 模型必须知道自己拿到的是"被压过的时间窗"，否则会把"没跑完"读成"这路不通"。
+            body = _deadline_note + "\n" + body
         # runner 只在内存截断/硬限时给原始文件；普通命令不追加任何文本。
         # 预览被截断时必须把完整证据位置与限制原因显式交给模型，不能静默丢输出。
         _output_limit = dict(getattr(res, "output_limit", None) or {})

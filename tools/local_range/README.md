@@ -150,6 +150,9 @@ CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 python3 tools/local_range/e2e_demo.py \
 跑完看 `data/ctfagent.db` 的 `events` 表：`🛈 本回合提示：must-act` 与
 `连续 6 个回合没有任何工具调用…` 两行就是机制真的合上了。
 
+另一个必跑的：`scenarios/slow_command.json`（`run_cmd sleep 600`，配 `CTF_AGENT_TURN_MAX_SECONDS=30`）
+验回合截止夹钳 —— 日志里应出现 `⏱ 本回合只剩 N 秒，已把这条命令的超时从 不限时 压到 N-2 秒`。
+
 **注意**：剧本游标存在 mock 进程里，按**系统提示**分（`_session_key`）。不同角色各走各的
 游标；同一角色跨回合共用。pi 目前不传会话 id，所以"同一角色的两个会话同时问"仍会互抢。
 

@@ -2720,6 +2720,19 @@ async def _run_turn_guarded(
         _budget_note = ""
     if _budget_note:
         instruction = f"{_budget_note}\n\n{instruction}"
+    # 回合截止时刻（2026-12-31）：工具层据此把"这一发要跑多久"压进本回合剩下的时间。
+    # 不设时（timeout<=0）留 0 = 不压。以前工具层根本看不到回合还剩多久，于是
+    # `run_cmd timeout=0`（不限时）会把回合直接跑进墙钟被砍，输出全丢。
+    try:
+        import time as _t_deadline
+
+        ctx_obj = getattr(agent, "ctx", None)
+        if ctx_obj is not None:
+            ctx_obj.turn_deadline_mono = (
+                _t_deadline.monotonic() + float(timeout) if float(timeout or 0) > 0 else 0.0
+            )
+    except Exception:
+        pass
     task = asyncio.create_task(agent.run_turn(
         instruction, worker_splits=worker_splits,
         worker_instruction=worker_instruction,

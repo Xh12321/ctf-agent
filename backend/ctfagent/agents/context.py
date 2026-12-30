@@ -78,6 +78,9 @@ class AgentContext:
     entry_surface: list = field(default_factory=list)
     last_local_progress_mono: float = 0.0
     turn_activity_mono: float = 0.0
+    # 本回合的硬截止（monotonic 秒）；0 = 不限/未知。工具层用它把"这一发要跑多久"
+    # 压进剩下的时间（见 engine/deadline_cap.py）。
+    turn_deadline_mono: float = 0.0
     cmd_inflight: int = 0
     # P67-F1：单目标探索轮次计数（长亭 Superposition 的"探索轮次 <20"纪律）。
     # 同一目标连续探索过多且没有新信息 → 提示换角度/换打法，别在一条死路上耗。
@@ -223,6 +226,15 @@ class AgentContext:
             self._ssrf_gw_hosts = set()
         self._ssrf_gw_ts = now
         return h in self._ssrf_gw_hosts
+
+    def turn_remaining(self) -> float | None:
+        """本回合还剩多少秒；未知/不限时返回 None。"""
+        import time as _t
+
+        deadline = float(getattr(self, "turn_deadline_mono", 0.0) or 0.0)
+        if deadline <= 0:
+            return None
+        return max(0.0, deadline - _t.monotonic())
 
     def mark_activity(self) -> None:
         import time as _t
