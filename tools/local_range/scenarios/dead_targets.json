@@ -1,0 +1,14 @@
+[
+  {"note": "三个**不同**回环地址、端口都没人听：连接层直接 refused —— 这是「一批地址不在」，不是「一个容器没起好」",
+   "tool": "run_cmd", "args": {"command": "curl -s -m 3 http://127.0.0.2:9/ ; echo rc=$?"}},
+  {"tool": "run_cmd", "args": {"command": "curl -s -m 3 http://127.0.0.3:9/ ; echo rc=$?"}},
+  {"tool": "run_cmd", "args": {"command": "curl -s -m 3 http://127.0.0.4:9/ ; echo rc=$?"}},
+  {"text": "三个地址都连不上。先记一笔，看看下一回合的指令里有没有把这件事说出来。"},
+  {"note": "同一批地址再各打一发（换端口）—— 换端口改变不了连接层，读数里仍然是 3 个地址",
+   "tool": "run_cmd", "args": {"command": "curl -s -m 3 http://127.0.0.2:80/ ; echo rc=$?"}},
+  {"tool": "run_cmd", "args": {"command": "curl -s -m 3 http://127.0.0.3:8080/ ; echo rc=$?"}},
+  {"tool": "run_cmd", "args": {"command": "curl -s -m 3 http://127.0.0.4:443/ ; echo rc=$?"}},
+  {"note": "最后从靶场本体拿一面旗，保证这轮不是空跑（判分链路照旧）",
+   "tool": "http_request", "args": {"method": "POST", "url": "{target}/login",
+                                    "body": "username=admin&password=admin123"}}
+]

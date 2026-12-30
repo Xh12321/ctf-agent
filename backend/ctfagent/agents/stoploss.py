@@ -26,6 +26,23 @@
    （antispin 初版误报 533 次的教训写在 `antispin.py` 开头）。
 3. **基础设施噪声不算失败**：502/503/504/timeout 这类由 `runner` 和 `faildistill`
    统一识别，这里复用同一套判据，避免把"环境抖了"写成"手法不行"。
+
+## 补丁（2026-12-24）：连接层不通的**一批**地址要判死
+
+上面第 3 条对**单一目标**是保守正确的（容器没起好 ≠ 我们的手法不行）。但它对**一批地址**
+就错得离谱：T-Vuls 那轮某题的 6 个候选源站里 **5 个 ARP/路由不通**，而它们一直被当成"活目标、
+只是还没打进去"，于是继续在到不了的地址上换写法。`refused`/`timeout` 全被归进 `infra` 之后，
+这种"整批不在"在信号里**根本不存在**。
+
+所以这里加一条**独立读数**（不动上面三条判据、不动 `kinds` 的既有语义）：
+
+- 一条结果在**连接层**不通（refused / no route / unreachable / 100% loss / timeout），
+  且能从 `url`/`command` 里认出**打的是哪个地址** → 记进 `dead_targets`；
+- 同一地址重复很多次**只算一个**：容器没起好是"一个地址反复不通"，诱饵/不存在的源站是
+  "**一批地址各自不通**" —— 用"不同地址数"就能把这两件事分开；
+- 达到 `DEAD_TARGET_MIN`（默认 3）个不同地址时，`stop_note()` 多说一句：
+  它们不是"还没打"，是"到不了"；换端口/换路径/换请求头都改不了连接层，
+  要么回题面/平台核对目标真身，要么从已有立足点看路由。
 """
 from __future__ import annotations
 
@@ -46,6 +63,45 @@ _INFRA_RE = re.compile(r"(?i)^(502|503|504|timeout|connection refused|"
 
 _LAYER_RE = ((_DENY_RE, "denied"), (_NOTFOUND_RE, "notfound"),
              (_REFUSED_RE, "refused"), (_TIMEOUT_RE, "timeout"))
+
+# 连接层不通（不是应用层拒绝）：这一类单独数"几个不同地址"，不进 `kinds`。
+_TRANSPORT_RE = re.compile(
+    r"(?i)(connection refused|econnrefused|拒绝连接|no route to host|"
+    r"network is unreachable|destination (?:host )?unreachable|"
+    r"host unreachable|100% packet loss|timed?[ _-]?out|etimedout|超时)"
+)
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_URL_HOST_RE = re.compile(r"[a-z][a-z0-9+.-]*://(?:[^@/\s]+@)?([^/:\s?#]+)", re.I)
+_PORT_SUFFIX_RE = re.compile(r":\d{1,5}$")
+
+# 多少个**不同**地址在连接层不通，才值得说一句"这批不在"。
+DEAD_TARGET_MIN = 3
+
+
+def target_of(url: str = "", command: str = "") -> str:
+    """从一次调用的 url/command 里认出它打的地址（纯函数，认不出返回空串）。
+
+    只做归一化：小写、去掉端口 —— `10.0.0.5:8080` 与 `10.0.0.5` 是同一个地址。
+    不做任何"这是内网/这是诱饵"的判断，也不认题目知识。
+    """
+    text = str(url or "").strip()
+    host = ""
+    if text:
+        m = _URL_HOST_RE.search(text)
+        if m:
+            host = m.group(1)
+    if not host:
+        blob = f"{url or ''} {command or ''}"
+        m = _IPV4_RE.search(blob)
+        if m:
+            host = m.group(0)
+    host = _PORT_SUFFIX_RE.sub("", host.strip().lower())
+    return host
+
+
+def is_transport_failure(text: str) -> bool:
+    """这条结果是不是"连接层就没通"（纯函数）。"""
+    return bool(_TRANSPORT_RE.search(str(text or "")))
 
 # 显式失败类型前缀：`resolve_intent` 落库时标注，避免后续只能靠猜中文措辞
 _PREFIX_RE = re.compile(r"^\[(denied|notfound|refused|timeout)\]", re.I)
@@ -162,12 +218,19 @@ def collect_signals(rows, *, window: int = 12) -> dict:
     by_sig: dict[str, int] = {}
     infra = 0
     last_path = ""
+    dead: set[str] = set()
     for r in results:
         pl = r.get("payload") or {}
         text = " ".join(str(pl.get(k) or "") for k in
                         ("stdout_preview", "stderr_preview", "body", "error", "reason"))
         if not text.strip():
             continue
+        # 连接层不通的地址：**单独**记，不进 `kinds`（D-3 的既有语义不动）。
+        # 判"一批不在"靠"几个**不同**地址"，不靠同一个地址被拒几次。
+        if is_transport_failure(text):
+            _tgt = target_of(str(pl.get("url") or ""), str(pl.get("command") or ""))
+            if _tgt:
+                dead.add(_tgt)
         # 2026-12-15 审计 §9.3-①：**先分类，再判 infra**。
         # 原来顺序反了：infra 噪声直接 `continue`，于是 `timeout after 90s`
         # 这类（run_cmd 撞墙钟，最常见的墙）根本不产生失败类型 →
@@ -231,6 +294,7 @@ def collect_signals(rows, *, window: int = 12) -> dict:
         "repeat_signature": repeat_sig,
         "repeat_count": repeat_n,
         "infra": infra,
+        "dead_targets": sorted(dead),
     }
 
 
@@ -262,10 +326,22 @@ def stop_note(signals: dict, *, min_kind: int | None = None, min_repeat: int | N
             f"同一个「工具+路径」签名已经出现 {int(s['repeat_count'])} 次"
             "（换参数不算换方向）。"
         )
+    dead = [t for t in (s.get("dead_targets") or []) if t]
+    dead_heavy = len(dead) >= max(2, int(DEAD_TARGET_MIN))
+    if dead_heavy:
+        note_bits.append(
+            f"另有 {len(dead)} 个**不同**地址在连接层就不通（"
+            + "、".join(dead[:3]) + ("…" if len(dead) > 3 else "")
+            + "）：它们不是「还没打」，是「到不了」。"
+        )
     if not note_bits:
         return ""
-    return (
-        "【停损信号 · 判无效而非判重复】" + "".join(note_bits)
-        + "这不是催你重试，而是提醒：**换维度**（换入口/换协议/换认证面/换工具链），"
+    tail = (
+        "先回题面/平台核对目标真身（可能本来就不在），或从已有立足点看路由"
+        "（`ip route`/`ping` 一发）；别在到不了的地址上换端口、换路径、换请求头。"
+        "这条方向建议压到队列后面。"
+    ) if dead_heavy else (
+        "这不是催你重试，而是提醒：**换维度**（换入口/换协议/换认证面/换工具链），"
         "或先回读已有证据确认这条路上确实没东西。这条方向建议压到队列后面。"
     )
+    return "【停损信号 · 判无效而非判重复】" + "".join(note_bits) + tail
