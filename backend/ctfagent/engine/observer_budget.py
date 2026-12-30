@@ -15,9 +15,16 @@
 
 1. **最小间隔**：同一项目 `MIN_GAP` 秒内不再请（默认 120s）；
 2. **每小时上限**：同一项目 `MAX_PER_HOUR` 次（默认 10 次）滑动窗口；
-3. **同判断去重**：若上一次的 verdict 和 advice 与这次要问的处境相同（同一句 advice
-   已经在最近 `SAME_ADVICE_GAP` 秒内给过），就不再请 —— 因为模型看到的轨迹几乎一样，
-   大概率给同一句话。
+3. **同一句话重复就升级**：`note()` 会数同一句 advice 连着给了几次；第二次
+   还出现说明上一遍没被执行 —— 该换做法或收工，而不是再念第三遍。
+   （注：**不是**"提前不问" —— 问之前我们并不知道模型会给什么建议，所以
+   这里只提供信号，不做静默跳过。）
+
+## 日志可复核
+
+`allow()` 只回答"能不能"，`reason()` 连"为什么"一起给（距上次几秒 / 本小时第
+几次 / 超了哪条上限），loop 把它原样写进观察者门槛那条 log —— 下一轮真跑时
+读日志就能对上账，不必再猜。
 
 ## 没做的事
 
@@ -49,34 +56,65 @@ def _rec(pid: str) -> dict:
     return _STATE.setdefault(pid, {"calls": [], "last": 0.0, "advice": ("", 0.0)})
 
 
-def allow(project_id, *, now: float | None = None,
-          min_gap: float = MIN_GAP, max_per_hour: int = MAX_PER_HOUR) -> bool:
-    """现在能不能请一次观察者？（纯判定，不写状态）"""
+def reason(project_id, *, now: float | None = None,
+           min_gap: float = MIN_GAP, max_per_hour: int = MAX_PER_HOUR) -> tuple[bool, str]:
+    """现在能不能请？顺便把「为什么」说成一句人话（纯判定，不写状态）。
+
+    日志里只有「按额度跳过」是没法复核的 —— 看的人不知道是刚问过还是超了
+    小时上限，也不知道差多少秒。这里直接带上数字，下一轮真跑时读日志就能
+    对上账，不需要再翻时间戳。
+    """
     pid = str(project_id or "")
     if not pid:
-        return True          # 没有项目归属的调用不节流（保持既有行为）
+        return True, "无项目归属，不节流"        # 保持既有行为
     ts = time.time() if now is None else float(now)
     with _LOCK:
         rec = _rec(pid)
-        if rec["last"] and (ts - float(rec["last"])) < float(min_gap):
-            return False
+        last = float(rec["last"] or 0.0)
+        if last and (ts - last) < float(min_gap):
+            return False, (f"距上次 {int(ts - last)} 秒 < 最小间隔 "
+                           f"{int(min_gap)} 秒")
         recent = [t for t in rec["calls"] if (ts - float(t)) < WINDOW]
-        return len(recent) < max(1, int(max_per_hour))
+        cap = max(1, int(max_per_hour))
+        if len(recent) >= cap:
+            return False, f"本小时已请 {len(recent)} 次 ≥ 上限 {cap} 次"
+        return True, f"本小时第 {len(recent) + 1} 次"
+
+
+def allow(project_id, *, now: float | None = None,
+          min_gap: float = MIN_GAP, max_per_hour: int = MAX_PER_HOUR) -> bool:
+    """现在能不能请一次观察者？（纯判定，不写状态）"""
+    ok, _ = reason(project_id, now=now, min_gap=min_gap, max_per_hour=max_per_hour)
+    return ok
 
 
 def note(project_id, *, verdict: str = "", advice: str = "",
-         now: float | None = None) -> None:
-    """记一次真实的观察（请求已发出且拿到了结论）。"""
+         now: float | None = None) -> int:
+    """记一次真实的观察（请求已发出且拿到了结论）。
+
+    返回同一句 advice 已经**连着**给到第几次（1 = 第一次，2 = 原地重复）。
+    重复不是拿来消音的：同一句话第二次还出现，说明上一遍没被执行，此时
+    该升级（换做法 / 收工交旗），而不是把第三遍再念一遍。
+    """
     pid = str(project_id or "")
     if not pid:
-        return
+        return 0
     ts = time.time() if now is None else float(now)
+    text = str(advice or "").strip()
     with _LOCK:
         rec = _rec(pid)
         rec["calls"] = [t for t in rec["calls"] if (ts - float(t)) < WINDOW] + [ts]
         rec["last"] = ts
-        if str(advice or "").strip():
-            rec["advice"] = (str(advice).strip()[:200], ts)
+        rep = 0
+        if text:
+            last_text, last_ts = rec["advice"]
+            if last_text == text[:200] and (ts - float(last_ts)) < SAME_ADVICE_GAP:
+                rep = int(rec.get("repeat", 0) or 0) + 1
+            else:
+                rep = 1
+            rec["advice"] = (text[:200], ts)
+            rec["repeat"] = rep
+        return rep
 
 
 def same_advice(project_id, advice: str, *, now: float | None = None,
@@ -103,5 +141,5 @@ def stats() -> dict:
         }
 
 
-__all__ = ["MIN_GAP", "MAX_PER_HOUR", "SAME_ADVICE_GAP", "allow", "note",
+__all__ = ["MIN_GAP", "MAX_PER_HOUR", "SAME_ADVICE_GAP", "allow", "reason", "note",
            "same_advice", "stats", "reset"]

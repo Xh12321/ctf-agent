@@ -5028,14 +5028,17 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 # 2026-12-30 节流：规则闸只看"这一回合像不像在打转"，不知道自己刚才
                 # 已经被请过多少次（实测一个项目 207 个会话里 138 个是观察者）。
                 _obs_allow = True
+                _obs_why = ""
                 try:
                     from . import observer_budget as _ob
 
-                    _obs_allow = _ob.allow(project_id)
+                    _obs_allow, _obs_why = _ob.reason(project_id)
                     if _obs_gate and not _obs_allow:
                         await emit(
                             project_id, "log",
-                            {"level": "info", "message": "观察者门槛：本次按额度跳过（刚问过/超每小时上限）"},
+                            {"level": "info", "message": (
+                                f"观察者门槛：本次按额度跳过（{_obs_why}）"
+                            )},
                             run_id=rid,
                         )
                 except Exception:
@@ -5152,15 +5155,17 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     _i += 1
                     _chal_res = None if isinstance(_v, BaseException) else _v
                 # —— 观察者结果处理（原来在 await 之后，现在在 gather 之后）——
+                _obs_rep = 0
                 try:
                     from . import observer_budget as _ob2
 
                     if _obs_res is not None:
                         # 只有真拿到结论才记账：超时/失败不占额度
-                        _ob2.note(project_id, verdict=str(_obs_res.get("verdict") or ""),
-                                  advice=str(_obs_res.get("advice") or ""))
+                        _obs_rep = int(_ob2.note(
+                            project_id, verdict=str(_obs_res.get("verdict") or ""),
+                            advice=str(_obs_res.get("advice") or "")) or 0)
                 except Exception:
-                    pass
+                    _obs_rep = 0
                 try:
                     if _obs_res is None:
                         _omsg = "观察者：调用失败/超时（不影响流程）"
@@ -5169,6 +5174,8 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                             f"观察者判定：{_obs_res.get('verdict')}"
                             + (f" — {str(_obs_res.get('advice') or '')[:80]}"
                                if _obs_res.get("advice") else "")
+                            + (f"（同一句建议第 {_obs_rep} 次：上一遍没被执行，"
+                               f"该换做法或收工，别原样再念）" if _obs_rep >= 2 else "")
                         )
                     await emit(project_id, "log", {"level": "info", "message": _omsg}, run_id=rid)
                 except Exception:
@@ -5184,6 +5191,12 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                             _obs_res, hits=_obs_hits,
                             interrupt_after=int(getattr(settings, "observer_interrupt_after", 2) or 0),
                         )
+                        if _obs_rep >= 2 and _observer_text:
+                            # 同一句建议第 N 次：原样再念没用，逼一次二选一
+                            _observer_text += (
+                                f"\n（这条建议已经是第 {_obs_rep} 次，前几次都没被执行："
+                                f"要么立刻换一个做法，要么收工交旗，不要重复上一步。）"
+                            )
                         try:
                             await emit(
                                 project_id, "log",
