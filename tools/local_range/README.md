@@ -131,6 +131,28 @@ python3 -m backend.ctfagent.board_ablation runs/local-A/workspaces --root --json
 | 单题成本（token/调用/墙钟）随机制变化 | 账号并发与配额（只有 3 个槽是真的，配额不是） |
 | 一条命令的回归：改完代码跑一轮，看有没有变差 | — |
 
+## 4.5 机制冒烟：让"只在回合交界发生"的机制真的跑起来（2026-12-31）
+
+默认剧本只有工具步，跑出来是**单回合**；而回合提示、观察者、零工具回合硬闸这些机制
+只在回合交界发生 —— 单回合等于没测。
+
+所以 `mock_llm.py` 的剧本步现在可以只写 `{"text": "…"}`：这一回合说完就结束。
+
+```bash
+# 只说话、不动手：验"零工具回合"两条（先硬要一发工具 → 再结束本遍）
+python3 tools/local_range/e2e_demo.py --keep \
+    --script tools/local_range/scenarios/zero_action_spin.json --timeout 60
+# 想让它几秒内就收（跳过最短猎面 180s 的等待）
+CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 python3 tools/local_range/e2e_demo.py \
+    --script tools/local_range/scenarios/zero_action_spin.json --timeout 60
+```
+
+跑完看 `data/ctfagent.db` 的 `events` 表：`🛈 本回合提示：must-act` 与
+`连续 6 个回合没有任何工具调用…` 两行就是机制真的合上了。
+
+**注意**：剧本游标存在 mock 进程里，按**系统提示**分（`_session_key`）。不同角色各走各的
+游标；同一角色跨回合共用。pi 目前不传会话 id，所以"同一角色的两个会话同时问"仍会互抢。
+
 ## 5. 自检
 
 ```bash

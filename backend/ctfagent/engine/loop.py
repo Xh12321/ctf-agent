@@ -3545,6 +3545,8 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
         last_flags = 0  # 已确认 flag 数（用于“夺 flag 即重置空转”）
         hang = 0        # 连续“回合墙钟超时(疑似会话卡死)”计数
         empty_streak = 0  # 连续空回合（会话已死但仍秒回）计数；用于熔断，防监督空转打爆
+        # 零工具回合（只说话、不动手）：和"会话已死"是两种故障，见 engine/zero_action.py。
+        talk_streak = 0
         hang_note = ""
         min_hunt_sec = 0.0
         if is_benchmark:
@@ -4959,6 +4961,10 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             # 预初始化：两个协程变量必须在 try 之外定义，否则 try 里抛异常时
             # 下面的 gather 块读到的是未绑定局部变量（同样的 P0 形态，不重犯）。
             _obs_task = None
+            # 这一回合**到底请没请**观察者：请了才有"超时/失败"可言。
+            # 以前不区分，没请也打「观察者：调用失败/超时」—— 一轮空转里刷了上百条，
+            # 复盘会把"按规则跳过"读成"观察者一直挂"。
+            _obs_asked = False
             _rf_task = None
             _chal_task = None
             _challenger_text = ""
@@ -5044,6 +5050,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                 except Exception:
                     _obs_allow = True
                 if _obs_gate and _obs_allow:
+                    _obs_asked = True
                     _obs_task = asyncio.ensure_future(_obs(
                         _obs_trace,
                         context_line=f"{target or ''} 第 {pass_n} 遍 第 {turn} 回合",
@@ -5168,7 +5175,8 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     _obs_rep = 0
                 try:
                     if _obs_res is None:
-                        _omsg = "观察者：调用失败/超时（不影响流程）"
+                        _omsg = ("观察者：调用失败/超时（不影响流程）" if _obs_asked
+                                 else "观察者：本回合没请（门槛/额度未放行）")
                     else:
                         _omsg = (
                             f"观察者判定：{_obs_res.get('verdict')}"
@@ -5395,6 +5403,17 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             if hang_note:
                 instruction = f"{hang_note}\n\n{instruction}"
                 hang_note = ""
+            # 零工具回合（2026-12-31 接线）：连续只说话不动手时，先硬要一发工具。
+            # 本地靶场实测：只回文本的剧本 40 秒跑 94 个回合、0 次工具调用，既有
+            # "空回合"检测（tool_uses==0 且文本<20 字）完全看不见这种形状。
+            try:
+                from . import zero_action as _za
+
+                _act_note = _za.note(talk_streak)
+            except Exception:
+                _act_note = ""
+            if _act_note:
+                instruction = f"{_hint_mark(project_id, 'must-act', _act_note)}\n\n{instruction}"
             # 动作口续跑（2026-12-24 接线）：上一回合停在「调用发出、结果没回来」就先重放它。
             try:
                 _tail_note = await _tail_resume_note(project_id)
@@ -5786,6 +5805,11 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     await _save_hunt(completed_turn)
                     await asyncio.sleep(2.0)
                     continue
+                # 零工具回合计数：只看"有没有动手"，不看写了多少字（写得多照样是空转）。
+                if int(result.get("tool_uses") or 0) == 0:
+                    talk_streak += 1
+                else:
+                    talk_streak = 0
                 # 空回合检测：SDK 会话已死后 query 会秒回且无任何工具/文本。
                 # 视为会话故障 → 全新会话，不续接旧对话。
                 text_len = len((result.get("text") or "").strip())
@@ -5843,6 +5867,25 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         continue
                     result = {"text": "", "tool_uses": 0, "task_subagents": []}
                 empty_streak = 0
+                # 零工具回合到点：结束本遍，把时间让给自动重试的新会话，
+                # 而不是继续每回合付监督/观察者/Critic 的钱（本地实测 40s 94 回合 0 工具）。
+                try:
+                    from . import zero_action as _za2
+
+                    if _za2.should_stop(
+                        talk_streak,
+                        elapsed_sec=_time.monotonic() - t_start,
+                        min_hunt_sec=min_hunt_sec,
+                        goal_reached=bool(getattr(agent.ctx, "goal_reached", False)),
+                        env_closed=bool(getattr(supervisor, "halt_env", None)),
+                    ):
+                        summary = _za2.STOP_LINE.format(n=talk_streak)
+                        await emit(project_id, "log",
+                                   {"level": "warn", "message": summary}, run_id=rid)
+                        await _save_hunt(completed_turn)
+                        break
+                except Exception:
+                    pass
             except TurnCleanupError as exc:
                 # 旧任务未终结时绝不能落入普通超时重试；本 run 非成功停止。
                 if _wrong_flag_cap_stop(agent):

@@ -22,10 +22,26 @@ python3 tools/local_range/mock_llm.py --port 8899 --flag 'flag{demo}' --target h
 ```
 
 剧本可以通过 `--script` 换成 JSON，默认剧本见 `DEFAULT_SCRIPT`。
+
+## 多回合剧本（2026-12-31）
+
+剧本步可以只写 `{"text": "…"}`：这一回合说完就结束。只在**回合交界**发生的机制
+（回合提示、观察者、监督计划、空转检测）才有机会被触发 —— 只有工具步的剧本永远
+是单回合，那些机制在本地等于没测过。
+
+## 一个已知边界
+
+游标（走到剧本第几步）存在**服务端进程**里，不按会话区分。所以：
+- 单题、单主 agent 的演示（`e2e_demo.py` 默认剧本）是确定的；
+- 一旦同一轮里同时有多个 Pi 会话（从者/工人/观察者）都在问这个 mock，它们会
+  **共用一个游标**，谁先问谁拿走下一步。压力剧本（如 `scenarios/zero_action_spin.json`）
+  不受影响（它只有文本步），但"精确编排多 agent"的剧本还做不到 —— 要做就得先给
+  请求加会话标识（pi 目前不传）。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -99,25 +115,82 @@ def _tool_texts(messages: list) -> list[str]:
     return out
 
 
-def decide(messages: list, *, flag: str, target: str, script: list,
-           max_retry: int = 5) -> dict:
-    """按"已经成功了几步"选下一步。返回 {tool, args} 或 {text}。
+def _last_role(messages: list) -> str:
+    for m in reversed(messages or []):
+        if isinstance(m, dict) and m.get("role"):
+            return str(m.get("role"))
+    return ""
 
-    只数**成功**的工具结果：被编排器挡回来的（wrap_up 只读收尾、`【系统】` 提示、
-    scope 拒绝、report_flag 闸门）不算走完一步，同一发重试，最多 `max_retry` 次。
-    没有这一层时，第一发撞上"本题已进入收尾阶段"就会一路空转到超时，
-    看起来像链路坏了，其实只是模型没换招。
+
+def _last_refused(messages: list) -> bool:
+    for m in reversed(messages or []):
+        if not isinstance(m, dict) or m.get("role") not in ("tool", "function"):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            content = " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+        return _refused(str(content or ""))
+    return False
+
+
+def decide(messages: list, *, flag: str, target: str, script: list,
+           max_retry: int = 5, state: dict | None = None) -> dict:
+    """按**服务端游标**选下一步。返回 {tool, args} 或 {text}。
+
+    推进规则只有三条，都不靠"数消息"（每回合的 messages 各算各的，数出来必然错位 ——
+    实测过：连写 4 个脚本，之后每个回合都从第 1 步重来，白跑 4 分钟）：
+
+    - 最后一发是**成功的工具结果** → 游标 +1，交付下一步；
+    - 最后一发被编排器**挡回来** → 原地重放（最多 `max_retry` 次）；
+    - 其它情况（回合刚开头，最后一条是 user）→ 交付当前步，不推进。
+
+    交付 `{"text": …}` 这类"说完就结束回合"的步时游标立刻 +1 —— 那种步不会有工具结果，
+    等结果会永远等不到。多回合剧本靠这条跑起来。
     """
-    results = _tool_texts(messages)
-    ok = [t for t in results if not _refused(t)]
-    if len(results) - len(ok) > max_retry:
-        return {"text": "工具一直被挡，先收手。"}
+    st = state if state is not None else _STATES.setdefault(_session_key(messages), {})
+    role = _last_role(messages)
+    if role in ("tool", "function"):
+        if _last_refused(messages):
+            st["refused"] = int(st.get("refused", 0) or 0) + 1
+            if st["refused"] > max_retry:
+                # 这一步怎么发都被挡 → 跳过它，别把整轮耗在同一发上
+                st["i"] = int(st.get("i", 0) or 0) + 1
+                st["refused"] = 0
+        else:
+            st["i"] = int(st.get("i", 0) or 0) + 1
+            st["refused"] = 0
+    if not script:
+        return {"text": "已拿到 flag 并提交，收工。"}
+    i = int(st.get("i", 0) or 0)
+    if i >= len(script):
+        return {"text": "已拿到 flag 并提交，收工。"}
+    step = script[i]
+    ok = [t for t in _tool_texts(messages) if not _refused(t)]
     seen = FLAG_RE.search("\n".join(ok))
     ctx = {"flag": seen.group(0) if seen else flag, "target": target, "real_flag": flag}
-    if len(ok) < len(script):
-        step = script[len(ok)]
-        return {"tool": step["tool"], "args": _render(step.get("args") or {}, ctx)}
-    return {"text": "已拿到 flag 并提交，收工。"}
+    if "text" in step and "tool" not in step:
+        st["i"] = i + 1
+        return {"text": _render(step.get("text") or "", ctx)}
+    return {"tool": step["tool"], "args": _render(step.get("args") or {}, ctx)}
+
+
+_STATES: dict = {}
+
+
+def _session_key(messages: list) -> str:
+    """按**系统提示**分游标：同一个角色的会话共用一条游标，不同角色各走各的。
+
+    不按"一次请求一个位置"分（那样主 agent 和工人会抢同一个游标，实测默认剧本
+    会 3 次里失败 1 次），也不按"数消息"分（每回合 messages 会重来，跨回合必然错位）。
+    系统提示在一轮里是稳定的，正好当角色标识；换题/换项目时它也会变，自然重新开始。
+    """
+    for m in messages or []:
+        if isinstance(m, dict) and m.get("role") == "system":
+            c = m.get("content")
+            if isinstance(c, list):
+                c = "".join(str(p.get("text") or "") for p in c if isinstance(p, dict))
+            return hashlib.sha1(str(c or "").encode("utf-8", "replace")).hexdigest()[:10]
+    return "default"
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -133,7 +206,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _plan(self, body: dict) -> dict:
         messages = body.get("messages") or []
         return decide(messages, flag=type(self).flag, target=type(self).target,
-                      script=type(self).script)
+                      script=type(self).script, state=type(self).state)
 
     def _send_json(self, payload: dict) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode()
@@ -225,7 +298,9 @@ def serve(port: int = 0, *, flag: str, target: str, script: list | None = None,
           dump: str = ""):
     handler = type("H", (_Handler,), {
         "flag": flag, "target": target, "script": script or DEFAULT_SCRIPT, "dump": dump,
+        "state": None,   # None = 按系统提示分游标（见 _session_key）
     })
+    _STATES.clear()          # 每次起一个 mock = 一轮新的，游标从第一步开始
     srv = ThreadingHTTPServer(("127.0.0.1", port), handler)
     srv.daemon_threads = True
     return srv

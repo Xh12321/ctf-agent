@@ -120,3 +120,18 @@ def test_loop_logs_reason_and_escalates_on_repeats():
     assert "本次按额度跳过（{_obs_why}）" in src
     i = src.index("if _obs_rep >= 2 and _observer_text:")
     assert "收工交旗" in src[i:i + 400]
+
+
+def test_skipped_is_not_reported_as_a_failure():
+    """本地靶场实测：200 秒里刷了上百条「观察者：调用失败/超时」，而观察者一次都没被请。
+
+    不区分"没请"和"请了但挂了"，复盘就会把"按规则/按额度跳过"读成"观察者一直挂"，
+    于是去修一个根本不存在的故障。
+    """
+    src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
+    assert "_obs_asked = False" in src
+    assert "_obs_asked = True" in src
+    i = src.index('if _obs_res is None:')
+    block = src[i:i + 400]
+    assert '"观察者：调用失败/超时（不影响流程）" if _obs_asked' in block
+    assert "本回合没请（门槛/额度未放行）" in block
