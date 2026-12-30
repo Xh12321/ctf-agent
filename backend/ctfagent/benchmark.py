@@ -2392,8 +2392,15 @@ def schedule_fill_ids(
     scores: dict[str, int] | None = None,
     difficulty_first: bool = False,
     scored: bool | None = None,
+    reserve_ids: set[str] | list[str] | None = None,
 ) -> list[str]:
     """空槽填充顺序：覆盖期只开未真正跑过的题号；覆盖完先续啃再 0 flag 回头。
+
+    `reserve_ids`（2026-12-24，"回捞名额"的第二半）：这些题是"0 旗、已经跑过"的，
+    覆盖期本来会被这里**再过滤一次**（`never`/`fresh` 都要求 attempts<=0），于是
+    `include_in_autopilot` 放进候选也白搭。现在它们排在**覆盖队列之后**：
+    没跑过的题先把槽占满，剩下的槽才给回捞 —— 这就是"每遍至少给 0 旗题留 1 个槽"，
+    而并发上限、跨池配比、桶结构都没动。
 
     real_attempts 缺省时等同 attempts。短会话应传入更小的 real_attempts，
     这样从未真正跑过的 0 分题在覆盖期仍算 fresh，覆盖完排在已尝试的 0 分题前面。
@@ -2472,19 +2479,6 @@ def schedule_fill_ids(
         """
         return int(progress.get(s["id"], 0) or 0) <= 0
 
-    if any_fresh:
-        # 从未 launch 的题优先占槽：短会话幽灵（attempts>0 但 real==0）不得挤掉未开过的题。
-        never = [s for s in items if int(attempts.get(s["id"], 0) or 0) <= 0 and _no_progress(s)]
-        if never:
-            never.sort(key=_bucket_key)
-            return [s["id"] for s in never]
-        fresh = [s for s in items if int(att.get(s["id"], 0) or 0) <= 0 and _no_progress(s)]
-        fresh.sort(key=_bucket_key)
-        return [s["id"] for s in fresh]
-    continues = [s for s in items if int(progress.get(s["id"], 0) or 0) > 0]
-    zeros = [s for s in items if int(progress.get(s["id"], 0) or 0) <= 0]
-    continues.sort(key=_bucket_key)
-
     def _zeros_key(s: dict) -> tuple:
         first = 0 if int(att.get(s["id"], 0) or 0) <= 0 else 1
         if scored:
@@ -2498,6 +2492,34 @@ def schedule_fill_ids(
             -_score(s),
             _difficulty_key(s),
         )
+
+    _reserve = set(reserve_ids or ())
+
+    def _tail(base: list[dict]) -> list[str]:
+        """覆盖队列之后，把回捞的题接在后面（只在还有空槽时才会被真正启动）。"""
+        if not _reserve:
+            return [s["id"] for s in base]
+        have = {s["id"] for s in base}
+        extra = [s for s in items
+                 if s["id"] in _reserve and s["id"] not in have
+                 and int(progress.get(s["id"], 0) or 0) <= 0]
+        if not extra:
+            return [s["id"] for s in base]
+        extra.sort(key=_zeros_key)
+        return [s["id"] for s in base] + [s["id"] for s in extra]
+
+    if any_fresh:
+        # 从未 launch 的题优先占槽：短会话幽灵（attempts>0 但 real==0）不得挤掉未开过的题。
+        never = [s for s in items if int(attempts.get(s["id"], 0) or 0) <= 0 and _no_progress(s)]
+        if never:
+            never.sort(key=_bucket_key)
+            return _tail(never)
+        fresh = [s for s in items if int(att.get(s["id"], 0) or 0) <= 0 and _no_progress(s)]
+        fresh.sort(key=_bucket_key)
+        return _tail(fresh)
+    continues = [s for s in items if int(progress.get(s["id"], 0) or 0) > 0]
+    zeros = [s for s in items if int(progress.get(s["id"], 0) or 0) <= 0]
+    continues.sort(key=_bucket_key)
 
     zeros.sort(key=_zeros_key)
     return [s["id"] for s in continues + zeros]
@@ -3352,6 +3374,8 @@ async def autopilot_tick(parent_id: str) -> dict:
         real_attempts=real_att_map,
         scores=score_map,
         difficulty_first=bool(getattr(settings, "benchmark_difficulty_first", True)),
+        # 回捞名额的第二半（2026-12-24）：光进候选不够，这里还得让它们排进开单队列。
+        reserve_ids=_reserve_set,
     )
     for sid in ordered:
         if len(started) >= slots:

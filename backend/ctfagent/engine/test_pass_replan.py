@@ -286,3 +286,59 @@ def test_reserve_skips_just_launched_zero_elapsed():
     # 本地首次 A/B 的坑：刚 bump 了 attempts、pass_elapsed 还是 0 的题会抢走名额，等于白给。
     rows = [_r("just_launched", used=0), _r("starved", used=42)]
     assert pr.reserve_ids(rows, limit=1) == ["starved"]
+
+
+# ---- 回捞名额的第二半：排进开单队列（2026-12-24） ----
+
+def _p(pid, *, flags=0, att=0, real=None, code=None):
+    return {"id": pid, "unique_code": code or pid, "focus_rank": 10_000,
+            "config": {}, "total_score": 0}
+
+
+def test_schedule_puts_reserved_after_fresh_but_in_the_queue():
+    from ctfagent import benchmark as bmk
+
+    pool = [_p("f1"), _p("f2"), _p("old")]
+    order = bmk.schedule_fill_ids(
+        pool, started=set(), running=set(),
+        attempts={"f1": 0, "f2": 0, "old": 1},
+        progress={"f1": 0, "f2": 0, "old": 0},
+        any_fresh=True, reserve_ids={"old"},
+    )
+    # 覆盖优先：两道没跑过的先占槽；回捞的接在后面（这样空槽多于未跑过的题时才会真启动）
+    assert order[:2] == ["f1", "f2"] or order[:2] == ["f2", "f1"]
+    assert order[2] == "old"
+
+
+def test_schedule_without_reserve_keeps_old_order():
+    from ctfagent import benchmark as bmk
+
+    pool = [_p("f1"), _p("f2"), _p("old")]
+    order = bmk.schedule_fill_ids(
+        pool, started=set(), running=set(),
+        attempts={"f1": 0, "f2": 0, "old": 1},
+        progress={"f1": 0, "f2": 0, "old": 0},
+        any_fresh=True,
+    )
+    assert order == ["f1", "f2"]          # 旧行为：回捞的题根本不在单上
+
+
+def test_schedule_reserve_skips_problems_with_progress_or_running():
+    from ctfagent import benchmark as bmk
+
+    pool = [_p("f1"), _p("half"), _p("busy"), _p("old")]
+    order = bmk.schedule_fill_ids(
+        pool, started=set(), running={"busy"},
+        attempts={"f1": 0, "half": 2, "busy": 1, "old": 1},
+        progress={"f1": 0, "half": 1, "busy": 0, "old": 0},
+        any_fresh=True, reserve_ids={"half", "busy", "old"},
+    )
+    assert order == ["f1", "old"]         # 有进展的不算回捞；正在跑的本来就不在池里
+
+
+def test_schedule_reserve_wiring_anchor():
+    import pathlib
+
+    src = (pathlib.Path(__file__).resolve().parents[1] / "benchmark.py").read_text(encoding="utf-8")
+    assert "reserve_ids=_reserve_set," in src
+    assert "def _tail(base: list[dict]) -> list[str]:" in src
