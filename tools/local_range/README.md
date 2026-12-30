@@ -311,6 +311,21 @@ CTF_AGENT_BENCHMARK_AUTOPILOT_SECOND_PASS=0 CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 \
 同一次跑还暴露一个既有问题：越界闸自己的拦截文本被判成 `denied` 进了停损台账 —— 属于"把策略挡下
 写成目标行为"，未修，见 `CAPABILITY-LOOP` §26 末尾。
 
+第十四个（2026-12-24 新加的旋钮）：`--challenges N` —— 题库里放 **N 道题**。第 2 道起是"共用同一个本地靶场、但旗永远不会出现在任何输出里"的**兄弟题**，所以它们一定停在 0 面。
+这是本地唯一能验**跨题读数**的办法（以前题库只有一道题，`兄弟题缺口`、遍末重排这类一律验不了）：
+
+```bash
+CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 python3 tools/local_range/e2e_demo.py --keep \
+    --no-start-all --timeout 150 --challenges 2 \
+    --script tools/local_range/scenarios/zero_action_spin.json
+```
+
+读数（实测）：`mock_calls.jsonl` 里 **90 次** `## 兄弟题缺口`，两个方向都有 ——
+题 1 的简报写"`local-sqli-02` 0/1 面"、题 2 的简报写"`local-sqli-01` 0/1 面"（各按自己的兄弟集合算）。
+不必用零动作剧本：默认剧本也行（跑得快、只是要等监督真的被请一次；`--challenges 2` 单独跑那次
+只用了 12 秒、监督一次没请，所以什么都没读到）。
+不带 `--challenges` 时行为不变（17 项自检照样全绿）。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
