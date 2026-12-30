@@ -242,6 +242,23 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 200 \
 注意：这条剧本里 lead 的动手预算常常先被挡（`lead 动手预算用完（挡下 interactive_session）`），
 提示仍会在工人会话里出现 —— 找的时候按 key 找，别按会话找。
 
+第十个（2026-12-24 新加的）：`scenarios/flag_gap.json` 验**交旗回执的第二半** ——
+平台记分牌比账本多时，简报要能说清"差的是哪一面、能不能对上、剩下几面没痕迹"。
+本地要构造出这个局面得给两个新旋钮：`--flag-count 2`（一面不留会直接被判满分停跑）
+与 `--pre-accepted 1`（桩把前 N 面当成平台已接受）：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 200 \
+    --flag-count 2 --pre-accepted 1 \
+    --script tools/local_range/scenarios/flag_gap.json
+```
+
+读数（实测，下一回合的简报里）：`平台记分牌 **1 面**已接受，本地账本只有 **0 面** …
+对账：差的 1 面里有 1 面在账本里留过痕迹 —— 判过重复的 1 面（平台早就有了，**别再打**）；
+补料：这一轮没有记录到未交的候选值…`（`mock_calls.jsonl` 里搜「对账：」）。
+`补料` 那支要走"见过但没交"的路，本地很难造（自动交旗会把见到的值当场交掉），
+只有单测守着 —— 这条别当成"验过"。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
@@ -254,7 +271,7 @@ python3 -m backend.ctfagent.bench_report --db /tmp/ctfagent-e2e-<ts>/data/ctfage
 `🛈 本回合提示：tail-resume（合计 150 字）`（回合开头）与
 `🛈 回合中提示（run_cmd）：deadline-clamp（合计 73 字）`（工具返回后）。
 **没触发过的**：`captcha-hint` / `small-set` —— 本地靶场不出图形码、也没做"小集合没扫完就否证"，
-这两条只有单测与接线锚定在守。（`oob-first` 与 `foothold-view` 不在此列：上面第四/五/六/七/八/九个剧本就是它们的本地触发。）
+这两条只有单测与接线锚定在守。（`oob-first` 与 `foothold-view` 不在此列：上面第四/五/六/七/八/九/十个剧本就是它们的本地触发。）
 
 > 计数键是 `(project_id, run_id)`，而一个 run 里有很多回合：所以"每回合 1 次"必须靠
 > `engine/loop.py` 回合开头的 `reset_timebox_turn` 兑现。2026-12-31 第一次跑这个剧本时
