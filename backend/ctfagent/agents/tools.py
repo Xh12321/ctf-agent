@@ -2214,6 +2214,21 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                 body = body + "\n" + _tool_hint(ctx, "oob-first", _ob_note)
         except Exception:
             pass
+        # 立足点内网视角（2026-12-24）：拿到远端执行权后，先在那个壳上看一眼内网。
+        # 依据：T-Vuls 那轮媒体内容平台 2 旗只拿 1 面 —— 壳在手上，ip a/ss -lntp 全轮 0 次。
+        # 只提示，不拦、不改命令、不改返回内容。
+        try:
+            from ..engine import foothold_view as _fv
+
+            _fv_note = _fv.observe(
+                ctx.project_id,
+                text=f"{res.stdout or ''}\n{res.stderr or ''}",
+                command=command,
+            )
+            if _fv_note:
+                body = body + "\n" + _tool_hint(ctx, "foothold-view", _fv_note)
+        except Exception:
+            pass
         _partial = getattr(res, "partial_output", "") or ""
         if _fc == "infra" and _partial.strip():
             body = body + f"\n----- 超时前已产出 STDOUT（部分结果，可能是线索）-----\n{_partial[:800]}"
@@ -2520,6 +2535,20 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             )
             if _ob_note:
                 body = body + "\n" + _tool_hint(ctx, "oob-first", _ob_note)
+        except Exception:
+            pass
+        # 立足点内网视角（2026-12-24）：一句话木马的回显里已经有远端 uid 时，
+        # 提醒它在这个壳上做一次内网视角，而不是继续在当前页面换写法。
+        try:
+            from ..engine import foothold_view as _fv
+
+            _fv_note = _fv.observe(
+                ctx.project_id,
+                text=str(res.get("body") or ""),
+                command=f"http {method} {url}",
+            )
+            if _fv_note:
+                body = body + _tool_hint(ctx, "foothold-view", _fv_note)
         except Exception:
             pass
         # 响应里带图形码时，直接指路仓库里现成的识别工具（别手搓 PIL）

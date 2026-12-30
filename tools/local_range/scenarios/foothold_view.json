@@ -1,0 +1,11 @@
+[
+  {"note": "本地 `id` 是 root：不算远端执行权，这一发必须静默（防误报）",
+   "tool": "run_cmd", "args": {"command": "id; id -u"}},
+  {"note": "合成标记：模拟一句话木马的回显（SHELL_OK + uid=33）。本机不会真的以 www-data 运行，所以这里用 printf 造一段与远端回显同形的输出",
+   "tool": "run_cmd", "args": {"command": "printf 'SHELL_OK\\nuid=33(www-data) gid=33(www-data) groups=33(www-data)\\n/var/www/html\\n'"}},
+  {"note": "第二发同类回显：同一项目只提示一次，应当静默",
+   "tool": "run_cmd", "args": {"command": "printf 'uid=33(www-data)\\n'"}},
+  {"note": "补一发内网视角（ip/route 可能不存在，用 /etc/hosts + hostname -I 兜底）：看过之后不再提示",
+   "tool": "run_cmd", "args": {"command": "cat /etc/hosts; hostname -I 2>/dev/null; ip route 2>/dev/null | head -3"}},
+  {"text": "跑完，收工。"}
+]
