@@ -5915,6 +5915,9 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         await emit(project_id, "log",
                                    {"level": "warn", "message": summary}, run_id=rid)
                         await _save_hunt(completed_turn)
+                        # 记原因码：原来这里直接 break，`completion_reason` 留空 ——
+                        # 收工时看不出"这一遍为什么收"，收工读数只能写"未记原因"。
+                        pause_reason = "zero_action_stop"
                         break
                 except Exception:
                     pass
@@ -6703,6 +6706,24 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         superseded=_bm.get("superseded", 0),
                     ),
                 }, run_id=rid)
+        except Exception:
+            pass
+        # 收工读数的**下限**（2026-12-24）：这一遍是在预算的百分之几处收的。
+        # 时间盒这一族只有上限（`timebox.render` 到点讲一句、`timebox_cap` 超支才挡），
+        # 而 T-Vuls 那轮的病正相反 —— 预算剩 90% 就收工，上限闸对此一句话都不会说。
+        # 这里只记一行：不拦、不改流程、不改"该不该收工"的判断。
+        try:
+            from .pass_floor import line as _pass_floor_line, note as _pass_floor_note
+
+            _pf_line = _pass_floor_line(
+                used_sec=_time.monotonic() - pass_started_mono,
+                budget_sec=float(budget or runtime_hard or 0),
+                reason=pause_reason if not goal else "goal_reached",
+                goal=bool(goal),
+            )
+            # 同一遍只打一条：`pct` 会随回合往上爬，文本去重等于没去重。
+            if _pf_line and _pass_floor_note(project_id, pass_n, _pf_line):
+                await emit(project_id, "log", {"level": "info", "message": _pf_line}, run_id=rid)
         except Exception:
             pass
         try:
