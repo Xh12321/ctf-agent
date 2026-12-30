@@ -170,26 +170,36 @@ _DESTRUCTIVE = [
 ]
 
 # 对作业目标的破坏性操作：只读证明，禁止真删/破坏性 SQL
+# 第三项是"族"：`sql` 表示对**目标库**的写。本地 sqlite 复刻（工作区里的 .db/.sqlite）不算，
+# 见 `_local_sqlite_work()` —— 2026-12 那轮有 8 次把离线建表插数据当成"破坏性操作"拦了。
 _TARGET_DESTRUCTIVE = [
-    (re.compile(r"\bdrop\s+(?:table|database|schema|index)\b", re.I), "DROP TABLE/DATABASE 等破坏性 SQL"),
-    (re.compile(r"\btruncate\s+(?:table\s+)?[`\"'\w]", re.I), "TRUNCATE 破坏性 SQL"),
-    (re.compile(r"\bdelete\s+from\s+", re.I), "DELETE FROM 破坏性 SQL"),
-    (re.compile(r"\balter\s+table\s+\S+\s+drop\b", re.I), "ALTER TABLE DROP 破坏性 SQL"),
-    (re.compile(r"\binsert\s+into\s+", re.I), "INSERT INTO 会往业务库写垃圾数据"),
-    (re.compile(r"\breplace\s+into\s+", re.I), "REPLACE INTO 会改写业务数据"),
-    (re.compile(r"\bupdate\s+\S+\s+set\s+", re.I), "UPDATE SET 会改业务数据"),
-    (re.compile(r"\bload\s+data\s+(?:local\s+)?infile\b", re.I), "LOAD DATA INFILE 会写库"),
-    (re.compile(r"\binto\s+(?:dumpfile|outfile)\b", re.I), "INTO OUTFILE/DUMPFILE 会在目标落盘"),
-    (re.compile(r"sqlmap[^\n]*--file-write\b", re.I), "sqlmap --file-write 会在目标写文件"),
-    (re.compile(r"sqlmap[^\n]*--sql-query=['\"][^'\"]*\b(?:insert|update|replace)\b", re.I), "sqlmap 写库语句"),
-    (re.compile(r"sqlmap[^\n]*--os-shell\b", re.I), "sqlmap --os-shell 对业务环境过重"),
-    (re.compile(r"sqlmap[^\n]*--os-cmd[^\n]*\b(?:rm\s+-|del\s+/|rd\s+/s)", re.I), "sqlmap --os-cmd 含删除"),
-    (re.compile(
-        r"[?&](?:action|op|do|operate|method|cmd|act)=(?:delete|remove|unlink|destroy|drop)\b",
-        re.I,
-    ), "请求会触发删除动作"),
-    (re.compile(r"\bFLUSH(?:ALL|DB)\b", re.I), "FLUSHALL/FLUSHDB 会清空业务缓存"),
-    (re.compile(r"\bdropDatabase\b", re.I), "dropDatabase 会删库"),
+    (re.compile(r"\bdrop\s+(?:table|database|schema|index)\b", re.I), "DROP TABLE/DATABASE 等破坏性 SQL", "sql"),
+    (re.compile(r"\btruncate\s+(?:table\s+)?[`\"'\w]", re.I), "TRUNCATE 破坏性 SQL", "sql"),
+    (re.compile(r"\bdelete\s+from\s+", re.I), "DELETE FROM 破坏性 SQL", "sql"),
+    (re.compile(r"\balter\s+table\s+\S+\s+drop\b", re.I), "ALTER TABLE DROP 破坏性 SQL", "sql"),
+    (re.compile(r"\binsert\s+into\s+", re.I), "INSERT INTO 会往业务库写垃圾数据", "sql"),
+    (re.compile(r"\breplace\s+into\s+", re.I), "REPLACE INTO 会改写业务数据", "sql"),
+    (re.compile(r"\bupdate\s+\S+\s+set\s+", re.I), "UPDATE SET 会改业务数据", "sql"),
+    (re.compile(r"\bload\s+data\s+(?:local\s+)?infile\b", re.I), "LOAD DATA INFILE 会写库", ""),
+    (re.compile(r"\binto\s+(?:dumpfile|outfile)\b", re.I), "INTO OUTFILE/DUMPFILE 会在目标落盘", ""),
+    (re.compile(r"sqlmap[^\n]*--file-write\b", re.I), "sqlmap --file-write 会在目标写文件", ""),
+    (
+        re.compile(r"sqlmap[^\n]*--sql-query=['\"][^'\"]*\b(?:insert|update|replace)\b", re.I),
+        "sqlmap 写库语句",
+        "",
+    ),
+    (re.compile(r"sqlmap[^\n]*--os-shell\b", re.I), "sqlmap --os-shell 对业务环境过重", ""),
+    (re.compile(r"sqlmap[^\n]*--os-cmd[^\n]*\b(?:rm\s+-|del\s+/|rd\s+/s)", re.I), "sqlmap --os-cmd 含删除", ""),
+    (
+        re.compile(
+            r"[?&](?:action|op|do|operate|method|cmd|act)=(?:delete|remove|unlink|destroy|drop)\b",
+            re.I,
+        ),
+        "请求会触发删除动作",
+        "",
+    ),
+    (re.compile(r"\bFLUSH(?:ALL|DB)\b", re.I), "FLUSHALL/FLUSHDB 会清空业务缓存", ""),
+    (re.compile(r"\bdropDatabase\b", re.I), "dropDatabase 会删库", ""),
 ]
 
 # 红队/SRC：证明漏洞，禁止把写操作落到真实用户、资金、库存。CTF 不套（题解常要改管理员）。
@@ -365,6 +375,39 @@ def _business_mutation_reason(blob: str) -> str | None:
     return None
 
 
+_SQLITE_CONNECT = re.compile(
+    r"sqlite3\.connect\(\s*(?:[fFrRuU]*)(?P<q>['\"])(?P<path>[^'\"]+)(?P=q)", re.I
+)
+_SQLITE_CLI_DB = re.compile(r"\bsqlite3\s+(?P<path>[\w./-]+\.(?:db|sqlite3?))\b", re.I)
+# 只要命令里有"像网络目标"的东西，就不算本地复刻（IP、URL、host:port）
+_NET_HINT = re.compile(r"https?://|\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[a-z0-9][a-z0-9._-]*:\d{2,5}\b", re.I)
+
+
+def _local_sqlite_work(blob: str) -> bool:
+    """这条命令是不是在**本地** sqlite 上复刻数据（而不是往目标库写）。
+
+    判据（全部满足才为真，宁可漏放也不误放）：
+    1. 有本地库文件：`sqlite3.connect('x.db')` 或 `sqlite3 x.db`；
+    2. 这个路径不是 URL、不是系统目录（`/etc`、`/proc`、`/dev`）；
+    3. 整条命令里没有任何 IP/URL/`host:port` —— 一旦有网络痕迹，就是在打目标，照旧拦。
+    """
+    text = str(blob or "")
+    if not text or _NET_HINT.search(text):
+        return False
+    for pat in (_SQLITE_CONNECT, _SQLITE_CLI_DB):
+        for m in pat.finditer(text):
+            path = str(m.group("path") or "").strip()
+            if not path:
+                continue
+            low = path.lower()
+            if low.startswith(("http", "ftp")):
+                continue
+            if low.startswith(("/etc/", "/proc/", "/dev/", "/sys/")):
+                continue
+            return True
+    return False
+
+
 def target_destructive_reason(text: str | None, *, objective: str | None = None) -> str | None:
     """业务环境禁止的破坏性 payload/命令。命中则返回原因。
 
@@ -373,7 +416,11 @@ def target_destructive_reason(text: str | None, *, objective: str | None = None)
     blob = text or ""
     if not blob.strip():
         return None
-    for pat, why in _TARGET_DESTRUCTIVE:
+    local_sql = _local_sqlite_work(blob)
+    for pat, why, family in _TARGET_DESTRUCTIVE:
+        if family == "sql" and local_sql:
+            # 本地 sqlite 复刻（没有网络痕迹）：建表/插数据是对自己的剧本，不是对目标库。
+            continue
         if pat.search(blob):
             return why
     if not objective_allows_flag(objective):
@@ -394,14 +441,45 @@ _SENSITIVE_READ_RES = (
     (re.compile(r"(?:^|[\s;&|`(])printenv(?:[\s;&|`)]|$)", re.I), "printenv"),
     (re.compile(r"(?:^|[\s;&|`(])env(?:\s*$|\s*(?:-\S*|\|)\s*$|\s*\||\s*\|\|)", re.I), "env 全量输出"),
     (re.compile(r"ctfagent\.db", re.I), "自有数据库 ctfagent.db"),
-    (re.compile(r"(?:^|[\s;&|`'\"])/?opt/ctf-agent/(?:\.env|backend/data)", re.I),
-     "agent 自身的 .env / data 目录"),
+    (
+        re.compile(r"(?:^|[\s;&|`'\"])(?<![\w-])/?(?:opt/ctf-agent|\.)/?(?:\.env|backend/data)", re.I),
+        "agent 自身的 .env / data 目录",
+    ),
 )
 
 
-def sensitive_local_read_reason(cmd: str) -> str:
-    """返回拒绝原因（空串=放行）。解释器代码体里的同一路径也会被这些正则命中。"""
+def _self_workspace_forms(workspace_dir: str) -> list[str]:
+    """本项目工作区的几种写法：绝对路径、realpath、以及 `workspaces/<项目>` 相对段。
+
+    只放行**自己的工作区**：同一命令里若还出现别的项目工作区或 `backend/data/ctfagent.db`，
+    剥掉自己的路径之后照样会被正则命中 —— 跨题翻别人的工作区仍然是拦截项。
+    """
+    raw = str(workspace_dir or "").strip().rstrip("/")
+    if not raw:
+        return []
+    forms = {raw}
+    try:
+        import os as _os
+
+        forms.add(_os.path.realpath(raw))
+    except Exception:
+        pass
+    # `<root>/backend/data/workspaces/p_xxx` → 也认 `workspaces/p_xxx`
+    idx = raw.find("/workspaces/")
+    if idx >= 0:
+        forms.add(raw[idx + 1:])
+    return sorted((f for f in forms if f), key=len, reverse=True)
+
+
+def sensitive_local_read_reason(cmd: str, *, workspace_dir: str = "") -> str:
+    """返回拒绝原因（空串=放行）。解释器代码体里的同一路径也会被这些正则命中。
+
+    `workspace_dir` 给了就先把自己的工作区路径剥掉再看：agent 本来就在那个目录里干活
+    （`ls`/`cat`/`grep` 自己的证据文件），2026-12 那轮因此白挨了 53 次"疑似读取本机敏感数据"。
+    """
     text = str(cmd or "")
+    for form in _self_workspace_forms(workspace_dir):
+        text = text.replace(form, "<WS>")
     for pat, label in _SENSITIVE_READ_RES:
         if pat.search(text):
             return (
@@ -828,7 +906,8 @@ class Guard:
                 return GuardDecision(False, f"拦截破坏性命令：匹配 {pat.pattern}", "destructive")
 
         if bool(getattr(settings, "guard_block_sensitive_reads", True)):
-            why = sensitive_local_read_reason(cmd)
+            # 自己的工作区不算"本机敏感数据"：剥掉它再看（同一命令里翻别处照样拦）。
+            why = sensitive_local_read_reason(cmd, workspace_dir=str(self.workspace_dir or ""))
             if why:
                 return GuardDecision(False, f"拦截：{why}", "policy")
 

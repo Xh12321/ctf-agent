@@ -364,3 +364,9 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
    ② `run_cmd` 里解析命令自带的显式超时（`timeout N`/`-w N`/`--max-time N`/`sleep N`），
    当其 ≥ 回合上限 90% 时记一条 log（`_WINDOW_WARNED` 去重），只记账不拦。
    `test_turn_window` 9 条。**没做**：命令级硬拦（need > remaining 就拒绝）——那会挡住合法的长任务。
+10. **守卫误伤收敛（2026-12-30）**：`exec/guard.py`。
+   ① `sensitive_local_read_reason(cmd, workspace_dir=…)` 先把自己工作区路径剥掉再看 —— agent 本来就在
+   `backend/data/workspaces/<项目>` 里干活，那轮因此白挨 53 次拦截；**跨项目工作区、`ctfagent.db`、`.env`、
+   `/proc/*/environ`、`env` 照旧拦**（剥掉自己的路径后仍然命中）。
+   ② 本地 sqlite 复刻（`sqlite3.connect('x.db')` / `sqlite3 x.db`，且**整条命令没有任何 IP/URL/host:port**）
+   不再算"对目标的破坏性 SQL"；一旦带网络痕迹照旧拦。`test_guard_self_workspace` 10 条。
