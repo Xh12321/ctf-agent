@@ -2429,6 +2429,21 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                 body = body + "\n" + _http_fc_note
         except Exception:
             pass
+        # 小集合没扫完就否证：验证码/重置码这类 ≤20 条的集合（2026-12-30）
+        try:
+            from ..engine import small_set as _ss
+
+            _ss_note = _ss.observe(
+                ctx.project_id,
+                json.dumps({k: v for k, v in (args or {}).items()
+                            if k in ("data", "params", "url")},
+                           ensure_ascii=False, default=str),
+                failed=int(res.get("status") or 0) >= 400,
+            )
+            if _ss_note:
+                body = body + "\n" + _ss_note
+        except Exception:
+            pass
         landed = await maybe_autoland_shell(ctx, body)
         if landed:
             body = body + f"\n[系统已根据远程 id 回显落定立足点 `{landed}`，关系图已更新。]"
@@ -4510,10 +4525,25 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
             limit = 200
         try:
             if not path.is_file():
-                return _text(f"⛔ 不是文件：{path}", is_error=True)
+                # 状态丢失（读过 → 现在不在）＝ 很可能换了个实例，当场说清楚
+                _lost = ""
+                try:
+                    from ..engine import state_loss as _sl
+
+                    _lost = _sl.observe(ctx.project_id, str(path), exists=False)
+                except Exception:
+                    _lost = ""
+                return _text(f"⛔ 不是文件：{path}" + (f"\n{_lost}" if _lost else ""),
+                             is_error=True)
             if path.stat().st_size > 8 * 1024 * 1024:
                 return _text("⛔ 文件超过 8MB，先用 run_cmd 取头部再决定", is_error=True)
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            try:
+                from ..engine import state_loss as _sl2
+
+                _sl2.observe(ctx.project_id, str(path), exists=True)
+            except Exception:
+                pass
         except Exception as e:
             return _text(f"⛔ 读取失败：{e}", is_error=True)
         total = len(lines)
