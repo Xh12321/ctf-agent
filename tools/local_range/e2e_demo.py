@@ -200,6 +200,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=180.0, help="里层等待超时秒数")
     ap.add_argument("--workdir", default="", help="指定工作目录（默认临时目录）")
     ap.add_argument("--script", default="", help="mock 模型剧本 JSON（默认两轮：打题 → 交旗）")
+    ap.add_argument("--backdate-minutes", type=float, default=0.0,
+                    help="把子题的 created_at 往前推这么多分钟（>22.5 即可让时间盒进入 over，"
+                         "用来在本地真题链路上验「超支硬闸」）")
     args = ap.parse_args(argv)
 
     pi_bin = _pi_bin()
@@ -298,6 +301,12 @@ def main(argv: list[str] | None = None) -> int:
                   f"{st}，{len(subs)} 道题 {[s.get('unique_code') for s in subs]}")
         check.mark(f"拉题 {len(subs)} 道")
 
+        if args.backdate_minutes and sub_id:
+            _backdate(db_path, sub_id, args.backdate_minutes)
+            check.add("时间盒已进入 over（人为回拨开题时间）",
+                      _timebox_stage(db_path, sub_id) == "over",
+                      f"回拨 {args.backdate_minutes:g} 分钟")
+
         st, started = _api(backend_port, f"/api/projects/{pid}/start_all", method="POST")
         check.add("autopilot 起题成功", st == 200 and started.get("started") == ["local-sqli-01"],
                   f"{st} {started.get('started')}")
@@ -362,6 +371,40 @@ def _pi_version(pi_bin: str) -> str:
         return (out.stdout or out.stderr or "").strip().splitlines()[0]
     except Exception as e:      # pragma: no cover
         return f"版本读不出：{e}"
+
+
+def _backdate(db_path: pathlib.Path, sub_id: str, minutes: float) -> None:
+    """把子题的 created_at 往前推，让时间盒真的走到 over 阶段。
+
+    时间盒按 `created_at` 算已花时间，而本地演示只有几分钟 —— 不推过去，
+    "≥150% 只给 1 次动作"这条闸在 e2e 里永远触发不到，只能靠单测字符串锚定。
+    """
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("UPDATE projects SET created_at = created_at - ? WHERE id = ?",
+                     (float(minutes) * 60.0, sub_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _timebox_stage(db_path: pathlib.Path, sub_id: str) -> str:
+    """按库里的真实行算一次阶段（走 `/api/projects/<id>` 的同一份数据）。"""
+    conn = _db(db_path)
+    try:
+        row = conn.execute("SELECT * FROM projects WHERE id=?", (sub_id,)).fetchone()
+        proj = dict(row) if row else {}
+    finally:
+        conn.close()
+    if isinstance(proj.get("config"), str):
+        try:
+            proj["config"] = json.loads(proj["config"] or "{}")
+        except json.JSONDecodeError:
+            proj["config"] = {}
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from backend.ctfagent.engine import timebox_cap
+    return timebox_cap.stage_of(proj)
 
 
 def _db(db_path: pathlib.Path) -> sqlite3.Connection:

@@ -1,0 +1,9 @@
+[
+  {"note": "超支后第一发动作：照常放行（收口往往就靠这一发）",
+   "tool": "entry_probe", "args": {"url": "{target}"}},
+  {"note": "第二发动作：应被时间盒硬闸挡回",
+   "tool": "http_request", "args": {"url": "{target}/login", "method": "GET"}},
+  {"note": "换一个工具再试：挡的是额度，不是某个工具",
+   "tool": "run_cmd", "args": {"command": "echo still-blocked"}},
+  {"text": "时间盒已超支，收工：把这一回合拿到的东西写进结论。"}
+]

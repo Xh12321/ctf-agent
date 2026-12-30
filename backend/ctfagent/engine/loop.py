@@ -2731,6 +2731,11 @@ async def _run_turn_guarded(
             ctx_obj.turn_deadline_mono = (
                 _t_deadline.monotonic() + float(timeout) if float(timeout or 0) > 0 else 0.0
             )
+            # 同一处顺手把时间盒的动作计数清零：超支后"每回合只再给 1 次动作"
+            # 全靠这一行；不清零就成了"整跑只给 1 次"（e2e 里实测过）。
+            from ..agents.tools import reset_timebox_turn as _reset_tb_turn
+
+            _reset_tb_turn(ctx_obj)
     except Exception:
         pass
     task = asyncio.create_task(agent.run_turn(

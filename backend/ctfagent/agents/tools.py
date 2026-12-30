@@ -1825,7 +1825,7 @@ async def _interactive_wait_read(
 
 
 def _timebox_cap_error(ctx, tool: str) -> str:
-    """超支到 150% 后这一回合只再给 1 次动作（只挡 run_cmd / http_request）。"""
+    """超支到 150% 后这一回合只再给 1 次动作。由 `_with_timebox_gate` 统一调用。"""
     try:
         from ..engine import timebox_cap
 
@@ -1834,6 +1834,21 @@ def _timebox_cap_error(ctx, tool: str) -> str:
                                  str(getattr(ctx, "run_id", "") or ""))
     except Exception:
         return ""
+
+
+def reset_timebox_turn(ctx) -> None:
+    """回合开始：把本路的动作计数清零。由 `engine/loop.py` 在每回合开头调用。
+
+    "超支后每回合只再给 1 次动作"这条承诺要靠它兑现 —— 计数不清零就变成
+    "整跑只给 1 次"，比原来更狠也更没道理。
+    """
+    try:
+        from ..engine import timebox_cap
+
+        timebox_cap.reset_turn(str(getattr(ctx, "project_id", "") or ""),
+                               str(getattr(ctx, "run_id", "") or ""))
+    except Exception:
+        pass
 
 
 def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
@@ -1855,9 +1870,6 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         halted = halt_if_full_score(ctx)
         if halted:
             return halted
-        _cap = _timebox_cap_error(ctx, "run_cmd")
-        if _cap:
-            return _text(_cap, is_error=True)
         if _caller_role() == "research":
             denied = research_command_error(str((args or {}).get("command") or ""))
             if denied:
@@ -2316,9 +2328,7 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         halted = halt_if_full_score(ctx)
         if halted:
             return halted
-        _cap = _timebox_cap_error(ctx, "http_request")
-        if _cap:
-            return _text(_cap, is_error=True)
+        # 时间盒硬闸在中央包装里统一挡（见 _with_timebox_gate）；这里重复挡会双计。
         if _caller_role() == "research":
             denied = research_call_error("http_request", args)
             if denied:
@@ -6048,7 +6058,8 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
     tools = [t for t in tools if t._ctfagent_name in allowed]
     by_name = {t._ctfagent_name: t for t in tools}
     _submitter = by_name.get("report_flag")
-    return [_with_evidence_record(ctx, t, _submitter) for t in tools]
+    return [_with_timebox_gate(ctx, _with_evidence_record(ctx, t, _submitter))
+            for t in tools]
 
 
 # P73：这些工具的返回文本此前**完全不落 events**，而证据锚/旗闸门只认
@@ -6447,6 +6458,28 @@ async def _observe_environment_integrity(ctx, text: str, *, tool: str = "") -> s
         # 环境事件是提示/审计侧信号，持久化或订阅异常不得吞掉工具结果。
         pass
     return "\n" + instruction if instruction else ""
+
+
+def _with_timebox_gate(ctx, fn):
+    """超支硬闸的**唯一**入口：所有工具都从这里过一道（2026-12-31 全量化）。
+
+    以前只有 `run_cmd` / `http_request` 各自在函数体里挡一次，于是超支状态下
+    `delegate`（一次开一群工人）、`recon` / `sweep_host` / `lan_sweep`（一开就是一片
+    网段）完全不受限 —— 它们比再发一条 curl 贵得多。包在构造层还有个好处：
+    Pi 经 /agent-tools、复核经 mcp_tool_map、测试直接调 handler，都走同一条路。
+    """
+    name = str(getattr(fn, "_ctfagent_name", "") or "")
+
+    async def wrapper(args):
+        err = _timebox_cap_error(ctx, name)
+        if err:
+            return _text(err, is_error=True)
+        return await fn(args)
+
+    wrapper._ctfagent_name = name
+    wrapper._ctfagent_description = getattr(fn, "_ctfagent_description", "")
+    wrapper._ctfagent_schema = getattr(fn, "_ctfagent_schema", {})
+    return wrapper
 
 
 def _with_evidence_record(ctx, fn, submitter=None):

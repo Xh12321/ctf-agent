@@ -1,4 +1,4 @@
-"""时间盒的"轻量硬闸"：超支到 150% 之后，这一回合只再给 1 次动作。
+"""时间盒的"硬闸"：超支到 150% 之后，这一回合只再给 1 次**动作**（全量，不只两类）。
 
 ## 为什么（与具体题目无关）
 
@@ -6,12 +6,16 @@
 实测（hideonbush1）：17 个会话的时间盒 ≥100%、全场均值 279% —— 提示一路都在，
 动作一路照发。原因很朴素：文字约束没有代价，模型会继续"再试一发"。
 
-这里补的是一条**会真的挡住第二发**的闸，但只挡最贵的两类动作（`run_cmd` / `http_request`），
-并且只在 `stage == "over"`（≥150%）时生效：
+这里补的是一条**会真的挡住第二发**的闸，并且只在 `stage == "over"`（≥150%）时生效。
+
+一开始只挡 `run_cmd` / `http_request` 两类；2026-12-31 扩到"所有会真正动目标/花预算的动作"
+（见 `GATED_TOOLS`）—— 因为 `delegate`（开工人）和 `sweep_host`/`lan_sweep` 这类在超支状态下
+比再发一条 curl 更贵，却原来完全不受限：
 
 - 本回合第 1 次动作照常放行（收口往往就需要那一发）；
 - 第 2 次起直接返回错误文本，指路"写结论/写证据/交旗"，**不占用模型再猜一次的机会**；
-- `write_file` / `edit_file` / `coverage_mark` / `report_flag` 等记账与交旗动作**永不挡** ——
+- `write_file` / `edit_file` / `coverage_mark` / `report_flag` / `submit_methods`
+  等记账、交旗、写结论的动作**永不挡** ——
   否则闸会把"收尾"本身也挡住。
 
 ## 没做的事
@@ -26,7 +30,27 @@ import threading
 
 CAP_AT_STAGE = "over"     # 只有这个阶段限流
 ACTIONS_PER_TURN = 1      # 超支后每回合还允许几次动作
-GATED_TOOLS = ("run_cmd", "http_request")
+
+# 会真正花预算/动目标的动作：超支后这些合起来每回合只给 ACTIONS_PER_TURN 次。
+# 收口往往只需要一发，所以留 1 次；而 `delegate`/`recon`/`sweep_host` 这类
+# 一次就派出工人或扫一片网段，比再发一条 curl 贵得多 —— 原来它们完全不受限。
+GATED_TOOLS = (
+    "run_cmd", "http_request", "entry_probe", "interactive_session",
+    "delegate", "sweep_host", "lan_sweep", "fscan_run",
+    "payload_probe", "sensitive_api_probe", "oob_session",
+    "channel_request", "relay_http",
+)
+
+# 永不挡（也不吃额度）：记账、读盘、交旗、写结论。挡了它们等于把收尾本身挡掉。
+# `submit_methods` 也在这里：它写的是方法卡（已经核过的打法），属于收尾，不是动作。
+FREE_TOOLS = (
+    "read_file", "write_file", "edit_file", "coverage_mark", "note_scan_coverage",
+    "report_flag", "report_finding", "report_shell", "report_pivot_capability",
+    "add_node", "add_edge", "note", "resolve_intent", "propose_intents",
+    "intel_read", "intel_share", "kb_search", "vuln_search", "search_intent_log",
+    "write_handoff", "submit_methods", "mark_honeypot", "lease_workspace",
+    "request_hint",
+)
 
 _COUNT: dict[tuple[str, str], int] = {}
 _LOCK = threading.Lock()
@@ -35,6 +59,17 @@ _LOCK = threading.Lock()
 def reset() -> None:
     with _LOCK:
         _COUNT.clear()
+
+
+def reset_turn(project_id: str, run_id: str) -> None:
+    """新回合开始：把**这一路**的动作计数清掉（别的 project/run 不动）。
+
+    没有这一步，"每回合 1 次"会退化成"整跑 1 次"——2026-12-31 的本地 e2e 就是这样暴露的：
+    回拨到 over 阶段后，entry_probe 连发 25 次全被挡（第一次是上一回合用掉的），
+    而正确行为是每个回合开头都重新给 1 次。
+    """
+    with _LOCK:
+        _COUNT.pop((str(project_id or ""), str(run_id or "")), None)
 
 
 def stage_of(project, *, now: float | None = None) -> str:
@@ -81,4 +116,5 @@ def stats() -> dict:
         return {f"{pid}#{rid}": n for (pid, rid), n in _COUNT.items() if n}
 
 
-__all__ = ["CAP_AT_STAGE", "ACTIONS_PER_TURN", "GATED_TOOLS", "stage_of", "check", "stats", "reset"]
+__all__ = ["CAP_AT_STAGE", "ACTIONS_PER_TURN", "GATED_TOOLS", "FREE_TOOLS",
+           "stage_of", "check", "stats", "reset", "reset_turn"]

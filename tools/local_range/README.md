@@ -153,6 +153,23 @@ CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 python3 tools/local_range/e2e_demo.py \
 另一个必跑的：`scenarios/slow_command.json`（`run_cmd sleep 600`，配 `CTF_AGENT_TURN_MAX_SECONDS=30`）
 验回合截止夹钳 —— 日志里应出现 `⏱ 本回合只剩 N 秒，已把这条命令的超时从 不限时 压到 N-2 秒`。
 
+第三个必跑的：`scenarios/timebox_over.json`（配 `--backdate-minutes 30`）验**时间盒硬闸**：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --backdate-minutes 30 \
+    --script tools/local_range/scenarios/timebox_over.json --timeout 200
+```
+
+`--backdate-minutes` 只做一件事：把子题的 `created_at` 往前推（时间盒按它算已花时间），
+推到 ≥150% 就进入 `over` 阶段，硬闸才合得上 —— 本地演示本身只有几分钟，不回拨永远触发不到。
+预期：同一回合第一发动作跑成（`tool_result` 里带 `HTTP 200`），随后同回合的动作返回
+`⏱ 时间盒已超支（≥150%）…本回合的动作预算只有 1 次`；**下一个回合开头又放行一发**（回合重置）。
+这一轮自检会 ❌（交旗那一发被闸挡了），这是预期，不是回归。
+
+> 计数键是 `(project_id, run_id)`，而一个 run 里有很多回合：所以"每回合 1 次"必须靠
+> `engine/loop.py` 回合开头的 `reset_timebox_turn` 兑现。2026-12-31 第一次跑这个剧本时
+> 它还没接上，`entry_probe` 连发 25 次全被挡 —— 这就是"整跑 1 次"，一眼能看出来。
+
 **注意**：剧本游标存在 mock 进程里，按**系统提示**分（`_session_key`）。不同角色各走各的
 游标；同一角色跨回合共用。pi 目前不传会话 id，所以"同一角色的两个会话同时问"仍会互抢。
 
