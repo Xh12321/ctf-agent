@@ -341,6 +341,24 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
 想看整轮的重复读占比：`read_tax.stats()` 的 `paths` / `escalated` / `repeat_ratio`
 （本地一次跑只能看到几条，真读数要等平台跑次）。**它只提示、不拦**，第 9 次照读不误。
 
+第十六个（2026-12-24，**第一个真动调度的读数**）：找出"0 旗题第 2 遍有没有回来"。
+要点是**把槽压到 1**（否则 3 道题一开始就全起，`any_fresh` 立刻为假，名额永远用不上），
+再用 `--challenges 3` 造出"1 道跑过 + 2 道没跑过"的局面：
+
+```bash
+CTF_AGENT_BENCHMARK_MAX_CONCURRENCY=1 CTF_AGENT_BENCHMARK_SCENE_SLOTS=1 \
+CTF_AGENT_BENCHMARK_TOTAL_SLOTS=1 CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 \
+python3 tools/local_range/e2e_demo.py --keep --no-start-all --challenges 3 --timeout 120 \
+    --script tools/local_range/scenarios/zero_action_spin.json
+```
+
+读数（实测）：第 2 拍就有 `🛈 本遍候选：3 道（0 旗 3 道…从没跑过 2 道）`
+`；回捞 1 道（0 旗、本遍预算用 <30%，覆盖期也给它们槽）` —— 已经跑过一遍、0 旗的那道题，
+**在两个"从没跑过"的题还排队时回到了候选**（旧行为里它会被"等覆盖完"永久挡住）。
+对照：同一命令加 `CTF_AGENT_BENCHMARK_REPLAN_RESERVE=0`，19 拍里 `回捞` **0 次**，
+只剩 `未进候选 N 道（等覆盖完 N 道）`。
+注意它只解决"进不进候选"，**不解决排第几**（桶顺序没动）。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
