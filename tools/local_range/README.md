@@ -166,6 +166,23 @@ python3 tools/local_range/e2e_demo.py --keep --backdate-minutes 30 \
 `⏱ 时间盒已超支（≥150%）…本回合的动作预算只有 1 次`；**下一个回合开头又放行一发**（回合重置）。
 这一轮自检会 ❌（交旗那一发被闸挡了），这是预期，不是回归。
 
+第四个（2026-12-31 新接的）：`scenarios/oob_403.json` 与 `scenarios/oob_403_http.json`
+验**带外回调优先** —— 同一个目标连吃 6 次 401/403 时，工具输出后面要追加一段「⏱ 换维度…」，
+日志里出现 `🛈 回合中提示（run_cmd）：oob-first` 或 `🛈 回合中提示（http_request）：oob-first`：
+
+```bash
+# run_cmd 侧（6 发 curl 打本地靶场的错误口令 → 401）
+python3 tools/local_range/e2e_demo.py --keep --timeout 200 \
+    --script tools/local_range/scenarios/oob_403.json
+# HTTP 侧（6 发 http_request 打同一个登录口）
+python3 tools/local_range/e2e_demo.py --keep --timeout 200 \
+    --script tools/local_range/scenarios/oob_403_http.json
+```
+
+两边都实测过：提示正文进了**模型输入**（`mock_calls.jsonl` 里能搜到「换维度：127.0.0.1 上已经有 6 次」），
+第 20 次会再提示一次（`合计 311 字`，比第 6 次多一个字：`20` 比 `6` 长）。
+判据是"这一轮起过监听就不再提"，所以剧本里不跑 `listen.py` 时它会一直留在阈值上。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
@@ -178,7 +195,7 @@ python3 -m backend.ctfagent.bench_report --db /tmp/ctfagent-e2e-<ts>/data/ctfage
 `🛈 本回合提示：tail-resume（合计 150 字）`（回合开头）与
 `🛈 回合中提示（run_cmd）：deadline-clamp（合计 73 字）`（工具返回后）。
 **没触发过的**：`captcha-hint` / `small-set` —— 本地靶场不出图形码、也没做"小集合没扫完就否证"，
-这两条只有单测与接线锚定在守。
+这两条只有单测与接线锚定在守。（`oob-first` 不在此列：上面第四/第五个剧本就是它的本地触发。）
 
 > 计数键是 `(project_id, run_id)`，而一个 run 里有很多回合：所以"每回合 1 次"必须靠
 > `engine/loop.py` 回合开头的 `reset_timebox_turn` 兑现。2026-12-31 第一次跑这个剧本时
