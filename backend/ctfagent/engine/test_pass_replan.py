@@ -81,10 +81,98 @@ def test_note_dedupes_identical_lines():
 
 def test_wired_into_the_fill_loop():
     src = (REPO / "backend/ctfagent/benchmark.py").read_text(encoding="utf-8")
-    assert "from .engine.pass_replan import candidates_line" in src
-    i = src.index("from .engine.pass_replan import candidates_line")
-    assert "candidates_line(" in src[i:i + 1200]
+    assert "from .engine.pass_replan import pass_line" in src
+    i = src.index("from .engine.pass_replan import pass_line")
+    assert "pass_line(" in src[i:i + 2600]   # 中间隔着一份"被挡的题"清单，窗口给宽
     # 位置要求：打点必须在"候选池算完"之后、`slots <= 0` 早退**之前** ——
     # 否则槽一满就永远看不到读数（这条是本地 e2e 第一次跑就打回来才改的）。
     assert src.rindex("by_id = {s[\"id\"]: s for s in candidates}", 0, i) > 0
     assert src.index("if slots <= 0:", i) > i
+
+
+# ---- 量尺的另一半：没进候选的题（2026-12-24，② 的判据） ----
+
+def _ex(**kw):
+    base = {"id": "x", "attempts": 1, "flags": 0, "allowed": True,
+            "blocked": "", "in_focus": True, "gated": False}
+    base.update(kw)
+    return base
+
+
+def test_exclusions_empty_returns_blank():
+    assert pr.exclusions_line([], any_fresh=True) == ""
+    assert pr.exclusions_line(None) == ""
+
+
+def test_exclusions_any_fresh_is_the_coverage_wait():
+    # 还有没开过的题 → 已尝试过的题一律不进候选（include_in_autopilot 的第一条规则）。
+    rows = [_ex(id="a", attempts=2), _ex(id="b", attempts=1)]
+    got = pr.exclusions_line(rows, any_fresh=True, second_pass=True)
+    assert got.startswith("；未进候选 2 道（") and "等覆盖完 2 道" in got
+    assert "第二遍没开" not in got
+
+
+def test_exclusions_second_pass_off_is_named():
+    rows = [_ex(id="a", attempts=1, flags=0)]
+    got = pr.exclusions_line(rows, any_fresh=False, second_pass=False)
+    assert "第二遍没开 1 道" in got
+
+
+def test_exclusions_gate_family_is_grouped():
+    # blocked / 遍次用尽 / 不在焦点 / 重试闸：都到不了 include_in_autopilot，归"其它闸"。
+    rows = [
+        _ex(id="a", blocked="environment_blocked"),
+        _ex(id="b", allowed=False),
+        _ex(id="c", in_focus=False),
+        _ex(id="d", gated=True),
+    ]
+    got = pr.exclusions_line(rows, any_fresh=False, second_pass=True)
+    assert "其它闸 4 道" in got and "等覆盖完" not in got
+
+
+def test_exclusions_skip_rows_are_not_counted():
+    # 在跑 / 已完成不是缺口 —— 计进来会让人去"救"一道正在跑的题。
+    rows = [_ex(id="a", skip=True), _ex(id="b", attempts=1)]
+    info = pr.early_exclusions(rows, any_fresh=True)
+    assert info["total"] == 1 and info["waiting_cov"] == ["b"]
+
+
+def test_exclusions_unexplained_falls_to_gate_bucket():
+    # 事实不符（0 旗 + 第二遍开着）却说它没进候选：兜底记"其它闸"，
+    # 宁可写"说不清"，也不要假装这道题不存在。
+    rows = [_ex(id="a", attempts=1, flags=0)]
+    got = pr.exclusions_line(rows, any_fresh=False, second_pass=True)
+    assert "其它闸 1 道" in got
+
+
+def test_exclusions_wiring_anchor_in_benchmark():
+    """接线锚定：`benchmark.autopilot_tick` 真的把被挡的题喂给这条判据，并接在同一行上。"""
+    import pathlib
+
+    src = (pathlib.Path(__file__).resolve().parents[1] / "benchmark.py").read_text(encoding="utf-8")
+    assert "from .engine.pass_replan import pass_line, note as _replan_note" in src
+    assert '"_cand_ids = {s[\'id\'] for s in candidates}"' or "_cand_ids = {s[\"id\"] for s in candidates}" in src
+    assert '"blocked": autopilot_block_reason(_s)' in src
+    assert '"in_focus": (not focus) or focus_code_key(_uc(_s)) in focus' in src
+    assert "second_pass=bool(settings.benchmark_autopilot_second_pass)" in src
+    assert "second_pass=bool(settings.benchmark_autopilot_second_pass)" in src
+
+
+# ---- 整行组合：候选为空但被挡的题不为空（2026-12-24） ----
+
+def test_pass_line_speaks_when_candidates_empty_but_others_blocked():
+    # "0 道候选、N 道被挡"正是最该被看见的形状 —— 不能因为候选池空就整行消失。
+    rows = [_ex(id="a", attempts=1, flags=0)]
+    got = pr.pass_line([], rows, budget_sec=3600, any_fresh=False, second_pass=False)
+    assert got.startswith("🛈 本遍候选：0 道；未进候选 1 道（第二遍没开 1 道）")
+
+
+def test_pass_line_quiet_when_nothing_to_say():
+    assert pr.pass_line([], [], budget_sec=3600) == ""
+
+
+def test_pass_line_joins_both_halves():
+    cand = [{"id": "a", "flags": 0, "attempts": 0, "elapsed_sec": None}]
+    ex = [_ex(id="b", attempts=2)]
+    got = pr.pass_line(cand, ex, budget_sec=3600, any_fresh=True, second_pass=True)
+    assert got.startswith("🛈 本遍候选：1 道（0 旗 1 道") and "未进候选 1 道（等覆盖完 1 道）" in got

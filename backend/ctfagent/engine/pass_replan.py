@@ -84,6 +84,78 @@ def candidates_line(rows, *, budget_sec=0) -> str:
             f"从没跑过 {len(info['never_run'])} 道）")
 
 
+def early_exclusions(rows, *, any_fresh: bool = False, second_pass: bool = True) -> dict:
+    """把"**没**进候选的题"也摊开（纯函数）—— 量尺的另一半。
+
+    T-Vuls 那轮的判决里 ② 是这样被否掉的：「题不是排队等槽，是第 2 遍起**根本没进候选**」。
+    `include_in_autopilot` 的规则是：只要还有一道**从没开过**的题（`any_fresh`），
+    已尝试过的题（含 0 旗的）就一律不进候选；覆盖完之后，0 旗题还取决于 `second_pass`。
+    这三档只有把被挡下来的题摆出来才看得见 —— 不然"候选 3 道"和"总共 8 道"之间那 5 道是个黑洞。
+
+    `rows` 每题一个 dict：`id` / `attempts` / `flags` / `allowed` / `blocked` / `in_focus` / `gated`。
+    `skip=True` 的行（在跑、已完成）**不计入** —— 它们不是缺口。
+    """
+    out = {"total": 0, "waiting_cov": [], "second_off": [], "gated": []}
+    for row in rows or []:
+        if not isinstance(row, dict) or row.get("skip"):
+            continue
+        out["total"] += 1
+        pid = str(row.get("id") or "")
+        try:
+            attempts = int(row.get("attempts") or 0)
+        except (TypeError, ValueError):
+            attempts = 0
+        try:
+            flags = int(row.get("flags") or 0)
+        except (TypeError, ValueError):
+            flags = 0
+        # 先判"被闸挡"：这些题连 `include_in_autopilot` 都到不了（池子阶段就被滤掉）。
+        if (str(row.get("blocked") or "")
+                or not bool(row.get("allowed", True))
+                or not bool(row.get("in_focus", True))
+                or bool(row.get("gated"))):
+            out["gated"].append(pid)
+            continue
+        if attempts > 0 and any_fresh:
+            out["waiting_cov"].append(pid)
+            continue
+        if attempts > 0 and flags <= 0 and not second_pass:
+            out["second_off"].append(pid)
+            continue
+        out["gated"].append(pid)     # 兜底：说不清原因也比假装"没有这道题"好
+    return out
+
+
+def exclusions_line(rows, *, any_fresh: bool = False, second_pass: bool = True) -> str:
+    """接在候选那行后面的后缀（纯字符串）；没有未进候选的题就返回空串。"""
+    info = early_exclusions(rows, any_fresh=any_fresh, second_pass=second_pass)
+    n = int(info["total"])
+    if n <= 0:
+        return ""
+    parts = []
+    if info["waiting_cov"]:
+        parts.append(f"等覆盖完 {len(info['waiting_cov'])} 道")
+    if info["second_off"]:
+        parts.append(f"第二遍没开 {len(info['second_off'])} 道")
+    if info["gated"]:
+        parts.append(f"其它闸 {len(info['gated'])} 道")
+    return f"；未进候选 {n} 道（{'、'.join(parts)}）"
+
+
+def pass_line(cand_rows, ex_rows, *, budget_sec=0, any_fresh: bool = False,
+              second_pass: bool = True) -> str:
+    """整行：候选 + 未进候选（纯字符串）。
+
+    候选为空而**有**被挡的题时也要说话 —— "0 道候选、8 道被挡"正是 T-Vuls 那轮的形状，
+    这时候如果因为"候选池空"整行不打，读数就恰好在最该出现的地方消失了。
+    """
+    head = candidates_line(cand_rows, budget_sec=budget_sec)
+    tail = exclusions_line(ex_rows, any_fresh=any_fresh, second_pass=second_pass)
+    if not head and not tail:
+        return ""
+    return (head or "🛈 本遍候选：0 道") + tail
+
+
 def note(project_id, line: str) -> bool:
     """这行值不值得打：和上一条一样就返回 False（去重按项目）。"""
     pid = str(project_id or "")

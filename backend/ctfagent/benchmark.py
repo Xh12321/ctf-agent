@@ -3155,7 +3155,7 @@ async def autopilot_tick(parent_id: str) -> dict:
     # 否则槽一满就永远看不到读数。T-Vuls 那轮 8 道 0 旗的题只跑了一遍（遍间只回两道题）；
     # 要修它得动桶结构，但顺序一动就没有干净基线，所以先摊成一行、攒读数再决定。
     try:
-        from .engine.pass_replan import candidates_line, note as _replan_note
+        from .engine.pass_replan import pass_line, note as _replan_note
 
         def _pass_used_sec(_s: dict) -> float | None:
             hunt = (_cfg(_s) or {}).get("hunt")
@@ -3172,8 +3172,29 @@ async def autopilot_tick(parent_id: str) -> dict:
              "elapsed_sec": _pass_used_sec(s)}
             for s in candidates
         ]
-        _line = candidates_line(
-            _rows, budget_sec=int(getattr(settings, "runtime_hard_stop_sec", 0) or 0))
+        _budget_sec = int(getattr(settings, "runtime_hard_stop_sec", 0) or 0)
+        # 量尺的另一半（2026-12-24）：**没**进候选的题也要点名。T-Vuls 那轮 8 道 0 旗的题
+        # 第 2 遍起根本没进候选 —— `include_in_autopilot` 的规则是"还有没开过的题，
+        # 已尝试过的一律不进"，而那批题在日志里是个黑洞（只有"候选 N 道"，没有"为什么少 5 道"）。
+        _cand_ids = {s["id"] for s in candidates}
+        _ex_rows = []
+        for _s in subs:
+            _ex_rows.append({
+                "id": _s["id"],
+                "skip": bool(_s["id"] in _cand_ids or _s["id"] in completed
+                             or manager.is_running(_s["id"])),
+                "attempts": coverage_attempt_count(_cfg(_s)),
+                "flags": int(progress.get(_s["id"], 0) or 0),
+                "allowed": bool(_pass_info(_s).get("allowed")),
+                "blocked": autopilot_block_reason(_s),
+                "in_focus": (not focus) or focus_code_key(_uc(_s)) in focus,
+                "gated": (not launch_attempt_allowed(_att(_s))
+                          or not resource_retry_allowed(_cfg(_s))
+                          or _real(_s) >= settings.benchmark_max_attempts),
+            })
+        _line = pass_line(
+            _rows, _ex_rows, budget_sec=_budget_sec, any_fresh=bool(any_fresh),
+            second_pass=bool(settings.benchmark_autopilot_second_pass))
         if _line and _replan_note((parent or {}).get("id") or "", _line):
             # `emit` 在这个函数里是局部导入（后面才赋值），这里必须自己导一次，
             # 否则会 UnboundLocalError —— 本地 e2e 第一次跑就是被这个吞掉的。
