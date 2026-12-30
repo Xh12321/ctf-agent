@@ -1213,6 +1213,128 @@ def _own_plans_block(plans: list[dict], *, compact: bool = False) -> str:
     return "\n".join(lines)
 
 
+# ---- 兄弟题缺口（2026-12-24）------------------------------------------------
+# 依据：T-Vuls 那轮第 2–7 遍只剩两道题拿回合，而被放掉的 8 道里 6 道还有旗；
+# 三份监督简报的 `next_plan` **都只谈那两道 web 题**，没有一份提到剩下 8 道还有缺口。
+# 监督只看得见本题攻击图（`assemble_supervisor_brief` 的数据面），于是"别的题还差多少"
+# 在它的输入里不存在 —— 它当然不会建议"这题先放手"。
+# 这里只喂**数字**（旗数/预算用了百分之几/本遍回合数），不喂任何别的题的内容，
+# 也不许它去打别的题：这节的用途只有一个 —— 让 `next_plan` 回答"这一遍还值不值得占回合"。
+
+SIBLING_GAP_MIN_PCT = 45.0   # 兄弟题预算用到这里以下，才算"还有余量、只是没人排"
+SIBLING_GAP_LIMIT = 6        # 最多列几道（简报是安全轨，不是清单）
+
+
+def _cfg_of(row: dict | None) -> dict:
+    cfg = (row or {}).get("config") or {}
+    if isinstance(cfg, str):
+        try:
+            cfg = json.loads(cfg or "{}")
+        except Exception:
+            cfg = {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def sibling_gap_rows(projects, *, self_id: str = "", accepted: dict | None = None) -> list[dict]:
+    """把兄弟子项目摊成"缺口行"（纯函数，输入全是已有数字）。"""
+    out = []
+    for row in projects or []:
+        pid = str((row or {}).get("id") or "")
+        if not pid or pid == str(self_id or ""):
+            continue
+        cfg = _cfg_of(row)
+        bm = cfg.get("benchmark") if isinstance(cfg.get("benchmark"), dict) else {}
+        try:
+            total = int(cfg.get("flag_count") or bm.get("flag_count") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        try:
+            flags = int(bm.get("correct_flag_count") or 0)
+        except (TypeError, ValueError):
+            flags = 0
+        if not flags and accepted:
+            try:
+                flags = int((accepted or {}).get(pid) or 0)
+            except (TypeError, ValueError):
+                flags = 0
+        if total <= 0 or flags >= total:
+            continue                       # 拿满/不知道总旗数 → 不算缺口
+        hunt = cfg.get("hunt") if isinstance(cfg.get("hunt"), dict) else {}
+        pct = None
+        # 没有本遍耗时（老库/没跑过）就不写百分比 —— "不知道"不等于"没花钱"。
+        if hunt.get("pass_elapsed_sec") is not None:
+            try:
+                from ..config import settings as _sb_settings
+                used = float(hunt.get("pass_elapsed_sec") or 0.0)
+                budget = float(getattr(_sb_settings, "runtime_hard_stop_sec", 0) or 0)
+                if budget > 0:
+                    pct = max(0.0, used) * 100.0 / budget
+            except Exception:
+                pct = None
+        try:
+            turns = int(hunt.get("turn") or 0)
+        except (TypeError, ValueError):
+            turns = 0
+        out.append({
+            "code": str(cfg.get("unique_code") or bm.get("unique_code") or pid[-6:]),
+            "flags": flags, "total": total, "pct": pct, "turns": turns,
+        })
+    out.sort(key=lambda r: (-(int(r["total"]) - int(r["flags"])),
+                            r["pct"] if r["pct"] is not None else 1e9))
+    return out
+
+
+def sibling_gaps_line(rows, *, limit: int = SIBLING_GAP_LIMIT) -> str:
+    """那一节正文（纯字符串）；没有缺口返回空串。"""
+    items = [r for r in (rows or []) if isinstance(r, dict)]
+    if not items:
+        return ""
+    shown = items[: max(1, int(limit))]
+    bits = []
+    for r in shown:
+        seg = f"`{r['code']}` {int(r['flags'])}/{int(r['total'])} 面"
+        pct = r.get("pct")
+        if isinstance(pct, (int, float)):
+            seg += f"（预算 {pct:.0f}%）"
+        turns = int(r.get("turns") or 0)
+        if turns <= 0:
+            seg += "（本遍还没拿到回合）"
+        bits.append(seg)
+    more = f"等 {len(items)} 道" if len(items) > len(shown) else f"{len(items)} 道"
+    return "\n".join([
+        f"- 本父项目还有 **{more}** 兄弟题没拿满旗：" + "、".join(bits) + "。",
+        "- **不要去打它们**（各自的作业范围不在这份简报里）。这条只用来算机会成本：",
+        "  写 `next_plan` 时必须回答一句 —— **这一遍还要不要继续占回合**？",
+        "  要继续：写出「下一个可被证伪的动作」；不继续：写出「卡在哪、什么信号出现再回来」，",
+        "  让它被排进下一遍，而不是让它自然消失。",
+    ])
+
+
+async def load_sibling_gaps(project: dict | None, *, limit: int = SIBLING_GAP_LIMIT) -> str:
+    """从库里取兄弟子项目 → 那一节正文。取不到（非评测子题/单题）返回空串。"""
+    proj = project or {}
+    parent_id = str(proj.get("parent_id") or "")
+    self_id = str(proj.get("id") or "")
+    if not parent_id:
+        return ""
+    try:
+        rows = await db.fetchall(
+            "SELECT id, config FROM projects WHERE parent_id=?", (parent_id,))
+    except Exception:
+        return ""
+    accepted: dict[str, int] = {}
+    try:
+        got = await db.fetchall(
+            "SELECT project_id, COUNT(DISTINCT value) AS n FROM flags WHERE correct=1 GROUP BY project_id"
+        )
+        for r in got or []:
+            accepted[str(r.get("project_id") or "")] = int(r.get("n") or 0)
+    except Exception:
+        accepted = {}
+    return sibling_gaps_line(
+        sibling_gap_rows(rows, self_id=self_id, accepted=accepted), limit=limit)
+
+
 async def assemble_supervisor_brief(
     *,
     project_id: str,
@@ -1427,6 +1549,19 @@ async def assemble_supervisor_brief(
         _facts_block(facts),
         "",
     ]
+    # 兄弟题缺口（2026-12-24）：监督原来只看得见本题攻击图，于是"别的题还差多少"在它
+    # 的输入里不存在 —— T-Vuls 那轮三份简报的 `next_plan` 都只谈本题，8 道有旗没交的题
+    # 就这么没人提。这里只喂数字，且明说"不要去打它们"。
+    try:
+        _sib = await load_sibling_gaps(proj, limit=SIBLING_GAP_LIMIT)
+    except Exception:
+        _sib = ""
+    if _sib:
+        parts.extend([
+            "## 兄弟题缺口（只用来算机会成本，**不要去打它们**）",
+            _sib,
+            "",
+        ])
     try:
         from ..config import settings as _st
         from .spiral import format_coverage_brief, load_ledger, scan_ban_repeats

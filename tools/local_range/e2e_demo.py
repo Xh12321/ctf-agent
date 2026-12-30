@@ -208,6 +208,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pre-accepted", type=int, default=0,
                     help="把前 N 面当成平台已接受（构造\"记分牌比账本多\"的局面，"
                          "验 reconcile 的回执第二半）")
+    ap.add_argument("--challenges", type=int, default=1,
+                    help="题库里有几道题（>1 时多出来的是「永远拿不到旗」的兄弟题，"
+                         "用来验「兄弟题缺口」这类跨题读数；它们和第一题共用同一个本地靶场）")
     ap.add_argument("--backdate-minutes", type=float, default=0.0,
                     help="把子题的 created_at 往前推这么多分钟（>22.5 即可让时间盒进入 over，"
                          "用来在本地真题链路上验「超支硬闸」）")
@@ -233,7 +236,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[setup] pi {pi_bin} ({version})")
 
     challenge, challenge_addr = _serve(type("C", (_Challenge,), {"flag": flag}))
-    bank = STUB.Bank([{
+    n_challenges = max(1, int(args.challenges or 1))
+    _bank_items = [{
         "unique_code": "local-sqli-01",
         "description": "本地演示题：登录口 SQL 注入",
         "difficulty": "easy", "level": 1, "total_score": 250,
@@ -243,7 +247,19 @@ def main(argv: list[str] | None = None) -> int:
                            for i in range(max(0, int(args.flag_count or 1) - 1))],
         "addrs": [challenge_addr], "ctf_category": "web",
         "pre_accepted": int(args.pre_accepted or 0),
-    }])
+    }]
+    for _i in range(2, n_challenges + 1):
+        # 兄弟题：共用同一个本地靶场，但它的旗永远不会出现在任何工具输出里，
+        # 所以它一定停在 0 面 —— 正是「兄弟题缺口」要读的形状。
+        _bank_items.append({
+            "unique_code": f"local-sqli-{_i:02d}",
+            "description": "本地演示题的兄弟题（本地不提供它的旗）",
+            "difficulty": "easy", "level": 1, "total_score": 250,
+            "flags": [f"flag{{local_demo_sibling_{_i}_{os.urandom(3).hex()}}}",],
+            "addrs": [challenge_addr], "ctf_category": "web",
+            "pre_accepted": 0,
+        })
+    bank = STUB.Bank(_bank_items)
     stub, _b, token = STUB.serve(0, bank=bank)
     threading.Thread(target=lambda: stub.serve_forever(0.05), daemon=True).start()
     stub_base = f"http://127.0.0.1:{stub.server_address[1]}/openapi/v1"
@@ -310,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
         st, imp = _api(backend_port, f"/api/projects/{pid}/benchmark/import", method="POST")
         subs = imp.get("subprojects") or []
         sub_id = (subs[0].get("id") if subs else "") or ""
-        check.add("autopilot 从平台拉到题", st == 200 and len(subs) == 1,
+        check.add("autopilot 从平台拉到题", st == 200 and len(subs) == n_challenges,
                   f"{st}，{len(subs)} 道题 {[s.get('unique_code') for s in subs]}")
         check.mark(f"拉题 {len(subs)} 道")
 
@@ -326,7 +342,8 @@ def main(argv: list[str] | None = None) -> int:
             check.add("本轮跳过 start_all（交给 autopilot 填槽）", True, "--no-start-all")
         else:
             st, started = _api(backend_port, f"/api/projects/{pid}/start_all", method="POST")
-            check.add("autopilot 起题成功", st == 200 and started.get("started") == ["local-sqli-01"],
+            _want = sorted(it["unique_code"] for it in _bank_items)
+            check.add("autopilot 起题成功", st == 200 and sorted(started.get("started") or []) == _want,
                       f"{st} {started.get('started')}")
             check.mark(f"起题 {started.get('started')}")
 
