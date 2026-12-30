@@ -291,6 +291,20 @@ CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 python3 tools/local_range/e2e_demo.py --keep 
 因为 `pct` 每一遍都在涨）。`zero_action_spin` 的自检会 ❌，这是预期（那个剧本本来就该被判停）。
 **这条只读数、不拦**：预算剩 90% 就收工不会被它挡住，那是另一件事。
 
+同一行后面还会带一段 `；未进候选 X 道（等覆盖完 a / 第二遍没开 b / 其它闸 c）` ——
+点名"**没**进候选的题"（`include_in_autopilot` 的规则：还有没开过的题时，已尝试过的一律不进；
+覆盖完之后 0 旗题还看 `second_pass` 开关）。本地要造这段，把第二遍关掉即可：
+
+```bash
+CTF_AGENT_BENCHMARK_AUTOPILOT_SECOND_PASS=0 CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 \
+    python3 tools/local_range/e2e_demo.py --keep --no-start-all --timeout 90 \
+    --script tools/local_range/scenarios/zero_action_spin.json
+```
+
+读数（实测）：第一拍 `🛈 本遍候选：1 道（0 旗 1 道、本遍预算用 <30% 0 道、从没跑过 1 道）`；
+这一遍跑完（0 旗）之后第二拍 `🛈 本遍候选：0 道；未进候选 1 道（第二遍没开 1 道）`。
+`等覆盖完` 那一支本地造不出来（题库只有一道题）—— 只有单测守着，别当成"验过"。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
