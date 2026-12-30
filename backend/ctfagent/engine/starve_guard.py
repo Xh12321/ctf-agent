@@ -27,6 +27,19 @@
 - 只看**有没有回合/事件**，不看题做什么、不算分、不读题目内容；
 - 纯判定函数（`classify`）不做 IO，方便测；DB 只读，不写题目状态、不杀进程；
 - 说一次就够：`claim()` 按 (项目, 形状) 去抖，避免每 tick 刷屏。
+
+## 2026-12-30 补：只救"僵尸"，不救别的
+
+报出来只是让人看见，题还是不会动。这里加一条**最保守**的自动恢复：
+
+- 只救 `silent_running`（状态 running + 没有进程句柄）**且**事件已经旧 ≥ `REVIVE_MIN`；
+- `queued_too_long` 不动（那是槽位不够，塞回去也是排队）；
+- `stalled` 不动（有句柄 = 有人正在推进它，插一脚就是双重驱动）；
+- 有 `runs.status='running'` 且 15 分钟内更新过的项目不动（引擎认为这一回合还在飞）；
+- 同一项目 `REVIVE_COOLDOWN` 内只救一次；一次 sweep 最多救 `REVIVE_MAX` 个；
+- 救的动作只有一件事：把项目状态改回 `queued`（让调度器重新给它槽），**不杀进程、不清账、不改配置**。
+
+仍然不做的事：给槽/让槽（那要调度层配合），以及任何"跳过排队"的插队。
 """
 from __future__ import annotations
 
@@ -35,6 +48,9 @@ import time
 QUEUE_MIN = 900.0
 SILENT_MIN = 900.0
 GAP_SEC = 900.0
+REVIVE_MIN = 900.0        # 僵尸要"事件也旧"到这一步才救
+REVIVE_COOLDOWN = 1800.0  # 同一项目两次救之间至少隔这么久
+REVIVE_MAX = 3            # 一次 sweep 最多救几个（防止一口气把队列打乱）
 
 _LABEL = {
     "queued_too_long": "排队等槽",
@@ -138,6 +154,74 @@ class Claimer:
 
 _claimer = Claimer()
 
+# 救过的项目 → 最近一次救的时间（进程内；重启清零，最坏情况是多救一次，代价很小）
+_revived_at: dict[str, float] = {}
+
+
+def reset_revivals() -> None:
+    _revived_at.clear()
+
+
+def pick_revivals(
+    findings: list[dict] | None,
+    *,
+    now: float,
+    revive_min: float = REVIVE_MIN,
+    cooldown: float = REVIVE_COOLDOWN,
+    limit: int = REVIVE_MAX,
+    recent_runs: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
+    """从 classify 的结果里挑"可以安全救"的项目 id（纯判定，不碰库）。"""
+    out: list[str] = []
+    for f in findings or []:
+        if str(f.get("kind") or "") != "silent_running":
+            continue
+        pid = str(f.get("id") or "").strip()
+        if not pid or pid in (recent_runs or ()):
+            continue
+        idle = f.get("idle")
+        try:
+            idle_v = float(idle)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if not (idle_v >= float(revive_min)) or idle_v == float("inf"):
+            continue
+        last = _revived_at.get(pid)
+        if last is not None and (now - last) < float(cooldown):
+            continue
+        out.append(pid)
+        if len(out) >= max(1, int(limit)):
+            break
+    return out
+
+
+async def _recent_run_ids(rows: list[dict], *, now: float, window: float = REVIVE_MIN) -> set[str]:
+    """有 `runs.status='running'` 且 window 秒内更新过的项目：别插脚。"""
+    ids = [str((r or {}).get("id") or "") for r in rows or []]
+    ids = [i for i in ids if i]
+    if not ids:
+        return set()
+    try:
+        from ..db import db as _db
+
+        q = ",".join("?" for _ in ids)
+        got = await _db.fetchall(
+            f"""SELECT project_id AS pid, MAX(COALESCE(updated_at, started_at, 0)) AS ts
+                  FROM runs WHERE status='running' AND project_id IN ({q})
+                 GROUP BY project_id""",
+            tuple(ids),
+        )
+    except Exception:
+        return set()
+    out = set()
+    for r in got or []:
+        try:
+            if now - float((r or {}).get("ts") or 0) < float(window):
+                out.add(str((r or {}).get("pid") or ""))
+        except (TypeError, ValueError):
+            continue
+    return out
+
 
 async def sweep(
     parent_id: str,
@@ -148,11 +232,15 @@ async def sweep(
     silent_min: float = SILENT_MIN,
     slots: int = 0,
     total: int = 0,
+    revive: bool = False,
 ) -> dict:
-    """查一次库，返回 {'findings': [...], 'line': str, 'total': n}。只读，不杀进程。"""
+    """查一次库，返回 {'findings', 'line', 'total', 'revived'}。
+
+    默认 `revive=False` 时**只读**、不杀进程；`revive=True` 时只把"僵尸"改回 `queued`。
+    """
     pid = str(parent_id or "").strip()
     if not pid:
-        return {"findings": [], "line": "", "total": 0}
+        return {"findings": [], "line": "", "total": 0, "revived": []}
     try:
         from ..db import db as _db
 
@@ -166,26 +254,48 @@ async def sweep(
             (pid,),
         )
     except Exception:
-        return {"findings": [], "line": "", "total": 0}
+        return {"findings": [], "line": "", "total": 0, "revived": []}
     ts = time.time() if now is None else float(now)
-    findings = _claimer.claim(
-        classify(
-            list(rows or []),
-            now=ts,
-            running_ids=set(running_ids or ()),
-            queue_min=queue_min,
-            silent_min=silent_min,
-        ),
+    all_findings = classify(
+        list(rows or []),
         now=ts,
+        running_ids=set(running_ids or ()),
+        queue_min=queue_min,
+        silent_min=silent_min,
     )
+    findings = _claimer.claim(all_findings, now=ts)
+    revived: list[str] = []
+    if revive:
+        try:
+            recent = await _recent_run_ids(list(rows or []), now=ts)
+            picks = pick_revivals(all_findings, now=ts, recent_runs=recent)
+        except Exception:
+            picks = []
+        for pid in picks:
+            try:
+                from ..projects import update_status
+
+                await update_status(pid, "queued")
+            except Exception:
+                continue
+            _revived_at[pid] = ts
+            revived.append(pid)
+    rline = line(findings, slots=slots, total=total)
+    if revived:
+        rline += (f" 已把 {len(revived)} 道僵尸题改回排队（{'、'.join(revived[:3])}"
+                  + ("…" if len(revived) > 3 else "") + "）；"
+                  "只是重新排队，不插队、不杀进程。")
     return {
         "findings": findings,
-        "line": line(findings, slots=slots, total=total),
+        "line": rline,
         "total": len(rows or []),
+        "revived": revived,
     }
 
 
 __all__ = [
     "QUEUE_MIN", "SILENT_MIN", "GAP_SEC",
     "classify", "line", "Claimer", "sweep",
+    "REVIVE_MIN", "REVIVE_COOLDOWN", "REVIVE_MAX",
+    "pick_revivals", "reset_revivals",
 ]

@@ -3334,7 +3334,9 @@ async def autopilot_tick(parent_id: str) -> dict:
             print(f"[autopilot] watchdog 补齐失败: {e}")
 
     # 饿死检测：题在排队/在跑但没人给它回合时，谁都不会知道（2026-12 那轮有一道题
-    # 只跑了 14 分钟就再没开局，收工时和"没开过局"长得一样）。这里只报，不动题。
+    # 只跑了 14 分钟就再没开局，收工时和"没开过局"长得一样）。
+    # 2026-12-30 起加"只救僵尸"：状态 running + 没有句柄 + 事件也旧 → 改回 queued 重新排队；
+    # queued_too_long / stalled 一律不动（一个是槽位不够，一个是有句柄在推进）。
     starve_line = ""
     try:
         from .engine.starve_guard import sweep as _starve_sweep
@@ -3345,8 +3347,12 @@ async def autopilot_tick(parent_id: str) -> dict:
             running_ids=_busy,
             slots=int(getattr(getattr(manager, "ctf_sem", None), "limit", 0) or 0),
             total=len(scope or []),
+            # 只救"状态 running + 没有句柄 + 事件也旧"的僵尸：改回 queued 重新排队。
+            revive=True,
         )
         starve_line = str(_starve.get("line") or "")
+        if _starve.get("revived"):
+            print(f"[autopilot] 僵尸题改回排队: {_starve.get('revived')}")
         if starve_line:
             from .events import emit as _emit
             await _emit(parent_id, "log", {"level": "warn", "message": starve_line})

@@ -388,3 +388,11 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
     ④ `tools/notecheck.py` 扩到五条提示同现（预算/续跑/漂移/造工具/错旗），684 字 < 1,800，
     每条一次，6 个局面全过；`test_note_stack` 加一条同现用例。
     全部**只是离线验收**：真实靶场效果要看下一轮的 selfdata 拦截数、重读率、以及 `verdicts_observed()`。
+13. **饿死只救僵尸 + 观察者节流（2026-12-30）**：
+    ① `engine/starve_guard.py` 加"只救僵尸"：状态 running + 没有句柄 + 事件旧 ≥15 分钟 → 改回
+    `queued` 重新排队；`queued_too_long`（槽位不够）与 `stalled`（有句柄在推进）一律不动；
+    有 15 分钟内更新的 `runs.status='running'` 也不动；30 分钟冷却、一次最多 3 个。`test_starve_guard` 20 条。
+    仍然**没有给槽/让槽**——那要调度层配合。
+    ② `engine/observer_budget.py`：观察者按项目限流（间隔 120s / 每小时 10 次 / 同句 advice 20 分钟去重），
+    超时不占额度。依据：`p_24b7` 207 个会话里 138 个是观察者。`test_observer_budget` 7 条。
+    两条都只是"接线"，效果等下一轮真跑读数（僵尸题是否自己回到队列、观察者会话数是否下降）。

@@ -1,6 +1,7 @@
 """饿死检测：只看"有没有回合/事件"，不看题目内容。"""
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from ctfagent.engine import starve_guard as sg
@@ -93,7 +94,7 @@ def test_claimer_speaks_once_per_shape_within_gap():
 def test_sweep_is_safe_without_project_id():
     import asyncio
 
-    assert asyncio.run(sg.sweep("")) == {"findings": [], "line": "", "total": 0}
+    assert asyncio.run(sg.sweep("")) == {"findings": [], "line": "", "total": 0, "revived": []}
 
 
 def test_wiring_is_called_from_the_autopilot_tick():
@@ -102,3 +103,54 @@ def test_wiring_is_called_from_the_autopilot_tick():
     block = src[i:i + 40000]
     assert "starve_guard import sweep" in block
     assert "starve_line" in block and '"starve": starve_line' in block
+
+
+# ── 只救僵尸（2026-12-30）───────────────────────────────────────────────────
+def _f(pid, kind, idle):
+    return {"id": pid, "kind": kind, "idle": float(idle)}
+
+
+def test_pick_revivals_takes_only_zombies_past_threshold():
+    sg.reset_revivals()
+    got = sg.pick_revivals(
+        [_f("p-z", "silent_running", 1200), _f("p-q", "queued_too_long", 5000),
+         _f("p-s", "stalled", 5000), _f("p-fresh", "silent_running", 120)],
+        now=10_000.0,
+    )
+    assert got == ["p-z"]
+
+
+def test_pick_revivals_skips_projects_with_a_live_run_and_respects_limit():
+    sg.reset_revivals()
+    rows = [_f(f"p{i}", "silent_running", 2000) for i in range(5)]
+    got = sg.pick_revivals(rows, now=10_000.0, recent_runs={"p0"})
+    assert got == ["p1", "p2", "p3"]          # 上限 3、最近跑过的不动
+
+
+def test_pick_revivals_cools_down_per_project():
+    sg.reset_revivals()
+    rows = [_f("p-z", "silent_running", 2000)]
+    assert sg.pick_revivals(rows, now=10_000.0) == ["p-z"]
+    sg._revived_at["p-z"] = 10_000.0
+    assert sg.pick_revivals(rows, now=10_000.0 + 60) == []      # 冷却中
+    assert sg.pick_revivals(rows, now=10_000.0 + sg.REVIVE_COOLDOWN + 1) == ["p-z"]
+
+
+def test_pick_revivals_ignores_unknown_idle():
+    sg.reset_revivals()
+    rows = [{"id": "p-x", "kind": "silent_running"}, {"id": "p-y", "kind": "silent_running", "idle": float("inf")}]
+    assert sg.pick_revivals(rows, now=10_000.0) == []
+
+
+def test_sweep_without_revive_is_still_read_only():
+    sg.reset_revivals()
+    out = asyncio.run(sg.sweep(""))              # 空 id：什么都不做
+    assert out["revived"] == [] and out["line"] == ""
+
+
+def test_wiring_passes_revive_true_from_the_autopilot_tick():
+    src = (REPO / "backend/ctfagent/benchmark.py").read_text(encoding="utf-8")
+    i = src.index("_starve_sweep(")
+    block = src[i:i + 600]
+    assert "revive=True" in block
+    assert "starve_guard" in src

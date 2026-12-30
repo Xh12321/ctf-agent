@@ -5025,7 +5025,22 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                         pass
                 # 2026-12-15 审计 §9.3-⑥：观察者与反驳者原来是**串行 await**
                 # （各 20s 上限）→ 最坏 40s，占回合 9.5%。改成起协程、最后一起 gather。
-                if _obs_gate:
+                # 2026-12-30 节流：规则闸只看"这一回合像不像在打转"，不知道自己刚才
+                # 已经被请过多少次（实测一个项目 207 个会话里 138 个是观察者）。
+                _obs_allow = True
+                try:
+                    from . import observer_budget as _ob
+
+                    _obs_allow = _ob.allow(project_id)
+                    if _obs_gate and not _obs_allow:
+                        await emit(
+                            project_id, "log",
+                            {"level": "info", "message": "观察者门槛：本次按额度跳过（刚问过/超每小时上限）"},
+                            run_id=rid,
+                        )
+                except Exception:
+                    _obs_allow = True
+                if _obs_gate and _obs_allow:
                     _obs_task = asyncio.ensure_future(_obs(
                         _obs_trace,
                         context_line=f"{target or ''} 第 {pass_n} 遍 第 {turn} 回合",
@@ -5137,6 +5152,15 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
                     _i += 1
                     _chal_res = None if isinstance(_v, BaseException) else _v
                 # —— 观察者结果处理（原来在 await 之后，现在在 gather 之后）——
+                try:
+                    from . import observer_budget as _ob2
+
+                    if _obs_res is not None:
+                        # 只有真拿到结论才记账：超时/失败不占额度
+                        _ob2.note(project_id, verdict=str(_obs_res.get("verdict") or ""),
+                                  advice=str(_obs_res.get("advice") or ""))
+                except Exception:
+                    pass
                 try:
                     if _obs_res is None:
                         _omsg = "观察者：调用失败/超时（不影响流程）"
