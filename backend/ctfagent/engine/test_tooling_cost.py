@@ -90,7 +90,7 @@ def test_line_asks_for_the_cheaper_judgement_first():
 def test_wiring_injects_the_note_and_debounces():
     src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
     assert "_author_note = await _tooling_cost_note(project_id)" in src
-    assert 'instruction = f"{_author_note}' in src
+    assert "instruction = f\"{_hint_mark(project_id, 'tooling-cost', _author_note)}" in src
     i = src.index("async def _tooling_cost_note")
     block = src[i:i + 2400]
     assert "gap_sec" in block and "_AUTHOR_NOTE_AT[pid] = now" in block

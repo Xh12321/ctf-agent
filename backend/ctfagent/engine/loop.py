@@ -5401,7 +5401,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             except Exception:
                 _tail_note = ""
             if _tail_note:
-                instruction = f"{_tail_note}\n\n{instruction}"
+                instruction = f"{_hint_mark(project_id, 'tail-resume', _tail_note)}\n\n{instruction}"
             # 入口集合漂移（2026-12-30 接线）：平台把入口搬到别的 IP/端口时，
             # `host_identity` 抓不到（键是 host:port，换 IP 就是新键）。这里只看集合变化。
             try:
@@ -5411,7 +5411,7 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             except Exception:
                 _drift_note = ""
             if _drift_note:
-                instruction = f"{_drift_note}\n\n{instruction}"
+                instruction = f"{_hint_mark(project_id, 'entry-drift', _drift_note)}\n\n{instruction}"
             # 造工具成本（2026-12-30 接线）：连续几发都在写本地脚本/二进制、
             # 却没有一条对目标的新事实时，提醒先找更便宜的判据。只提醒，不拦。
             try:
@@ -5419,15 +5419,26 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             except Exception:
                 _author_note = ""
             if _author_note:
-                instruction = f"{_author_note}\n\n{instruction}"
+                instruction = f"{_hint_mark(project_id, 'tooling-cost', _author_note)}\n\n{instruction}"
             # 错旗纪律（2026-12-30 接线）：同一题连错 2 次后，先换独立判据再交。
             try:
                 _flag_note = await _flag_discipline_note(project_id, project)
             except Exception:
                 _flag_note = ""
             if _flag_note:
-                instruction = f"{_flag_note}\n\n{instruction}"
+                instruction = f"{_hint_mark(project_id, 'flag-discipline', _flag_note)}\n\n{instruction}"
 
+            # 提示可观测（2026-12-31）：这一回合到底注入了哪几条提示 —— 只有记下来，
+            # 复盘才能分清「注入了没照做」和「条件没触发、根本没注入」。
+            try:
+                from . import hint_trace as _ht
+
+                _hint_line = _ht.line(_ht.take(project_id))
+                if _hint_line:
+                    await emit(project_id, "log",
+                               {"level": "info", "message": _hint_line}, run_id=rid)
+            except Exception:
+                pass
             await emit(project_id, "status", {"status": "running", "turn": turn}, run_id=rid)
             yield_to_advisor = False
             turn_yielded = False
@@ -7641,6 +7652,18 @@ async def _tooling_cost_note(project_id: str, *, gap_sec: float = 600.0,
     if note:
         _AUTHOR_NOTE_AT[pid] = now
     return note
+
+
+def _hint_mark(project_id: str, key: str, text: str) -> str:
+    """记一条已注入的提示，文本原样返回（记不住也不影响指令本身）。"""
+    if not text:
+        return text
+    try:
+        from . import hint_trace
+
+        return hint_trace.mark(project_id, key, text)
+    except Exception:
+        return text
 
 
 _FLAG_NOTE_AT: dict[str, float] = {}

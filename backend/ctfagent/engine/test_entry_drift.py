@@ -82,4 +82,4 @@ def test_wiring_puts_the_note_into_the_turn_instruction():
     # 接线点：与 tail_resume 的续跑提示同一处，拼进 instruction
     j = src.index("_tail_note = await _tail_resume_note")
     assert "_drift_note = _entry_drift_note(" in src[j:j + 1200]
-    assert "instruction = f\"{_drift_note}" in src[j:j + 1400]
+    assert "instruction = f\"{_hint_mark(project_id, 'entry-drift', _drift_note)}" in src[j:j + 1400]

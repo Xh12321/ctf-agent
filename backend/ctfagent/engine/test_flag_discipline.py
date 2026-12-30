@@ -53,7 +53,7 @@ def test_surfaces_rejected_lists_distinct_surfaces_most_recent_first():
 def test_wiring_injects_the_note_and_debounces():
     src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
     assert "_flag_note = await _flag_discipline_note(project_id, project)" in src
-    assert 'instruction = f"{_flag_note}' in src
+    assert "instruction = f\"{_hint_mark(project_id, 'flag-discipline', _flag_note)}" in src
     i = src.index("async def _flag_discipline_note")
     block = src[i:i + 1200]
     assert "flag_discipline" in block and "_FLAG_NOTE_AT[pid] = now" in block
