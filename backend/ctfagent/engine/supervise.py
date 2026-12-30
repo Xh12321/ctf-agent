@@ -1985,7 +1985,12 @@ class LoopSupervisor:
         async def _consult(brief: str, timeout: float | None = None, **_kw):
             # TSecBench 二进制题：切换二进制专项御主（实测版语义）
             from ..graph.hypothesize import looks_like_served_binary
+            from . import role_fit as _rf
+
             _binary = bool(looks_like_served_binary("", "", brief or ""))
+            # 这位专项已经连说两次「本专项没可做的」→ 本局停用它，退回通用御主
+            if _binary and _rf.disabled(self.project_id, "binary"):
+                _binary = False
             # bctf-2026 实测：多 flag 探索期启用御主车道（lanes）契约
             _lanes = False
             try:
@@ -1994,12 +1999,27 @@ class LoopSupervisor:
                 _lanes = _fc > 1
             except Exception:
                 _lanes = False
-            return await consult_supervisor(
+            plan = await consult_supervisor(
                 brief, timeout=timeout,
                 system_prompt=supervisor_system_prompt(
                     obj, output_lang=olang, binary=_binary, lanes=_lanes),
                 project_id=self.project_id,
             )
+            # 专项御主"没活干"的纠错回路（2026-12-30）：连续两次就停用这一位
+            try:
+                from .ai_supervisor import plan_is_usable as _usable
+                _note = _rf.observe(
+                    self.project_id,
+                    "binary" if _binary else "generic",
+                    getattr(plan, "raw_text", "") or "",
+                    usable=bool(_usable(plan)),
+                )
+                if _note:
+                    await emit(self.project_id, "log",
+                               {"level": "warn", "message": _note}, run_id=self.run_id)
+            except Exception:
+                pass
+            return plan
 
         try:
             plan = await await_supervisor_plan(

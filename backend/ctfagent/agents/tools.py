@@ -2429,6 +2429,15 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
                 body = body + "\n" + _http_fc_note
         except Exception:
             pass
+        # 响应里带图形码时，直接指路仓库里现成的识别工具（别手搓 PIL）
+        try:
+            from ..engine import captcha_hint as _ch
+
+            _cap_note = _ch.note(res.get("body") or "", res.get("headers"))
+            if _cap_note:
+                body = body + _cap_note
+        except Exception:
+            pass
         # 小集合没扫完就否证：验证码/重置码这类 ≤20 条的集合（2026-12-30）
         try:
             from ..engine import small_set as _ss
