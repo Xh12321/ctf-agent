@@ -1,0 +1,17 @@
+[
+  {"note": "先写一份笔记，然后**反复读它 8 次**（换着 offset 读）—— 复现「在自己写的笔记里打转」",
+   "tool": "write_file", "args": {"path": "notes.md",
+    "content": "1 入口 /login 有 SQLi\n2 库是 sqlite\n3 会话没有 JWT\n4 需要再看一眼……\n5 再看一眼……\n6 还是再看一眼……\n7 其实已经记过三遍了\n8 以上都是同一份笔记\n"}},
+  {"tool": "read_file", "args": {"path": "notes.md", "offset": 1, "limit": 8}},
+  {"tool": "read_file", "args": {"path": "notes.md", "offset": 1, "limit": 8}},
+  {"note": "第 3 次：第一档提示应当在这里出现", "tool": "read_file", "args": {"path": "notes.md", "offset": 1, "limit": 8}},
+  {"tool": "read_file", "args": {"path": "notes.md", "offset": 2, "limit": 6}},
+  {"tool": "read_file", "args": {"path": "notes.md", "offset": 3, "limit": 5}},
+  {"tool": "read_file", "args": {"path": "notes.md", "offset": 1, "limit": 8}},
+  {"tool": "read_file", "args": {"path": "notes.md", "offset": 4, "limit": 4}},
+  {"note": "第 8 次：第二档「先别读，先写下来」应当在这里出现，且只说一次",
+   "tool": "read_file", "args": {"path": "notes.md", "offset": 1, "limit": 8}},
+  {"tool": "read_file", "args": {"path": "notes.md", "offset": 1, "limit": 8}},
+  {"note": "收尾：拿一面真旗，保证这轮不是空跑", "tool": "http_request",
+   "args": {"method": "GET", "url": "{target}/login?username=admin'--+-&password=x"}}
+]

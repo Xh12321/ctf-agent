@@ -113,3 +113,58 @@ def test_failed_read_does_not_count(tmp_path):
         out = _read(ctx, path="nope.md")
         assert "⛔" in out
     assert read_tax.stats()["read_calls"] == 0
+
+
+# ---- 第二档（2026-12-24）：第 8 次起换一句"先别读，先写下来" ----
+
+def test_second_gear_at_eighth_read():
+    read_tax.reset()
+    seen = []
+    for i in range(1, 10):
+        seen.append(read_tax.hint("p2", "FINDINGS.md", offset=1, total=100, window=100))
+    # 1-2 静默；3 第一档；4-7 静默（不骚扰）；8 第二档；9 静默（每档都只一次）
+    assert seen[0] == "" and seen[1] == ""
+    assert seen[2].startswith("⚠ 切片税：")
+    assert seen[3] == "" and seen[4] == "" and seen[5] == "" and seen[6] == ""
+    assert seen[7].startswith("⚠ 切片税（第二档）")
+    assert "先别读" in seen[7] and "已经确认" in seen[7]
+    assert seen[8] == ""
+    read_tax.reset()
+
+
+def test_second_gear_counts_windows_not_only_full_rereads():
+    # 换个 offset 还是同一份文件的第 N 次 —— T-Vuls 那 25 次里大半换了段。
+    read_tax.reset()
+    outs = [read_tax.hint("p3", "notes.md", offset=(i % 4) + 1) for i in range(1, 9)]
+    assert outs[-1].startswith("⚠ 切片税（第二档）")
+    assert "4 个片段" in outs[-1]
+    read_tax.reset()
+
+
+def test_second_gear_is_per_path():
+    read_tax.reset()
+    for _ in range(8):
+        read_tax.hint("p4", "a.md")
+    # 另一份文件从零开始：它的第 3 次才出第一档，不该被 a.md 的档位带跑
+    assert read_tax.hint("p4", "b.md") == ""
+    assert read_tax.hint("p4", "b.md") == ""
+    assert read_tax.hint("p4", "b.md").startswith("⚠ 切片税：")
+    read_tax.reset()
+
+
+def test_stats_reports_escalation_and_repeat_ratio():
+    read_tax.reset()
+    for _ in range(8):
+        read_tax.hint("p5", "hot.md")
+    read_tax.hint("p5", "cold.md")
+    st = read_tax.stats()
+    assert st["paths"] == 2 and st["read_calls"] == 9
+    assert st["escalated"] == 1
+    assert 0.7 < st["repeat_ratio"] < 0.85      # 8/9 是同一份文件
+    read_tax.reset()
+
+
+def test_second_gear_wording_has_no_topic_content():
+    # 话术只谈"怎么少读"，不许出现任何题目知识/具体文件内容。
+    txt = read_tax.ESCALATE_TEXT
+    assert "flag" not in txt.lower() and "http" not in txt.lower()
