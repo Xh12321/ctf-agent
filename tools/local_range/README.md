@@ -198,6 +198,20 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 200 \
 本机不会真的以 www-data 跑），触发提示；第 3 步同类回显应当静默（每项目一次）；
 第 4 步补一发视角命令，看过之后不再提示。
 
+第七个（2026-12-24 新加的）：`scenarios/oob_403_triage.json` 验 `oob-first` 的**第 2 档**
+（403 分诊·算账口径）。20 发 curl 打本地靶场 `/login`，四种头名 + 一个查询参数构成 5 种写法：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 420 \
+    --script tools/local_range/scenarios/oob_403_triage.json
+```
+
+读数（实测）：第 6 发 `🛈 回合中提示（run_cmd）：oob-first（合计 310 字）`；
+第 20 发 `…：deadline-clamp、oob-first（合计 551 字）` —— 551 = oob 正文 472 字 + deadline-clamp 79 字。
+正文进了模型输入（`mock_calls.jsonl` 可搜「第 2 档」）：
+「127.0.0.1 上这个结果已经拿到 20 次，其中 3 种不同写法，状态码只有 1 种（401）……
+变的是**写法**，不是**维度**」。写法数取当场快照，所以 20 发里具体报几种取决于回放顺序。
+
 跑完想一次看全"机制到底触发了几次"，用复盘表（它会自动多一节「机制读数」）：
 
 ```bash
@@ -210,7 +224,7 @@ python3 -m backend.ctfagent.bench_report --db /tmp/ctfagent-e2e-<ts>/data/ctfage
 `🛈 本回合提示：tail-resume（合计 150 字）`（回合开头）与
 `🛈 回合中提示（run_cmd）：deadline-clamp（合计 73 字）`（工具返回后）。
 **没触发过的**：`captcha-hint` / `small-set` —— 本地靶场不出图形码、也没做"小集合没扫完就否证"，
-这两条只有单测与接线锚定在守。（`oob-first` 与 `foothold-view` 不在此列：上面第四/五/六个剧本就是它们的本地触发。）
+这两条只有单测与接线锚定在守。（`oob-first` 与 `foothold-view` 不在此列：上面第四/五/六/七个剧本就是它们的本地触发。）
 
 > 计数键是 `(project_id, run_id)`，而一个 run 里有很多回合：所以"每回合 1 次"必须靠
 > `engine/loop.py` 回合开头的 `reset_timebox_turn` 兑现。2026-12-31 第一次跑这个剧本时
