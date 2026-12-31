@@ -3279,6 +3279,20 @@ async def autopilot_tick(parent_id: str) -> dict:
                                        {"level": "info", "message": _ps})
         except Exception:
             pass
+        # lead 面读数（2026-12-24）：T-Vuls 那轮 lead:工人 = 8.0:1，而 `lead_tool_compact` 默认关着。
+        # 先量"lead 有多少发是同参重复"（数字向下取整，所以只在跨档时变），再决定要不要收紧工具表。
+        try:
+            from .engine.lead_tax import lead_line_many as _lead_line
+
+            # lead 调用记在**子题**的 project_id 上，所以要把父 + 所有子题合起来读。
+            _ll = _lead_line([(parent or {}).get("id") or ""] + [s["id"] for s in subs])
+            if _ll and _replan_note((parent or {}).get("id") or "", _ll):
+                from .events import emit as _emit_lead
+
+                await _emit_lead((parent or {}).get("id") or "", "log",
+                                 {"level": "info", "message": _ll})
+        except Exception:
+            pass
         # 遍末读数（2026-12-24）：0 旗的题这一遍**怎么结束**的 —— 是跑满预算（runtime_cap），
         # 还是被更早的判据收掉。只有前者会把题推进第二遍，所以"runtime_cap 0 道"就是
         # "第二遍永远不会出现"的现场证据，配上"本遍用时只有个位数百分比"就更清楚。

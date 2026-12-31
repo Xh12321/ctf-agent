@@ -134,7 +134,7 @@ def test_blocked_calls_are_countable_per_run():
 def test_every_block_emits_one_log_line():
     """挡回时要落一行日志（带第几次）：这是复盘唯一的入口。"""
     src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
-    i = src.index("def _with_timebox_gate(ctx, fn)")
+    i = src.index("def _with_timebox_gate(ctx, fn, *,")
     block = src[i:i + 2000]
     assert "动作被时间盒闸挡回" in block
     assert "_tc.blocked(" in block
@@ -161,7 +161,8 @@ def test_tool_lists_only_name_real_tools():
 def test_wiring_has_a_single_central_gate():
     src = (REPO / "backend/ctfagent/agents/tools.py").read_text(encoding="utf-8")
     # 中央包装：构造处每个工具都过一道
-    assert "def _with_timebox_gate(ctx, fn)" in src
+    # 2026-12-24：签名多了一个 `role`（lead 面读数要用），仍是同一个中央包装。
+    assert "def _with_timebox_gate(ctx, fn, *, role: str = \"\")" in src
     # 回合重置真的接在回合开头（loop 的 create_task 之前那一处）
     loop_src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
     assert "_reset_tb_turn(ctx_obj)" in loop_src

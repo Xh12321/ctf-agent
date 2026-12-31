@@ -6310,7 +6310,8 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
     tools = [t for t in tools if t._ctfagent_name in allowed]
     by_name = {t._ctfagent_name: t for t in tools}
     _submitter = by_name.get("report_flag")
-    return [_with_timebox_gate(ctx, _with_evidence_record(ctx, t, _submitter))
+    return [_with_timebox_gate(ctx, _with_evidence_record(ctx, t, _submitter),
+                               role=normalized_role)
             for t in tools]
 
 
@@ -6712,7 +6713,7 @@ async def _observe_environment_integrity(ctx, text: str, *, tool: str = "") -> s
     return "\n" + instruction if instruction else ""
 
 
-def _with_timebox_gate(ctx, fn):
+def _with_timebox_gate(ctx, fn, *, role: str = ""):
     """超支硬闸的**唯一**入口：所有工具都从这里过一道（2026-12-31 全量化）。
 
     以前只有 `run_cmd` / `http_request` 各自在函数体里挡一次，于是超支状态下
@@ -6723,6 +6724,14 @@ def _with_timebox_gate(ctx, fn):
     name = str(getattr(fn, "_ctfagent_name", "") or "")
 
     async def wrapper(args):
+        # lead 面"搬运动作"读数（2026-12-24）：这里能拿到 role，所以顺手记一笔。
+        # 只计数、不出文本（出文本由回合边界的 `lead_line()` 负责，见 engine/lead_tax.py）。
+        try:
+            from ..engine import lead_tax as _lt
+
+            _lt.bump(ctx.project_id, role, name, args)
+        except Exception:
+            pass
         err = _timebox_cap_error(ctx, name)
         if err:
             # 被挡的调用**不落 tool_result**（没干活就不该进证据），所以这一行是
