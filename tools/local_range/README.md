@@ -393,6 +393,19 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
 `pass_n` 只在预算耗尽时 +1、`attempts` 只在重开容器时 +1，所以"被打断后又拉起来"只有 run 条数看得见。
 第二十个剧本实测：读数 `起跑 ≥2 次 1 道 → 2 道`，库里三道题的 runs 分别是 3 / 4 / 1，与读数一致。
 
+第二十七个（2026-12-24，纯读数）：**一局一张对账表** —— 把 `拒绝` / `状态` / `图形码` / `lead` 四行读数
+在一局里全撞出来，然后看复盘表末尾那一节：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
+    --script tools/local_range/scenarios/all_readings.json
+# 再对保留目录里的库跑复盘表：
+python3 -m backend.ctfagent.bench_report --db <keep>/data/ctfagent.db --parent <父 id>
+```
+
+期望：复盘表里出现 `**对账读数**`，四行并排（本地实测四行都在）。
+**坑**：这四行打在**父项目**上；只查子题 id 会让整节静默消失（第一版就是这样，已修）。
+
 第二十六个（2026-12-24，纯读数）：图形码三段（出现 / 照做 / 手搓）。本地靶场为此多了一条 `/captcha` 路由，
 返回 JSON 里塞一张手搓 PNG 的 base64（正是"想不到有现成工具"的那种形状）：
 

@@ -468,6 +468,53 @@ def _mech_lines(mech: dict) -> list[str]:
     return ["", "**机制读数**（本轮的日志行，一项一行）：", *[f"- {ln}" for ln in lines]]
 
 
+READING_PREFIXES = (
+    ("拒绝", "🛈 拒绝读数："),
+    ("状态", "🛈 状态读数："),
+    ("图形码", "🛈 图形码读数："),
+    ("lead", "🛈 lead 读数："),
+)
+
+
+def _reading_signals(conn: sqlite3.Connection, pids: list[str]) -> dict:
+    """把这一轮新加的四行读数收进复盘表（每种取**最后一次**，只照抄日志，不重算）。
+
+    为什么不在报告里重算：这四行的计数活在进程内存里（拒绝/状态/图形码），
+    各自还带节流与去重口径；报告重算会漂。**照抄运行时的那一行**才不会两套数打架。
+    """
+    out: dict[str, str] = {}
+    if not pids:
+        return out
+    marks = ",".join("?" * len(pids))
+    rows = conn.execute(
+        f"SELECT payload FROM events WHERE project_id IN ({marks}) AND type='log' ORDER BY ts, id",
+        pids,
+    ).fetchall()
+    for (raw,) in rows:
+        try:
+            payload = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            continue
+        msg = str((payload or {}).get("message") or "")
+        for label, prefix in READING_PREFIXES:
+            if msg.startswith(prefix):
+                out[label] = msg[len(prefix):].strip()
+    return out
+
+
+def _reading_lines(rd: dict) -> list[str]:
+    """对账小节：一局一张，四行读数并排；一条都没有就不占版面。"""
+    if not rd:
+        return []
+    order = [label for label, _ in READING_PREFIXES]
+    lines = [f"- {label}：{rd[label]}" for label in order if rd.get(label)]
+    if not lines:
+        return []
+    return ["", "**对账读数**（照抄本轮日志的最后一次，不重算；四者互不替代）：", *lines,
+            "", "对照着看：`拒绝` 多而 `图形码` 照做少 = 入口成本高；`状态` 有非零 = 实例可能被重建，"
+                "旧结论按 stale 重验；`lead` 重复高且 `重活` 少 = 在空转调工具而不是打点。"]
+
+
 def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
             waste_tokens: int = 30_000) -> dict:
     """读库，返回 {parent, questions[], aggregate{}}。"""
@@ -559,6 +606,11 @@ def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
         agg["env_snapshot"] = snapshot
         # 机制读数：与分数表同源同库，避免"分数一张表、机制另开一摊"。
         agg["mech"] = _mech_signals(conn, [q.project_id for q in questions])
+        # 对账读数：拒绝 / 状态 / 图形码 / lead 四行的最后一次（照抄，不重算）
+        # 注意：这四行是**父项目**上打的（benchmark 的回合边界），父子都要查，否则整节静默消失。
+        agg["readings"] = _reading_signals(
+            conn, [parent_row[0], *[q.project_id for q in questions]]
+        )
         rot = _rotation_summary(conn, [q.project_id for q in questions])
         agg["rotations"] = rot["rotations"]
         agg["rotation_cold_tokens"] = rot["cold_extra_total"]
@@ -649,6 +701,7 @@ def render(data: dict) -> str:
         "",
         *([_missing_section(agg["missing_tools"], agg.get("env_snapshot") or {})]
           if ((agg.get("missing_tools") or {}).get("signals") or agg.get("env_snapshot")) else []),
+        *_reading_lines(agg.get("readings") or {}),
         *_mech_lines(agg.get("mech") or {}),
         f"**结论**：{verdict(agg)}",
     ]
