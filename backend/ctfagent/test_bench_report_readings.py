@@ -78,3 +78,23 @@ def test_prefixes_are_the_shipped_ones():
     assert lead_tax.lead_line_many(["x"]) == ""
     for label, prefix in BR.READING_PREFIXES:
         assert prefix.startswith("🛈 ") and label
+
+
+def test_post_score_row_counts_action_tools_after_full_score(tmp_path):
+    """满分之后还剩几发有动作调用：只数满分日志之后的 `tool` 事件。"""
+    path = _db(tmp_path, ["🛈 拒绝读数：自家闸 1 发（越界 1、待确认 0）"])
+    conn = sqlite3.connect(path)
+    conn.execute("INSERT INTO events(project_id,run_id,ts,type,payload) VALUES ('p1','r1',?,'tool',?)",
+                 (T0 + 500, json.dumps({"tool": "http_request", "role": "lead"})))
+    conn.execute("INSERT INTO events(project_id,run_id,ts,type,payload) VALUES ('p1','r1',?,'log',?)",
+                 (T0 + 600, json.dumps({"message": "本题满分，立即收工并释放靶场槽位，切换下一题。"},
+                                       ensure_ascii=False)))
+    for i, (tool, role) in enumerate([("http_request", "lead"), ("payload_probe", "lead"),
+                                      ("run_cmd", "recon")]):
+        conn.execute("INSERT INTO events(project_id,run_id,ts,type,payload) VALUES ('p1','r1',?, 'tool', ?)",
+                     (T0 + 700 + i, json.dumps({"tool": tool, "role": role})))
+    conn.commit()
+    conn.close()
+    md = BR.render(BR.collect(path, "parent"))
+    assert "满分后：满分之后仍有 **3 发**有动作调用" in md
+    assert "http_request 1" in md and "lead 2" in md      # 满分前那一发不算；lead 两发、recon 一发

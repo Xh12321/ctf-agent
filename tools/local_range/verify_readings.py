@@ -151,6 +151,24 @@ def _gate_diag(msgs, _keep):
                   f"（挡回能否出现取决于收口 tick 与会话谁先到；闸本身由单测钉）")
 
 
+def _post_score_row(_msgs, keep):
+    """满分之后还有多少发有动作调用（复盘表里现算的那一行）。"""
+    from backend.ctfagent import bench_report as BR
+
+    db = keep / "data/ctfagent.db"
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        pid = conn.execute("SELECT id FROM projects WHERE parent_id IS NULL "
+                           "ORDER BY updated_at DESC LIMIT 1").fetchone()[0]
+    finally:
+        conn.close()
+    md = BR.render(BR.collect(db, pid))
+    for ln in md.splitlines():
+        if ln.startswith("- 满分后："):
+            return True, ln[:160]
+    return False, "对账节里没有「满分后」行（这轮满分之后没有动作调用，或没到满分）"
+
+
 CASES = [
     ("① 拒绝读数", "scope_block.json", [
         ("自家闸 > 0", _deny_guard_gt_zero),
@@ -167,6 +185,7 @@ CASES = [
     ]),
     ("④ 重活 + 闸门", "payload_after_flag.json", [
         ("满分后 payload_probe 现场（只报数）", _gate_diag),
+        ("复盘表里有「满分后」那行", _post_score_row),
         ("lead 读数带「重活」段", _heavy_clause),
     ]),
     ("⑤ 对账表", "all_readings.json", [

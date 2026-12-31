@@ -473,6 +473,7 @@ READING_PREFIXES = (
     ("状态", "🛈 状态读数："),
     ("图形码", "🛈 图形码读数："),
     ("lead", "🛈 lead 读数："),
+    ("满分后", "🛈 满分后读数："),
 )
 
 
@@ -502,15 +503,70 @@ def _reading_signals(conn: sqlite3.Connection, pids: list[str]) -> dict:
     return out
 
 
+def _post_score_signals(conn: sqlite3.Connection, pids: list[str]) -> dict:
+    """满分之后还剩多少发**有动作**调用（按 `tool` 事件数，不看结果）。
+
+    为什么要它：满分硬闸读的是 `ctx.goal_reached`，那是**每个 agent 自己**的字段；
+    benchmark 多会话并发时，收口 tick 只会打断拿到满分的那条会话，别的会话（常见是 lead）
+    照样扣扳机。这一行就是量这个现象的规模 —— **纯读 events，不改任何闸**。
+    """
+    out: dict = {"n": 0, "tools": {}, "roles": {}, "ts": 0.0}
+    if not pids:
+        return out
+    marks = ",".join("?" * len(pids))
+    rows = conn.execute(
+        f"SELECT ts, type, payload FROM events WHERE project_id IN ({marks}) "
+        "AND type IN ('log','tool') ORDER BY ts, id",
+        pids,
+    ).fetchall()
+    full_ts = 0.0
+    for ts, typ, raw in rows:
+        if typ != "log":
+            continue
+        try:
+            payload = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            continue
+        if "本题满分" in str((payload or {}).get("message") or ""):
+            full_ts = float(ts or 0.0)
+            break
+    if not full_ts:
+        return out
+    from collections import Counter
+
+    tools: Counter = Counter()
+    roles: Counter = Counter()
+    for ts, typ, raw in rows:
+        if typ != "tool" or float(ts or 0.0) <= full_ts:
+            continue
+        try:
+            payload = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            continue
+        tools[str((payload or {}).get("tool") or "?")] += 1
+        roles[str((payload or {}).get("role") or "?")] += 1
+    out.update({"n": sum(tools.values()), "tools": dict(tools), "roles": dict(roles), "ts": full_ts})
+    return out
+
+
 def _reading_lines(rd: dict) -> list[str]:
     """对账小节：一局一张，四行读数并排；一条都没有就不占版面。"""
     if not rd:
         return []
     order = [label for label, _ in READING_PREFIXES]
     lines = [f"- {label}：{rd[label]}" for label in order if rd.get(label)]
+    post = rd.get("_post_score") or {}
+    if post.get("n"):
+        def _top(counter: dict, limit: int = 3) -> str:
+            items = sorted((counter or {}).items(), key=lambda kv: -kv[1])[:limit]
+            return "、".join(f"{k} {v}" for k, v in items)
+
+        tail = f"；角色 {_top(post['roles'])}" if post.get("roles") else ""
+        lines.append(f"- 满分后：满分之后仍有 **{post['n']} 发**有动作调用"
+                     f"（{_top(post['tools'])}）{tail} —— 满分闸按会话生效，别的会话不知道已经满分")
     if not lines:
         return []
-    return ["", "**对账读数**（照抄本轮日志的最后一次，不重算；四者互不替代）：", *lines,
+    return ["", "**对账读数**（前几行照抄本轮日志的最后一次，不重算；`满分后` 由 events 现算）：", *lines,
             "", "对照着看：`拒绝` 多而 `图形码` 照做少 = 入口成本高；`状态` 有非零 = 实例可能被重建，"
                 "旧结论按 stale 重验；`lead` 重复高且 `重活` 少 = 在空转调工具而不是打点。"]
 
@@ -608,9 +664,12 @@ def collect(db_path: str | Path, parent_id: str, *, dwell_sec: int = 0,
         agg["mech"] = _mech_signals(conn, [q.project_id for q in questions])
         # 对账读数：拒绝 / 状态 / 图形码 / lead 四行的最后一次（照抄，不重算）
         # 注意：这四行是**父项目**上打的（benchmark 的回合边界），父子都要查，否则整节静默消失。
-        agg["readings"] = _reading_signals(
-            conn, [parent_row[0], *[q.project_id for q in questions]]
-        )
+        _reading_pids = [parent_row[0], *[q.project_id for q in questions]]
+        agg["readings"] = _reading_signals(conn, _reading_pids)
+        # 满分后动作：不单独打提示行，并进同一节（LEVEL: 只读 events，不改闸）
+        _post = _post_score_signals(conn, _reading_pids)
+        if _post.get("n"):
+            agg["readings"]["_post_score"] = _post
         rot = _rotation_summary(conn, [q.project_id for q in questions])
         agg["rotations"] = rot["rotations"]
         agg["rotation_cold_tokens"] = rot["cold_extra_total"]

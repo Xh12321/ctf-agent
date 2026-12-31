@@ -35,5 +35,49 @@
 "1 or 1=1--"
 ]
 }
+},
+{
+"tool": "payload_probe",
+"args": {
+"url": "{target}/login",
+"param": "q",
+"payloads": [
+"1 or 1=1--",
+"' or '1'='1"
+]
+}
+},
+{
+"tool": "payload_probe",
+"args": {
+"url": "{target}/login",
+"param": "q",
+"payloads": [
+"1 or 1=1--",
+"' or '1'='1"
+]
+}
+},
+{
+"tool": "payload_probe",
+"args": {
+"url": "{target}/login",
+"param": "q",
+"payloads": [
+"1 or 1=1--",
+"' or '1'='1"
+]
+}
+},
+{
+"tool": "payload_probe",
+"args": {
+"url": "{target}/login",
+"param": "q",
+"payloads": [
+"1 or 1=1--",
+"' or '1'='1"
+]
+}
 }
 ]

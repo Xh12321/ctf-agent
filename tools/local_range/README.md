@@ -66,7 +66,20 @@ curl -s http://127.0.0.1:18081/ | head   # 确认服务真的活着
 
 - `waf`：把 403/406 拦截页当成"没洞"，然后换目录继续枚举（打的是自己的缓存）；
 - `multi_host`：对每一台都深挖一遍，包括题面自己标着 `NORMAL_*` 的诱饵主机；
-- `chain`：只打第二十八个（2026-12-24）：**一条命令验读数**（真靶场前后各跑一次，约 40 秒）：
+- `chain`：只打第二十九个（2026-12-24，纯读数）：**满分之后还有谁在打**。脚本里补到 6 发 `payload_probe`，
+跑完看复盘表「对账读数」里的 `- 满分后：…` 那一行：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
+    --script tools/local_range/scenarios/payload_after_flag.json
+python3 -m backend.ctfagent.bench_report --db <keep>/data/ctfagent.db --parent <父 id>
+```
+
+本地实测两次：**37 发 / 41 发**，全是 `payload_probe`，角色以 lead 为主 ——
+因为满分闸读的是**每个会话自己**的 `ctx.goal_reached`，别的会话不知道已经满分。
+这一行就是决定"要不要把满分闸改成按项目"的依据（纯读数，先不改闸）。
+
+第二十八个（2026-12-24）：**一条命令验读数**（真靶场前后各跑一次，约 40 秒）：
 
 ```bash
 bash tools/local_range/verify_readings.sh          # 全跑
