@@ -3279,6 +3279,19 @@ async def autopilot_tick(parent_id: str) -> dict:
                                        {"level": "info", "message": _ps})
         except Exception:
             pass
+        # 状态读数（2026-12-24）：工作区"读到过的文件后来不见了" = 实例/工作区被重建的最硬信号。
+        # 提示文本本身节流（同一项目 30 分钟只说一次），这里给的是**累计量**，用来判要不要做显式快照。
+        try:
+            from .engine.state_loss import line as _state_line
+
+            _sl_line = _state_line([(parent or {}).get("id") or ""] + [s["id"] for s in subs])
+            if _sl_line and _replan_note((parent or {}).get("id") or "", _sl_line):
+                from .events import emit as _emit_state
+
+                await _emit_state((parent or {}).get("id") or "", "log",
+                                  {"level": "warn", "message": _sl_line})
+        except Exception:
+            pass
         # 拒绝读数（2026-12-24）：把"自家闸拦的"与"目标侧 401/403 拒的"分开。
         # 这两个数混在一起时，复盘会把"我们拦了自己"读成"手法被挡住"。
         try:

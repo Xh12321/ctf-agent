@@ -393,6 +393,17 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
 `pass_n` 只在预算耗尽时 +1、`attempts` 只在重开容器时 +1，所以"被打断后又拉起来"只有 run 条数看得见。
 第二十个剧本实测：读数 `起跑 ≥2 次 1 道 → 2 道`，库里三道题的 runs 分别是 3 / 4 / 1，与读数一致。
 
+第二十五个（2026-12-24，纯读数）：模拟"实例被重建"。写一份证据 → 读一次 → `rm` 掉 → 再读：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
+    --script tools/local_range/scenarios/state_loss.json
+```
+
+实测：第 2 次读命中既有提示 `⚠ 工作区状态丢了：a.txt …本局已丢 1 个文件`，
+回合边界多一行 `🛈 状态读数：读到过 1 个文件，其中 1 个后来不见了（丢的时间跨度 0 秒）…`。
+同一轮 `⛔ 不是文件` 出现 **10 次**、提示只有 **1 次**（30 分钟节流）—— 所以丢失次数要看这行，别看提示。
+
 第二十四个（2026-12-24）：看"满分之后还能不能打"。先拿旗、再打两发 `payload_probe`：
 
 ```bash

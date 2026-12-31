@@ -31,6 +31,42 @@ _LOCK = threading.Lock()
 _STATE: dict[str, dict] = {}
 
 
+def stats(project_id) -> dict:
+    """给读数用：读到过的文件数、丢过几个、（丢过的）覆盖了几个。"""
+    pid = str(project_id or "")
+    with _LOCK:
+        rec = _STATE.get(pid) or {}
+        ok = rec.get("ok") or set()
+        lost = rec.get("lost") or set()
+        return {"ok": len(ok), "lost": len(lost),
+                "first_lost_ts": float(rec.get("first_lost_ts") or 0.0),
+                "last_lost_ts": float(rec.get("last_lost_ts") or 0.0)}
+
+
+def stats_many(project_ids) -> dict:
+    ok = lost = 0
+    first = last = 0.0
+    for pid in project_ids or []:
+        st = stats(pid)
+        ok += st["ok"]
+        lost += st["lost"]
+        if st["first_lost_ts"] and (not first or st["first_lost_ts"] < first):
+            first = st["first_lost_ts"]
+        last = max(last, st["last_lost_ts"])
+    return {"ok": ok, "lost": lost, "first_lost_ts": first, "last_lost_ts": last}
+
+
+def line(project_ids) -> str:
+    """一行读数；没丢过东西就不打（"没发生"不该刷日志）。"""
+    st = stats_many(project_ids)
+    if st["lost"] <= 0:
+        return ""
+    span = (st["last_lost_ts"] - st["first_lost_ts"]) if st["first_lost_ts"] else 0.0
+    return (f"🛈 状态读数：读到过 {st['ok']} 个文件，其中 **{st['lost']} 个后来不见了**"
+            f"（丢的时间跨度 {int(span)} 秒）—— 这多半是实例/工作区被重建，"
+            f"旧证据要按 stale 处理")
+
+
 def reset() -> None:
     with _LOCK:
         _STATE.clear()
@@ -56,6 +92,9 @@ def observe(project_id, path: object, *, exists: bool, now: float | None = None,
         if key not in rec["ok"]:
             return ""                     # 从没读到过：正常的新路径，不是信号
         rec["lost"].add(key)
+        if not rec.get("first_lost_ts"):
+            rec["first_lost_ts"] = ts
+        rec["last_lost_ts"] = ts
         if rec["said"] and (ts - float(rec["said"])) < float(gap):
             return ""
         rec["said"] = ts
