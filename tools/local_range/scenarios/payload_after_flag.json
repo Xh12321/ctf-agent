@@ -1,5 +1,12 @@
 [
 {
+"note": "开局探针（e2e 自检要它）",
+"tool": "entry_probe",
+"args": {
+"url": "{target}"
+}
+},
+{
 "note": "先拿旗（满分）",
 "tool": "http_request",
 "args": {

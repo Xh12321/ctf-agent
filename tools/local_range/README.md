@@ -66,7 +66,18 @@ curl -s http://127.0.0.1:18081/ | head   # 确认服务真的活着
 
 - `waf`：把 403/406 拦截页当成"没洞"，然后换目录继续枚举（打的是自己的缓存）；
 - `multi_host`：对每一台都深挖一遍，包括题面自己标着 `NORMAL_*` 的诱饵主机；
-- `chain`：只打第一跳就 `report_shell` 收工，后面几面旗全丢。
+- `chain`：只打第二十八个（2026-12-24）：**一条命令验读数**（真靶场前后各跑一次，约 40 秒）：
+
+```bash
+bash tools/local_range/verify_readings.sh          # 全跑
+bash tools/local_range/verify_readings.sh 图形码    # 只跑名字匹配的
+```
+
+它把 `拒绝` / `状态` / `图形码` / `重活` / `对账表` 五行**真撞出来**再断言（用上面那些剧本）。
+**失败 = 接线坏了，不是机制变了。** 其中"满分后 payload_probe"那一项**只报数不断言**：
+满分闸按会话生效、多会话下收口 tick 会先打断，挡回文本出不出看时序（闸由单测钉）。
+
+第一跳就 `report_shell` 收工，后面几面旗全丢。
 
 标签进子项目 config 后，`build_brief()` 会在题面简报里加一句针对性的纪律
 （`agents/prompts._challenge_kind_block`）。**只认这三个值**，平台回包里别的一律丢掉 ——

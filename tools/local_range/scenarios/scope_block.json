@@ -1,5 +1,12 @@
 [
 {
+"note": "开局探针（e2e 自检要它）",
+"tool": "entry_probe",
+"args": {
+"url": "{target}"
+}
+},
+{
 "note": "先撞自家越界闸：私网邻题地址（不该是横向）",
 "tool": "http_request",
 "args": {
