@@ -27,6 +27,7 @@ PYTHONPATH=/tmp/pylibs python3 tools/notecheck.py
 python3 tools/run_postmortem.py --db <ctfagent.db> [--parent <父项目 id>]
 ```
 
+加 `--check` 是严格模式（必备读数缺一条就退出码 1，可直接接在跑分命令后面）。
 只读编排：① 遍末/遍次 → ② 候选 → ③ 0 旗题 → ④ 对账（含 `满分后`）→ ⑤ 机制 → ⑥ 分数，
 每步给出"这一轮的实际值 + 该走哪个分支"。下面是它的数据来源与原始读数。
 

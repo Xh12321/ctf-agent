@@ -214,6 +214,25 @@ def _postmortem_steps(_msgs, keep):
     return True, f"六步齐全、顺序对，读到 {len(data_rows)} 行数据（{len(out.splitlines())} 行输出）"
 
 
+def _postmortem_check(_msgs, keep):
+    """`run_postmortem.py --check`：必备读数齐全时必须退出码 0（真靶场流水线靠它）。"""
+    import contextlib
+    import importlib.util
+    import io
+
+    spec = importlib.util.spec_from_file_location("_postmortem_chk", REPO / "tools/run_postmortem.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = mod.main(["--db", str(keep / "data/ctfagent.db"), "--check"])
+    out = buf.getvalue()
+    if rc != 0:
+        tail = [ln for ln in out.splitlines() if ln.startswith("✗") or ln.startswith("❌")]
+        return False, f"退出码 {rc}：{'；'.join(tail) or '（无明细）'}"
+    return True, "退出码 0（必备五条齐全）"
+
+
 CASES = [
     ("① 拒绝读数", "scope_block.json", [
         ("自家闸 > 0", _deny_guard_gt_zero),
@@ -236,6 +255,7 @@ CASES = [
     ("⑤ 对账表", "all_readings.json", [
         ("复盘表里至少三行读数", _scoreboard_four_lines),
         ("复盘工具六步齐全且有序", _postmortem_steps),
+        ("复盘工具 --check 退出码 0", _postmortem_check),
     ]),
 ]
 

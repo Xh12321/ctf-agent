@@ -24,6 +24,8 @@ bash tools/local_range/verify_readings.sh 图形码      # 只跑名字匹配的
 python3 tools/run_postmortem.py --db <ctfagent.db> [--parent <父项目 id>]
 ```
 
+加 `--check` 就是**严格模式**：必备读数（遍/候选/0 旗题/lead/分数）缺任何一条 → 退出码 1，
+适合真靶场流水线 `run_benchmark && python3 tools/run_postmortem.py --db … --check`。
 它按下面 §1.5 的顺序（① 遍 → ② 候选 → ③ 0 旗题 → ④ 对账 → ⑤ 机制 → ⑥ 分数）
 把这一轮的实际值印出来，并在每一步后面直接写"该走哪个分支"。**只读**，不改任何东西。
 

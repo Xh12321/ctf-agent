@@ -83,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="跑完一轮的只读复盘：按 §1.5 顺序给读数与分支")
     ap.add_argument("--db", default="data/ctfagent.db")
     ap.add_argument("--parent", default="", help="父项目 id；不给就取最近一个有子题的")
+    ap.add_argument("--check", action="store_true",
+                    help="严格模式：必备读数缺任何一条就退出码 1（真靶场流水线里可以直接 && 串联）")
     args = ap.parse_args(argv)
 
     db = Path(args.db)
@@ -217,6 +219,43 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n（完整表：`python3 -m backend.ctfagent.bench_report --db "
           f"{db} --parent {pid}`）")
+    if args.check:
+        return _check(lines, pids, agg)
+    return 0
+
+
+# --check 的必备/可选取舍：**必备** = 任何一轮 benchmark 都一定会打的行；
+# **可选** = 只有撞到才会打（"没有"本身是信息，不能当失败）。
+REQUIRED = (("① 遍读数", ("遍末", "遍次")),
+            ("② 本遍候选", ("本遍候选",)),
+            ("③ 0 旗题读数", ("0 旗题",)),
+            ("④ lead 读数", ("lead",)),
+            ("⑥ 分数", ("合计",)))
+OPTIONAL = ("拒绝", "状态", "图形码", "满分后")
+
+
+def _check(lines: dict, pids: list[str], agg: dict) -> int:
+    """严格模式的判据：缺一条必备读数 = 打点系统坏了，返回 1。"""
+    print("\n## --check")
+    missing = []
+    for label, keys in REQUIRED:
+        if label == "⑥ 分数":
+            ok = bool(agg.get("questions")) or bool(agg.get("calls"))
+            detail = f"{agg.get('questions', 0)} 题"
+        else:
+            hit = [k for k in keys if lines.get(k)]
+            ok = bool(hit)
+            detail = f"读到 {hit[0]}" if hit else "一条都没有"
+        print(f"  {'✓' if ok else '✗'} {label}：{detail}")
+        if not ok:
+            missing.append(label)
+    seen = [k for k in OPTIONAL if lines.get(k)]
+    print(f"  · 可选读数：{'、'.join(seen) if seen else '一条都没撞到（正常）'}")
+    if missing:
+        print(f"\n❌ 缺 {len(missing)} 条必备读数：{'、'.join(missing)}"
+              "（先确认跑的是带 §40–§53 的代码，再查这几行的 emit 有没有被吞掉）")
+        return 1
+    print("\n✅ 必备读数齐全（这一步只验打点系统在工作，不评价打法）")
     return 0
 
 

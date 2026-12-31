@@ -75,3 +75,32 @@ def test_missing_db_is_clean_error(tmp_path, capsys):
     tool = _tool()
     assert tool.main(["--db", str(tmp_path / "nope.db")]) == 2
     assert "找不到数据库" in capsys.readouterr().out
+
+
+def _full_logs():
+    return [
+        "🛈 遍末读数：0 旗 1 道（进行中 1、已收场 0）；runtime_cap 0 道",
+        "🛈 遍次读数：0 旗 1 道（第 1 遍 1）；被挡 0 道",
+        "🛈 本遍候选：1 道（0 旗 1 道、本遍预算用 <30% 0 道、从没跑过 1 道）",
+        "🛈 0 旗题读数：1 道（跑过 ≥2 遍 0 道、本遍拿到回合 0 道、预算用 <30% 0 道）",
+        "🛈 lead 读数：lead 调用 7 发（同参重复 4 发、≈50%）",
+    ]
+
+
+def test_check_mode_passes_with_required_readings(tmp_path, capsys):
+    path = _db(tmp_path, _full_logs())
+    tool = _tool()
+    assert tool.main(["--db", str(path), "--parent", "parent", "--check"]) == 0
+    out = capsys.readouterr().out
+    assert "✅ 必备读数齐全" in out
+    assert "可选读数：一条都没撞到（正常）" in out
+
+
+def test_check_mode_fails_when_lead_reading_missing(tmp_path, capsys):
+    logs = [m for m in _full_logs() if "lead 读数" not in m]
+    path = _db(tmp_path, logs)
+    tool = _tool()
+    assert tool.main(["--db", str(path), "--parent", "parent", "--check"]) == 1
+    out = capsys.readouterr().out
+    assert "✗ ④ lead 读数" in out
+    assert "缺少 1 条必备读数" in out or "缺 1 条必备读数" in out
