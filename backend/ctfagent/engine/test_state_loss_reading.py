@@ -29,10 +29,36 @@ def test_stats_count_lost_files_and_time_span():
 
 
 def test_never_seen_path_is_not_a_loss():
-    # 从没读到过的路径报不存在：正常的新路径，不是信号（既有判据不动）
+    # 从没读到过的路径报不存在：**不是"丢状态"**（这条判据一个字没动），
+    # 但 2026-12-31 起要记进"读取落空"——因为"以为写好了其实不在"全在这一类里。
     sl.observe("p", "/w/new.txt", exists=False, now=10.0)
-    assert sl.stats("p")["lost"] == 0
-    assert sl.line(["p"]) == ""
+    st = sl.stats("p")
+    assert st["lost"] == 0, "从没读到过的不许算成丢了"
+    assert st["miss"] == 1 and st["miss_paths"] == 1
+    line = sl.line(["p"])
+    assert "1 次读取落空" in line and "后来不见了" not in line, line
+
+
+def test_line_prefix_matches_report_ingest():
+    # 复盘表按前缀收这行（bench_report.READING_PREFIXES）；前缀改一个字，读数就静默消失
+    from ctfagent import bench_report
+
+    sl.observe("p", "/w/a", exists=False, now=1.0)
+    line = sl.line(["p"])
+    assert line.startswith("🛈 状态读数："), line
+    assert ("状态", "🛈 状态读数：") in bench_report.READING_PREFIXES
+
+
+def test_miss_is_counted_but_loss_still_wins():
+    # 丢过的照旧报"后来不见了"，同时把落空数带上（同一行，不新开提示）
+    sl.observe("p", "/w/a.txt", exists=True, now=1.0)
+    sl.observe("p", "/w/a.txt", exists=False, now=2.0)      # 丢
+    sl.observe("p", "/w/b.txt", exists=False, now=3.0)      # 落空（没读过）
+    sl.observe("p", "/w/b.txt", exists=False, now=4.0)      # 再落空一次
+    st = sl.stats("p")
+    assert (st["lost"], st["miss"], st["miss_paths"]) == (1, 3, 2), st
+    line = sl.line(["p"])
+    assert "1 个后来不见了" in line and "3 次读取落空" in line, line
 
 
 def test_line_silent_and_aggregates_children():
