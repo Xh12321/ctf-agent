@@ -1,0 +1,33 @@
+[
+{
+"note": "先撞自家越界闸：私网邻题地址（不该是横向）",
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "http://10.255.255.1/"
+}
+},
+{
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "http://10.255.255.2/admin"
+}
+},
+{
+"note": "再来一发目标侧的（正常范围内，看会不会被 403）",
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/admin"
+}
+},
+{
+"note": "收尾：拿一面真旗，保证这轮不是空跑",
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/login?username=admin'--+-&password=x"
+}
+}
+]

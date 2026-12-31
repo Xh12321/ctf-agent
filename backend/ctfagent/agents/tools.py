@@ -6748,6 +6748,14 @@ def _with_timebox_gate(ctx, fn, *, role: str = ""):
                 pass
             return _text(err, is_error=True)
         out = await fn(args)
+        # "这一发是被谁拒的"读数（2026-12-24）：自家越界闸 / 待确认 / 目标侧 401/403 分开数。
+        # 只认文本、只计数；不改任何闸的判定（stoploss 那边仍是老口径，见 CAPABILITY 记载）。
+        try:
+            from ..engine import deny_tax as _dt
+
+            _dt.bump(ctx.project_id, _content_text(out))
+        except Exception:
+            pass
         # "连续多少发没碰目标"的读数（2026-12-24）：这里的包装层是全工具唯一入口，
         # 所以计数放在这儿不会有漏网通道。判据直接用既有的 ACTION_TOOL_NAMES，不另起名单；
         # 只打点（emit 一行），不拦、不改输出。

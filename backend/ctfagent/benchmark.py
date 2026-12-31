@@ -3279,6 +3279,19 @@ async def autopilot_tick(parent_id: str) -> dict:
                                        {"level": "info", "message": _ps})
         except Exception:
             pass
+        # 拒绝读数（2026-12-24）：把"自家闸拦的"与"目标侧 401/403 拒的"分开。
+        # 这两个数混在一起时，复盘会把"我们拦了自己"读成"手法被挡住"。
+        try:
+            from .engine.deny_tax import line as _deny_line
+
+            _dl = _deny_line([(parent or {}).get("id") or ""] + [s["id"] for s in subs])
+            if _dl and _replan_note((parent or {}).get("id") or "", _dl):
+                from .events import emit as _emit_deny
+
+                await _emit_deny((parent or {}).get("id") or "", "log",
+                                 {"level": "info", "message": _dl})
+        except Exception:
+            pass
         # lead 面读数（2026-12-24）：T-Vuls 那轮 lead:工人 = 8.0:1，而 `lead_tool_compact` 默认关着。
         # 先量"lead 有多少发是同参重复"（数字向下取整，所以只在跨档时变），再决定要不要收紧工具表。
         try:

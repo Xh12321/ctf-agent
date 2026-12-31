@@ -393,6 +393,19 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
 `pass_n` 只在预算耗尽时 +1、`attempts` 只在重开容器时 +1，所以"被打断后又拉起来"只有 run 条数看得见。
 第二十个剧本实测：读数 `起跑 ≥2 次 1 道 → 2 道`，库里三道题的 runs 分别是 3 / 4 / 1，与读数一致。
 
+第二十三个（2026-12-24，纯读数）：看"谁在拒绝"。两发打 `10.255.255.x`（我方内网/越界闸）、
+一发打靶场 `/admin`、一发拿旗：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
+    --script tools/local_range/scenarios/scope_block.json
+```
+
+实测一行：`🛈 拒绝读数：自家闸 8 发（越界 8、待确认 0）；目标侧拒绝 0 发（401/403 0、限流 0）`
+（8 = 2 个越界 URL × 4 个会话）。
+注意：本地打 `10.255.255.1` 返回的是"只有内网线索，没有可达前置条件…"，既没"越界"也没"拦截"，
+所以第一版分类器漏掉了它 —— 补上这组措辞才读到。`stoploss` 的 `denied` 仍是老口径，别拿来互校。
+
 第二十一个（2026-12-24）：**回捞名额的 A/B**。同一个形状跑两遍，只差 `CTF_AGENT_BENCHMARK_REPLAN_RESERVE`：
 
 ```bash
