@@ -1373,3 +1373,16 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
 **补记（收束时）**：本文里出现的 `FINDINGS.md` / `cut_streaks.json` / `host_identity.json` /
 `openapi.json` / `/tmp/ab_run.sh` 等，是**当时靶场工作区里的产物或扫描路径**，不是本仓库路径 ——
 文档引用体检把它记在 `GREEN-SNAPSHOT-2026-12-24.md` §3，别照着去仓库里找。
+56. **把"既有抖动"这句话验掉了（2026-12-24，不是猜，是在 base 上复现的）**。
+    这一轮全量测试里 `exec/test_output_limits.py` 断断续续挂 1~2 条，我每次都说"既有抖动"——
+    但那是**断言**，不是证据。所以另开一个 worktree 到本轮起点 `44d8c0f`（不动本分支），在那里跑：
+    - 单文件首跑（冷）：`1 failed, 4 passed`，**失败的就是同一条** `test_hard_limit_below_memory_limit_still_leaves_partial_raw_file`；
+    - 紧接着的单文件连跑：`5 passed`（1.2 秒，而冷跑要 11 秒）；
+    - 删掉 `__pycache__` 再跑、以及 3 个并行跑：全过 —— **不稳定复现，带明显的冷启动特征**；
+    - base 上跑**全套**：这条同样 FAILED。
+    结论（现在有证据）：**这是环境/时序抖动，不是本轮引入**；它的形状是"冷启动首跑慢 10 倍并失败、
+    热跑通过"，与 `RuntimeError: Event loop is closed` 属于同一族。
+    **顺带一个方法论坑（比这条结论有用）**：base worktree 的全套是 **15 failed / 2449 passed** ——
+    多出来那 14 条是**缺未跟踪资源**（deskb 产物、知识 JSON 等不在 git 里）造成的，与本轮无关。
+    所以**跨提交比较"全套 passed 数"是无效的**（2449 vs 3383 里大半是两边资源差异 + 本轮新增测试），
+    只应在本分支内做前后对比。
