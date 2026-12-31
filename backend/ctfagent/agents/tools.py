@@ -6753,6 +6753,14 @@ def _with_timebox_gate(ctx, fn, *, role: str = ""):
             _lt.bump(ctx.project_id, role, name, args)
         except Exception:
             pass
+        # 回合用量读数（2026-12-31）：把"这一回合的动作是谁用掉的"按 role 记一笔。
+        # 只数会动目标的动作（turn_usage.ACTION_TOOLS）；出文本由回合边界的 take_line() 负责。
+        try:
+            from ..engine import turn_usage as _tu
+
+            _tu.bump(ctx.project_id, getattr(ctx, "run_id", ""), role, name)
+        except Exception:
+            pass
         err = _timebox_cap_error(ctx, name)
         if err:
             # 被挡的调用**不落 tool_result**（没干活就不该进证据），所以这一行是

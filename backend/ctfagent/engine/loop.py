@@ -2748,6 +2748,21 @@ async def _run_turn_guarded(
             )
             # 同一处顺手把时间盒的动作计数清零：超支后"每回合只再给 1 次动作"
             # 全靠这一行；不清零就成了"整跑只给 1 次"（e2e 里实测过）。
+            # 回合用量读数（2026-12-31）：先把上一回合"动作花在谁身上"取出来，再归零。
+            # `take_line()` 自带清零；顺序反了会读到空（这个读数就永远不出现）。
+            try:
+                from ..engine import turn_usage as _turn_usage
+
+                _tu_line = _turn_usage.take_line(
+                    str(getattr(ctx_obj, "project_id", "") or ""),
+                    str(getattr(ctx_obj, "run_id", "") or ""),
+                )
+                if _tu_line:
+                    await emit(project_id, "log",
+                               {"level": "info", "message": _tu_line},
+                               run_id=getattr(ctx_obj, "run_id", None))
+            except Exception:
+                pass
             from ..agents.tools import reset_timebox_turn as _reset_tb_turn
 
             _reset_tb_turn(ctx_obj)
