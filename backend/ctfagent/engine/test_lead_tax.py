@@ -74,3 +74,38 @@ def test_many_aggregates_parent_and_children():
 def test_small_samples_print_exactly_not_zero():
     lt.bump("p", "lead", "run_cmd", {"command": "ls"})
     assert "lead 调用 1 发" in lt.lead_line("p")     # 不能印成"≈0 发"
+
+
+# ---- 工具分解与"重活"（2026-12-24） ----
+
+def test_top_tools_are_quantised_and_ordered():
+    for _ in range(23):
+        lt.bump("p", "lead", "read_file", {"path": "n.md", "offset": 1})
+    for _ in range(12):
+        lt.bump("p", "lead", "graph_add", {"title": f"t{_}"})
+    for _ in range(3):
+        lt.bump("p", "lead", "kb_search", {"q": "x"})
+    line = lt.lead_line("p")
+    assert "read_file ≈20" in line and "graph_add ≈10" in line
+    assert "kb_search" not in line          # 不到一档就不列，别把日志塞满
+
+
+def test_heavy_tools_are_counted_separately():
+    for _ in range(4):
+        lt.bump("p", "lead", "fscan_run", {"target": f"10.0.0.{_}"})
+    lt.bump("p", "lead", "interactive_session", {"action": "start"})
+    lt.bump("p", "lead", "read_file", {"path": "a"})
+    st = lt.stats("p")
+    assert st["heavy"] == 5
+    line = lt.lead_line("p")
+    assert "重活 5 发" in line and "fscan_run 4" in line
+
+
+def test_heavy_set_matches_what_lead_compact_removes():
+    """读数用的重活名单必须与 `agents.tools` 的裁剪名单一致（改了那边这里要红）。"""
+    from ctfagent.agents import tools as T
+
+    kept = set(T._LEAD_COMPACT_KEEP)
+    # build 出来的全量工具表里，不在 keep 名单里的那些就是被裁掉的
+    removed = {t for t in T.ACTION_TOOL_NAMES if t not in kept}
+    assert removed == set(lt.HEAVY_TOOLS), (removed ^ set(lt.HEAVY_TOOLS))

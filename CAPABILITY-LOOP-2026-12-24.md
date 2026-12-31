@@ -1056,3 +1056,27 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
     **没验证的**：`lead_tool_compact` 打开后能省多少 —— 本地剧本根本不调那些"本该工人干"的工具
     （`payload_probe`/`interactive_session`/`fscan_run`…），开了也看不出差别；
     真靶场上要先用这行数看"lead 的调用里有多少是那几件重活"，再决定动不动开关。**本格没改开关**。
+41. **lead 读数加"工具分解 + 重活计数"（2026-12-24 接线 + 本地真读到 top；重活分支只单测过）**。
+    §40 只给了 lead 的总量与重复率，判不了"该不该开 `lead_tool_compact`" ——
+    因为要把"重复"与"**重活**"分开：重复读笔记是读税（§28/§32 那一族），
+    而 lead 亲自去 `fscan_run` / `interactive_session` / `payload_probe` 是**岗位错配**（T-Vuls 8:1 的另一半）。
+    这一格在读数行尾部加两段：
+    - `；top read_file ≈20、write_file ≈10 …`（lead 面 top-3，计数向下取整到 10，不到一档不列）；
+    - `；重活 N 发（fscan_run 4、interactive_session 1）` —— 只在 N>0 时出现。
+    "重活"名单（`lead_tax.HEAVY_TOOLS`）不是拍脑袋定的：它是
+    **`ACTION_TOOL_NAMES` 减去 `_LEAD_COMPACT_KEEP`** 的结果，本地核对为 **9 个**：
+    `channel_request / entry_probe / fscan_run / interactive_session / lan_sweep /
+    payload_probe / relay_http / sensitive_api_probe / sweep_host`
+    （`oob_session` 不在 ACTION 名单里，所以不算；`entry_probe` 会被裁掉，所以算 ——
+    我第一版凭印象写的名单把这两个搞反了，是测试 `test_heavy_set_matches_what_lead_compact_removes`
+    当场纠正的：它直接算 `ACTION_TOOL_NAMES - _LEAD_COMPACT_KEEP` 与读数名单求对称差，必须为空）。
+    `test_lead_tax.py` 7 → **10 条**。
+    **本地真读到**（`read_tax_twice` 剧本，8.5 秒）：
+    ```
+    🛈 lead 读数：lead 调用 33 发（同参重复 27 发、≈80%）；工人 10 发（lead:工人 ≈ 3.3:1）；top read_file ≈20
+    ```
+    **本地没真触发**：`；重活 N 发（…）` 这一段 —— 这个剧本一次都不调那 9 个工具，
+    所以只由单测覆盖（`test_heavy_tools_are_counted_separately`：4 发 `fscan_run` + 1 发
+    `interactive_session` → `重活 5 发（… fscan_run 4 …）`）。**不能**说"本地验过重活计数"。
+    **`lead_tool_compact` 仍然没动**：真靶场上先看这行 —— 若 `重活` 占比高，就开；
+    若 `top` 全是 `read_file`/`note`，开它没用，该治的是读税与搬运（前几格已接线）。

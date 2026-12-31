@@ -22,14 +22,28 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import Counter
 
 _LOCK = threading.Lock()
 # project_id -> {"lead": n, "lead_repeat": n, "worker": n, "sigs": {sig: n}}
 _STATE: dict[str, dict] = {}
 
 LEAD_ROLES = frozenset({"lead", "melchior", "main", ""})   # 空角色 = 主控（e2e 里就是 lead）
+
+# `lead_tool_compact` 打开后会从 lead 面上拿掉的那些"本该工人干"的重活
+# （对应 `agents/tools.py` 的 `_LEAD_COMPACT_KEEP` 的补集）。这里单独列一份是**读数**用的，
+# 不参与裁剪；测试里会核对它与 `agents.tools` 的那份名单一致，改了那边这里会红。
+HEAVY_TOOLS = frozenset({
+    "payload_probe", "sensitive_api_probe", "interactive_session",
+    "sweep_host", "fscan_run", "lan_sweep", "channel_request", "relay_http",
+    "entry_probe",
+})
+# 注：本地核对过——`ACTION_TOOL_NAMES` 减去 `_LEAD_COMPACT_KEEP` 正好是这 9 个
+# （`oob_session` 不在 ACTION 名单里，所以不算；`entry_probe` 会被裁掉，所以算）。
+# 测试 `test_heavy_set_matches_what_lead_compact_removes` 钉住这个等式。
 QUANT = 40          # 读数里调用数向下取整到 40，避免每发都变、每发都打
 PCT_QUANT = 10      # 重复占比向下取整到 10%
+TOOL_QUANT = 10     # 工具分解里的计数向下取整到 10
 
 
 def _sig(tool: str, args) -> str:
@@ -58,10 +72,11 @@ def bump(project_id, role: str, tool: str, args) -> None:
     with _LOCK:
         st = _STATE.get(pid)
         if st is None:
-            st = {"lead": 0, "lead_repeat": 0, "worker": 0, "sigs": {}}
+            st = {"lead": 0, "lead_repeat": 0, "worker": 0, "sigs": {}, "tools": Counter()}
             _STATE[pid] = st
         if r in LEAD_ROLES:
             st["lead"] += 1
+            st["tools"][name] += 1
             seen = st["sigs"].get(sig, 0)
             if seen:
                 st["lead_repeat"] += 1
@@ -82,18 +97,23 @@ def stats(project_id) -> dict:
             "worker": int(st["worker"]),
             "repeat_pct": (100.0 * rep / lead) if lead else 0.0,
             "ratio": (lead / st["worker"]) if st["worker"] else None,
+            "tools": dict(st.get("tools") or {}),
+            "heavy": sum(int(n) for t, n in (st.get("tools") or {}).items()
+                         if t in HEAVY_TOOLS),
         }
 
 
 def stats_many(project_ids) -> dict:
     """把一组项目（父 + 所有子题）的计数合起来 —— lead 调用记在**子题**的 project_id 上，
     只读父项目会让读数永远是 0（本地第一次跑就是这么空的）。"""
-    agg = {"lead": 0, "lead_repeat": 0, "worker": 0}
+    agg = {"lead": 0, "lead_repeat": 0, "worker": 0, "heavy": 0, "tools": Counter()}
     for pid in project_ids or []:
         st = stats(pid)
         agg["lead"] += int(st["lead"])
         agg["lead_repeat"] += int(st["lead_repeat"])
         agg["worker"] += int(st["worker"])
+        agg["heavy"] += int(st.get("heavy") or 0)
+        agg["tools"].update(st.get("tools") or {})
     lead = agg["lead"]
     rep = agg["lead_repeat"]
     agg["repeat_pct"] = (100.0 * rep / lead) if lead else 0.0
@@ -117,6 +137,23 @@ def lead_line_many(project_ids) -> str:
     tail = f"；工人 {_fmt(st['worker'])} 发"
     if st["ratio"] is not None and st["worker"]:
         tail += f"（lead:工人 ≈ {st['ratio']:.1f}:1）"
+    # 工具分解：只列 lead 面 top-3，计数向下取整到 `TOOL_QUANT`（否则每发都变、每发都打）。
+    tools = Counter(st.get("tools") or {})
+    top = []
+    for name, n in tools.most_common():
+        q = int(n // TOOL_QUANT) * TOOL_QUANT
+        if q <= 0:
+            continue
+        top.append(f"{name} ≈{q}")
+        if len(top) >= 3:
+            break
+    if top:
+        tail += "；top " + "、".join(top)
+    heavy = int(st.get("heavy") or 0)
+    if heavy > 0:
+        hq = _fmt(heavy)
+        tail += f"；重活 {hq} 发（" + "、".join(
+            f"{name} {int(n)}" for name, n in tools.most_common() if name in HEAVY_TOOLS)[:80] + "）"
     return (f"🛈 lead 读数：lead 调用 {_fmt(st['lead'])} 发"
             f"（同参重复 {_fmt(st['lead_repeat'])} 发、≈{q_pct}%）{tail}")
 

@@ -382,6 +382,9 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
 ```
 
 实测一行：`🛈 lead 读数：lead 调用 33 发（同参重复 27 发、≈80%）；工人 10 发（lead:工人 ≈ 3.3:1）`。
+读数尾部还有 `；top read_file ≈20`（lead 面 top-3，计数按 10 一档）与 `；重活 N 发（…）`
+（只在 lead 亲自调那 9 个"本该工人干"的工具时出现；名单 = `ACTION_TOOL_NAMES - _LEAD_COMPACT_KEEP`）。
+这个剧本只调 `write_file`/`read_file`/`http_request`，所以 `重活` 段**本地不会出现**（只有单测覆盖）。
 读数说明：主控传空角色时算 lead；重复 = 工具 + 整份入参完全一样；数字向下取整（调用数 40、占比 10%），
 小于一档写精确值。**80% 是剧本形状**（这个剧本就是写一次再连读 8 次），只能做同形状开/关对照，别当绝对量。
 `lead_tool_compact` 本轮**没有**改；本地剧本不调那些"本该工人干"的重活，开了也测不出差别。
