@@ -78,6 +78,7 @@ python3 tools/run_postmortem.py --db <ctfagent.db> [--parent <父项目 id>]
 | §53 | 自检：§40–§52 与状态条对账 | 修正三处过期口径 |
 | §54 | `run_postmortem --check` 严格模式 | 正常库 0 / 删 lead 读数 → 1 |
 | §55 | 收束（交出去的三样 + 没做的四件） | 纯文档 |
+| §57 | `tools/session_logs.py`（会话导出的五个读数：inventory/groups/tools/progress/gaps/challenges） | `test_session_logs.py` 3 条；破 `合计：` 前缀必报红（反向验证过） |
 
 **没验证的都写在各自的 CAPABILITY 条目里**（例如：图形码"照做"按命令文本判、
 状态读数分不开"实例重建"和"我们自己 rm"、满分闸按会话生效的真靶场规模）。
