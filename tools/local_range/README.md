@@ -393,6 +393,18 @@ python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
 `pass_n` 只在预算耗尽时 +1、`attempts` 只在重开容器时 +1，所以"被打断后又拉起来"只有 run 条数看得见。
 第二十个剧本实测：读数 `起跑 ≥2 次 1 道 → 2 道`，库里三道题的 runs 分别是 3 / 4 / 1，与读数一致。
 
+第二十四个（2026-12-24）：看"满分之后还能不能打"。先拿旗、再打两发 `payload_probe`：
+
+```bash
+python3 tools/local_range/e2e_demo.py --keep --timeout 120 \
+    --script tools/local_range/scenarios/payload_after_flag.json
+```
+
+期望：`tool_result` 里 `tool=payload_probe` 的 `stdout_preview` 是
+`本题已满分，立即收工换题。不要再调用任何工具。`，且这一轮只有拿旗那一条 `http_request`。
+（补齐前它会照发最多 12 个载荷 —— 因为入口缺 `halt_if_full_score` / `gate_intent` 这两句。）
+顺带会看到 lead 读数的 `；重活 1 发（payload_probe 1）`，这是"重活"段的本地实跑。
+
 第二十三个（2026-12-24，纯读数）：看"谁在拒绝"。两发打 `10.255.255.x`（我方内网/越界闸）、
 一发打靶场 `/admin`、一发拿旗：
 

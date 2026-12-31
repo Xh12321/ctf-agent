@@ -1,0 +1,32 @@
+[
+{
+"note": "先拿旗（满分）",
+"tool": "http_request",
+"args": {
+"method": "GET",
+"url": "{target}/login?username=admin'--+-&password=x"
+}
+},
+{
+"note": "满分之后再打 payload_probe：应当被既有闸门挡回，且一个请求都不发",
+"tool": "payload_probe",
+"args": {
+"url": "{target}/login",
+"param": "q",
+"payloads": [
+"'",
+"1=1"
+]
+}
+},
+{
+"tool": "payload_probe",
+"args": {
+"url": "{target}/login",
+"param": "q",
+"payloads": [
+"1 or 1=1--"
+]
+}
+}
+]

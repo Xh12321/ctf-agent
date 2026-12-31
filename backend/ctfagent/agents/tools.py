@@ -4991,6 +4991,17 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         },
     )
     async def payload_probe(args: dict) -> dict:
+        # 2026-12-24：补齐两道**已存在**的闸门 —— 此前 payload_probe 是唯一绕过它们的有动作工具。
+        #   · `halt_if_full_score`：满分/错旗熔断后不许再打（`sensitive_api_probe`/`http_request` 都有）；
+        #   · `gate_intent`：意图暂停/纠偏时本步不执行（同上）。
+        # 这是把既有判据补齐到同一条通道上，**不是新增闸**，所以没有阈值、没有新设置项。
+        halted = halt_if_full_score(ctx)
+        if halted:
+            return halted
+        from ..engine.intent_gate import gate_intent
+        gated = await gate_intent(ctx)
+        if gated:
+            return _text(gated, is_error=True)
         url = str(args.get("url") or "").strip()
         payloads = [str(x) for x in (args.get("payloads") or []) if str(x).strip()]
         if not url or not payloads:

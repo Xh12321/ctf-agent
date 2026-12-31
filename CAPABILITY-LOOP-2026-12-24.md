@@ -1107,3 +1107,24 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
     **没验证的**：`target_denied` 这一类在本地只由单测覆盖（靶场 `/admin` 没有回 403）；
     真靶场要看的正是这个数：**目标侧拒绝很多而自家闸为 0** = 手法真的被挡；
     反过来**自家闸很多而目标侧为 0** = 模型在撞我们的范围线，该松口径或补内网线索，而不是换打法。
+43. **`payload_probe` 绕过既有闸门：补上，不新增（2026-12-24 本地真触发）**。
+    二梯队那条"`payload_probe` 绕过判据"，本地核对的是**它到底绕了哪几道闸**：
+    - `ctx.http()` 里的范围/越界/内网可达/SSRF 网关判据 —— **没绕**，它走的就是 `ctx.http`；
+    - 证据与扫旗（`EVIDENCE_TOOLS` / `FLAG_SCAN_TOOLS`）—— **没绕**，名单里本来就有它；
+    - **但工具入口那两句它没有**：`halt_if_full_score(ctx)` 与 `gate_intent(ctx)`。
+      `http_request`（`tools.py:2504`）与 `sensitive_api_probe`（`:2891`）入口都带着，
+      只有 `payload_probe`（`:4993`）没有 —— 也就是说：**满分之后、或某条意图被暂停/纠偏时，
+      它照样会连发最多 12 个载荷**。这是同一套判据没铺满，不是需要新阈值。
+    做法：把这两句按 `sensitive_api_probe` 的写法补到 `payload_probe` 入口，**不新增闸、不新增设置项、
+    不改任何阈值**；测试 `agents/test_payload_probe_gates.py` **3 条**：
+    - 满分时 `payload_probe` 返回 `FULL_SCORE_HALT` 且 **`ctx.http` 一次都没被调用**（`fired == []`）；
+    - 意图闸返回暂停文本时同样不执行；
+    - 接线锚定：三个有动作工具的入口都必须带这两句（防止以后只改一边）。
+    **本地真触发**（新剧本 `scenarios/payload_after_flag.json`：先拿旗 → 再打两发 `payload_probe`）：
+    events 里 `tool_result` 是
+    `{"tool": "payload_probe", "stdout_preview": "本题已满分，立即收工换题。不要再调用任何工具。", ...}` ——
+    满分之后的 `payload_probe` 被挡回，且没有再发请求（同一轮里只有拿旗那一条 `http_request`）。
+    **顺带把 §41 那个"本地没真触发"补上了**：这次 `payload_probe` 属于"重活"，
+    lead 读数行出现 `；重活 1 发（payload_probe 1）` —— 重活计数现在有本地实跑了。
+    **没验证的**：意图闸那一路只在单测里挡过（e2e 没有暂停态意图的场景）；
+    真靶场上 `payload_probe` 被挡的次数要靠"拒绝读数"看（它现在也会计入）。
