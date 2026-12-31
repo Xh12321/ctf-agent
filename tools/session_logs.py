@@ -263,9 +263,90 @@ def cmd_challenges(sessions: list[Session], args) -> None:
               f"{reported:>4}  {closed}")
 
 
+WRAP_MARKERS = ("遍末 wrap_up", "攻击阶段已经结束")
+
+# 只数"跑起来产生的文本"里的证据：system_note / user_text 是提示词模板，会把计数灌成噪声
+# （实测：拿模板一起数，"WAF 拦截"能数出 8062 次，全是题面复述）。
+CONTENT_KINDS = ("tool_result", "assistant_text", "thinking")
+
+EVIDENCE_PATTERNS = {
+    "读取落空": r"⛔ 不是文件",
+    "回合余量": r"⏱ 本回合只剩",
+    "动作预算被占满": r"预算已被占满|预算已被并发[^，。]{0,12}消耗|run_cmd 预算已",
+    "零工具回合": r"0 个真实工具回合|工具回合为 0|工具仍为零",
+}
+
+
+def _items(s: Session):
+    for st in s.steps:
+        for it in st.get("items") or []:
+            yield st, it
+
+
+def cmd_windows(sessions: list[Session], args) -> None:
+    """每棵树的**攻击窗口**：第一个会话开始 → 最后一次 "遍末 wrap_up" 广播。
+
+    平台只给会话 JSON 时，这一行是唯一能算出"这题实际给了多少秒"的地方
+    （coursecrack：`15:02:51 → 15:09:51` = 420 秒，与 9 面旗的题完全不匹配）。
+
+    ⚠ 局限：一棵树里跑了多遍（每遍各有一次 wrap_up）时，这里给的是**整棵树的窗口**，
+    不是单遍；要看单遍得把 wrap_up 时间序列打出来对。
+    """
+    by = defaultdict(list)
+    for s in sessions:
+        by[s.group].append(s)
+    print(f"{'group':>10} {'会话':>4} {'窗口':>9} {'结束于':>10}  wrap_up 出处")
+    rows = []
+    for g, items in by.items():
+        start = min(i.first for i in items)
+        wrap = []
+        for s in items:
+            # 有的导出让"遍末"单独成一个会话（标题就是那句广播），正文里反而没有这句话
+            if any(m in s.title for m in WRAP_MARKERS):
+                wrap.append((s.first, s.id, "title"))
+            for st, it in _items(s):
+                if it.get("kind") in ("user_text", "system_note") and any(
+                        m in (it.get("text") or "") for m in WRAP_MARKERS):
+                    ts = _ts(st.get("captured_at"))
+                    if ts:
+                        wrap.append((ts, s.id, st.get("seq")))
+        if not wrap:
+            rows.append((0.0, g, items, start, None))
+            continue
+        ts, sid, seq = max(wrap, key=lambda w: w[0])
+        rows.append((ts - start, g, items, start, (ts, sid, seq)))
+    for win, g, items, start, wrap in sorted(rows, key=lambda r: -r[0]):
+        if not wrap:
+            print(f"{str(g):>10} {len(items):>4} {'—':>9} {'没遍末':>10}  （没有 wrap_up 广播）")
+            continue
+        ts, sid, seq = wrap
+        print(f"{str(g):>10} {len(items):>4} {_hhmmss(win):>9} "
+              f"{datetime.fromtimestamp(ts).strftime('%H:%M:%S'):>10}  {sid}#{seq}")
+
+
+def cmd_evidence(sessions: list[Session], args) -> None:
+    """从**跑起来产生的文本**里数四类证据，并给出最集中的会话。"""
+    hits = {k: [] for k in EVIDENCE_PATTERNS}
+    for s in sessions:
+        for st, it in _items(s):
+            if it.get("kind") not in CONTENT_KINDS:
+                continue
+            t = it.get("text") or ""
+            for name, pat in EVIDENCE_PATTERNS.items():
+                for _ in re.finditer(pat, t):
+                    hits[name].append((s.id, st.get("seq")))
+    for name, rows in hits.items():
+        per = Counter(f"{sid}#{seq}" for sid, seq in rows)
+        top = "、".join(f"{k}×{v}" for k, v in per.most_common(3))
+        print(f"== {name}: {len(rows)} 次（涉及 {len(per)} 处）")
+        if top:
+            print(f"   最集中：{top}")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="会话事件 JSON 的只读盘点")
-    ap.add_argument("cmd", choices=["inventory", "groups", "tools", "progress", "gaps", "challenges"])
+    ap.add_argument("cmd", choices=["inventory", "groups", "tools", "progress", "gaps",
+                                    "challenges", "windows", "evidence"])
     ap.add_argument("--dir", required=True, help="放着 *.json 会话导出的目录")
     ap.add_argument("--top", type=int, default=20)
     args = ap.parse_args(argv)
@@ -277,7 +358,8 @@ def main(argv=None) -> int:
           f"（标称 {sum(s.total_steps for s in sessions)}）\n")
     {"inventory": cmd_inventory, "groups": cmd_groups, "tools": cmd_tools,
      "progress": cmd_progress, "gaps": cmd_gaps,
-     "challenges": cmd_challenges}[args.cmd](sessions, args)
+     "challenges": cmd_challenges, "windows": cmd_windows,
+     "evidence": cmd_evidence}[args.cmd](sessions, args)
     return 0
 
 

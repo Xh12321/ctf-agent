@@ -78,10 +78,11 @@ python3 tools/run_postmortem.py --db <ctfagent.db> [--parent <父项目 id>]
 | §53 | 自检：§40–§52 与状态条对账 | 修正三处过期口径 |
 | §54 | `run_postmortem --check` 严格模式 | 正常库 0 / 删 lead 读数 → 1 |
 | §55 | 收束（交出去的三样 + 没做的四件） | 纯文档 |
-| §60 | `🛈 状态读数` 补"读取落空"（`⛔ 不是文件` 次数/路径数，并进原行） | `test_state_loss*.py` 16 条；删 `miss += 1`、改前缀都会报红 |
+| §60 | `🛈 状态读数` 补"读取落空"（`⛔ 不是文件` 次数/路径数，并进原行） | `test_state_loss*.py` 16 条；删 `miss += 1`、改前缀都会报红；
+真日志严格口径 **87 次**（含模板复述 114 次） |
 | §59 | `🛈 回合用量读数`（上一回合动作按 lead/工人 分账 + 整跑零动作回合占比） | `test_turn_usage.py` 6 条；删 `ACTION_TOOLS` 过滤、关掉 turns/zero 累计都会报红 |
 | §58 | `🛈 多旗预算读数`（多旗题首遍墙钟 + 放宽为什么没生效） | `test_multiflag_budget.py` 4 条；删 `if pinned:` 必报红 |
-| §57 | `tools/session_logs.py`（会话导出的五个读数：inventory/groups/tools/progress/gaps/challenges） | `test_session_logs.py` 3 条；破 `合计：` 前缀必报红（反向验证过） |
+| §57 | `tools/session_logs.py`（会话导出的八个读数：inventory/groups/tools/progress/gaps/challenges/**windows**/**evidence**；见 `JSON-ONLY-PLAYBOOK-2026-12-31.md`） | `test_session_logs.py` 3 条；破 `合计：` 前缀必报红（反向验证过） |
 
 **没验证的都写在各自的 CAPABILITY 条目里**（例如：图形码"照做"按命令文本判、
 状态读数分不开"实例重建"和"我们自己 rm"、满分闸按会话生效的真靶场规模）。

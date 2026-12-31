@@ -90,3 +90,35 @@ def test_progress_and_challenge(tmp_path, capsys):
     gmap = session_logs._group_challenges(sessions)
     assert session_logs._challenge_of(sessions[0], gmap) == "蜜罐迷宫"
     assert session_logs._challenge_of(sessions[1], gmap) == "〔未分类〕" or "监督" in sessions[1].title
+
+
+def test_windows_and_evidence(tmp_path, capsys):
+    """窗口 = 首个会话 → 最后一次 wrap_up（coursecrack 那 420 秒就是这么算出来的）；
+    证据只数运行产生的文本，系统提示里的复述不算。"""
+    body_a = _sess("11", 900, "[ctf-agent 编排器 · 第 1 轮] ## 题目简报 SSH", [
+        _step(0, [{"kind": "user_text", "text": "题目简报 …"}]),
+        _step(1, [{"kind": "tool_result", "text": "⛔ 不是文件：/w/loot/a.md"}]),
+    ], out=10)
+    body_a["session"]["first_captured_at"] = "2026-12-31T15:02:51Z"
+    body_a["session"]["last_active_at"] = "2026-12-31T15:03:51Z"
+    body_b = _sess("12", 900, "【遍末 wrap_up｜只读收尾】攻击阶段已经结束", [
+        _step(0, [{"kind": "system_note", "text": "⛔ 不是文件：模板里的复述，不该计数"}]),
+    ], out=10)
+    body_b["session"]["first_captured_at"] = "2026-12-31T15:09:51Z"
+    body_b["session"]["last_active_at"] = "2026-12-31T15:09:55Z"
+    for name, body in (("w1.json", body_a), ("w2.json", body_b)):
+        (tmp_path / name).write_text(json.dumps(body, ensure_ascii=False))
+
+    sessions = session_logs.load(tmp_path)
+
+    class A:
+        top = 10
+
+    session_logs.cmd_windows(sessions, A())
+    out = capsys.readouterr().out
+    assert "0:07:00" in out, out            # 15:02:51 → 15:09:51 = 420 秒
+    assert "12#title" in out, out           # wrap_up 是个独立会话时也要认出来
+
+    session_logs.cmd_evidence(sessions, A())
+    out = capsys.readouterr().out
+    assert "读取落空: 1 次" in out, out      # 只有 tool_result 那条被数到，system_note 不算
