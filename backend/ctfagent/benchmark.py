@@ -3300,12 +3300,26 @@ async def autopilot_tick(parent_id: str) -> dict:
         try:
             from .engine.pass_replan import rework_line as _rework_line
 
+            # 起跑次数从 `runs` 表读（每次 run 一行，`engine/loop.py` 开头插入）。
+            # 它比"遍"细：被打断后又拉起来不会动 pass_n / attempts，只有 run 条数看得见。
+            _runs_map: dict[str, int] = {}
+            try:
+                _ids = [s["id"] for s in scope]
+                if _ids:
+                    _ph = ",".join("?" for _ in _ids)
+                    for _r in await db.fetchall(
+                        f"SELECT project_id, COUNT(*) AS n FROM runs WHERE project_id IN ({_ph}) "
+                        f"GROUP BY project_id", tuple(_ids)):
+                        _runs_map[str(_r["project_id"])] = int(_r["n"] or 0)
+            except Exception:
+                _runs_map = {}
             _rw_rows = [{
                 "id": s["id"],
                 "flags": int(progress.get(s["id"], 0) or 0),
                 "attempts": coverage_attempt_count(_cfg(s)),
                 # "跑过几遍"看 hunt.pass_n（attempts 只在重开容器时 +1，不等于遍数）
                 "pass_n": int((_pass_info(s).get("hunt") or {}).get("pass_n") or 1),
+                "runs": int(_runs_map.get(s["id"], 0) or 0),
                 "turn": (((_cfg(s) or {}).get("hunt") or {}).get("turn")
                          if isinstance((_cfg(s) or {}).get("hunt"), dict) else 0),
                 "elapsed_sec": _pass_used_sec(s),

@@ -452,3 +452,31 @@ def test_pass_end_wiring_anchor():
     src = (pathlib.Path(__file__).resolve().parents[1] / "benchmark.py").read_text(encoding="utf-8")
     assert "from .engine.pass_replan import pass_end_line as _pass_end_line" in src
     assert '"reason": str(_cfg(s).get("completion_reason") or ""),' in src
+
+
+# ---- 起跑次数（2026-12-24）：比"遍"更细的那把尺子 ----
+
+def test_rework_counts_relaunched_from_runs_table():
+    rows = [
+        {"id": "a", "flags": 0, "attempts": 1, "pass_n": 1, "turn": 2, "runs": 3},
+        {"id": "b", "flags": 0, "attempts": 1, "pass_n": 1, "turn": 2, "runs": 1},
+        {"id": "c", "flags": 1, "attempts": 1, "pass_n": 1, "turn": 2, "runs": 5},
+    ]
+    st = pr.rework_stats(rows)
+    assert st["relaunched"] == 1       # 只有 0 旗的题算
+    assert st["rerun"] == 0            # 起跑 3 次但还在第一遍：不是"跑过第二遍"
+    line = pr.rework_line(rows)
+    assert "起跑 ≥2 次 1 道" in line
+
+
+def test_rework_line_omits_relaunch_clause_when_unknown():
+    line = pr.rework_line([{"id": "a", "flags": 0, "attempts": 1, "pass_n": 1, "turn": 1}])
+    assert "起跑 ≥2 次" not in line     # 没数据就不写，别写成 0
+
+
+def test_runs_table_wiring_anchor():
+    import pathlib
+
+    src = (pathlib.Path(__file__).resolve().parents[1] / "benchmark.py").read_text(encoding="utf-8")
+    assert "FROM runs WHERE project_id IN" in src
+    assert '"runs": int(_runs_map.get(s["id"], 0) or 0),' in src

@@ -318,9 +318,12 @@ def rework_stats(rows) -> dict:
       （`loop.py:3398` 只在 `hard_restart` 时 bump）。本地实测：三道题已经 `第 2 遍 3`，
       `attempts` 仍然全是 1。所以"跑过几遍"只能看 `hunt.pass_n`；
     - `turned`：0 旗且**本遍拿到回合**（`hunt.turn > 0`）的有几道 —— 起跑了不代表真跑过；
-    - `starved`：0 旗、跑过、预算用 <30% 的有几道（与 `reserve_ids` 同一判据）。
+    - `starved`：0 旗、跑过、预算用 <30% 的有几道（与 `reserve_ids` 同一判据）；
+    - `relaunched`：0 旗且**起跑 ≥2 次**（`runs` 表里这个项目有 ≥2 条 run）的有几道。
+      它比"遍"更细：`pass_n` 只在预算耗尽时才 +1，而"被中途打断（让槽/崩溃/零动作）后又拉起来"
+      完全不动 `pass_n`、也不动 `attempts` —— 只有 run 条数能看见。
     """
-    zero = rerun = turned = starved = 0
+    zero = rerun = turned = starved = relaunched = 0
     for row in rows or []:
         if not isinstance(row, dict):
             continue
@@ -347,7 +350,14 @@ def rework_stats(rows) -> dict:
         budget = _num(row.get("budget_sec")) or 0.0
         if attempts > 0 and (used is None or budget <= 0 or used < LOW_RATIO * budget):
             starved += 1
-    return {"zero": zero, "rerun": rerun, "turned": turned, "starved": starved}
+        try:
+            runs_n = int(row.get("runs") or 0)
+        except (TypeError, ValueError):
+            runs_n = 0
+        if runs_n >= 2:
+            relaunched += 1
+    return {"zero": zero, "rerun": rerun, "turned": turned, "starved": starved,
+            "relaunched": relaunched}
 
 
 def rework_line(rows) -> str:
@@ -355,8 +365,13 @@ def rework_line(rows) -> str:
     st = rework_stats(rows)
     if not st["zero"]:
         return ""
-    return (f"🛈 0 旗题读数：{st['zero']} 道（跑过 ≥2 遍 {st['rerun']} 道、"
-            f"本遍拿到回合 {st['turned']} 道、预算用 <30% {st['starved']} 道）")
+    line = (f"🛈 0 旗题读数：{st['zero']} 道（跑过 ≥2 遍 {st['rerun']} 道、"
+            f"本遍拿到回合 {st['turned']} 道、预算用 <30% {st['starved']} 道")
+    if st.get("relaunched"):
+        # 起跑次数来自 `runs` 表（每次 run 一行）：它比"遍"更细，管的是
+        # "被中途打断的题有没有再被拉起来" —— `pass_n` 只在预算耗尽时才动，看不到这种情况。
+        line += f"、起跑 ≥2 次 {st['relaunched']} 道"
+    return line + "）"
 
 
 def pass_line(cand_rows, ex_rows, *, budget_sec=0, any_fresh: bool = False,
