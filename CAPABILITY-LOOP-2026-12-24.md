@@ -1399,3 +1399,24 @@ token 不受影响（会话级合计仍准），所以 `tok/旗` 这类比值是
     完全认不出来——如果没有这条测试，本轮所有"进度"读数都会静默为空。
     **没验证的**：`challenges` 的题名归类是**关键词匹配**，同 `group_id` 里混着多道题的题面时会误判
     （hideonbush2 里就发生了），所以那篇复盘刻意没给"每题各花多久"。
+
+58. **`🛈 多旗预算读数`（读数，不改时钟，2026-12-31）**。
+    起因是 coursecrack 那轮：**一道题 9 面旗**，编排器在 `15:09:51` 广播遍末 wrap_up，
+    攻击窗口只有 **420 秒**（`15:02:51 + 7:00`），而工人们的回合倒计时还剩 1714 秒。
+    代码里本来有放宽（`flag_count>=3` → `benchmark_multiflag_hard_stop_sec`，默认 1800），
+    但它有两条**静默失效**路径：`template_clocks.runtime_hard_stop_sec` 被钉死就跳过；放宽配成 0 就等于没有。
+    两条都不留痕——日志只写「本猎第 1 遍，墙钟硬停 7 分钟」，复盘看不出这是多旗题。
+    - **加了什么**：`engine/multiflag_budget.plan()/line()`（纯函数）＋ loop 里 emit 一行
+      `🛈 多旗预算读数：本题 **9 面旗**，第 1 遍墙钟 **7 分钟**（420 秒）；多旗放宽 1800 秒 **没生效**：
+      这一遍的墙钟被模板时钟钉死…`；`bench_report.READING_PREFIXES` 收进复盘「对账读数」。
+    - **不改跑法**：判据从 loop 原样搬进 `plan()`，`test_equivalence_table` 用 8 组例子逐条对齐旧逻辑；
+      不满足 → 这行就是 bug 报告。
+    - **本地怎么验的**：`backend/ctfagent/test_multiflag_budget.py` 4 条全绿；
+      **反向验证两次**——删掉 `if pinned:` 那一支 → `test_pinned_keeps_clock` + `test_equivalence_table` 报红；
+      把 `🛈 多旗预算读数：` 改一个字 → `test_line_prefix_and_reasons` 报红；还原即绿。
+      另外用真参数跑了一次（`9 旗 / 420 秒 / 放宽 1800 / 钉死`），打出的就是上面那行。
+    - **连带改了一条老断言**：`test_addr_migration_and_budget::test_multiflag_budget_applied_in_loop`
+      原来 grep 源码里的 `_nf >= 3`，判据搬家后改成 grep `multiflag_plan(... pinned=bool(_pinned))`
+      —— 它盯的"3 旗题预算接上了没有"这件事没变。
+    - **没验证的**：真跑里这行**会不会如期出现**（要等下一轮带 3 旗以上题目的平台跑）；
+      也**没**去动时钟本身（用户口径：只加读数、不加闸）。

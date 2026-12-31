@@ -148,4 +148,7 @@ def test_multiflag_budget_applied_in_loop():
     seg = seg[: seg.index("cap_txt = format_duration_zh(runtime_hard)")]
     assert "benchmark_multiflag_hard_stop_sec" in seg, "3 旗题预算没接上"
     assert "_pinned" in seg, "没保护模板时钟显式指定"
-    assert "_nf >= 3" in seg
+    # 2026-12-31：判据搬进 engine/multiflag_budget.plan()（只出读数、不改跑法），
+    # 等价性由 test_multiflag_budget.py::test_equivalence_table 逐例锁住。
+    assert "multiflag_plan(" in seg and "pinned=bool(_pinned)" in seg, \
+        "3 旗题预算没接上（判据应经 multiflag_budget.plan）"

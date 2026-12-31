@@ -81,6 +81,7 @@ from .hunt_clock import (
     workspace_has_fresh_artifact,
 )
 from .hunt_resume import cancel_project_status, forget_resume, remember_resume
+from .multiflag_budget import line as multiflag_line, plan as multiflag_plan
 from .scheduler import RunManager
 from .critic import CriticBackground as _CriticBackground
 from .supervise import (
@@ -3950,13 +3951,18 @@ async def run_project_loop(manager: RunManager, project_id: str) -> None:
             except (TypeError, ValueError):
                 _nf = 0
             _pinned = isinstance(_clocks, dict) and _clocks.get("runtime_hard_stop_sec") is not None
-            if _nf >= 3 and not _pinned:
-                try:
-                    _multi = max(0, int(getattr(settings, "benchmark_multiflag_hard_stop_sec", 30 * 60) or 0))
-                except (TypeError, ValueError):
-                    _multi = 30 * 60
-                if _multi > runtime_hard:
-                    runtime_hard = _multi
+            try:
+                _multi = max(0, int(getattr(settings, "benchmark_multiflag_hard_stop_sec", 30 * 60) or 0))
+            except (TypeError, ValueError):
+                _multi = 30 * 60
+            # 逐字等价的判据搬进 multiflag_budget.plan()，为的是能离线锁住"只出读数、不改跑法"。
+            _mf = multiflag_plan(flag_count=_nf, runtime_hard=runtime_hard,
+                                 multiflag_sec=_multi, pinned=bool(_pinned))
+            runtime_hard = int(_mf["final"])
+            _mf_line = multiflag_line(_mf)
+            if _mf_line:
+                await emit(project_id, "log",
+                           {"level": "info", "message": _mf_line}, run_id=rid)
         cap_txt = format_duration_zh(runtime_hard)
         if ctf_clocks:
             await emit(
