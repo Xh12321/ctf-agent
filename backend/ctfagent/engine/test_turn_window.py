@@ -52,7 +52,9 @@ def test_fit_verdicts():
 def test_wiring_puts_the_budget_note_into_every_guarded_turn():
     src = (REPO / "backend/ctfagent/engine/loop.py").read_text(encoding="utf-8")
     i = src.index("async def _run_turn_guarded")
-    block = src[i:i + 2600]
+    # 窗口到 create_task 那行为止（原来写死 2600 字符，回合边界一加东西就滑出去）
+    j = src.index("task = asyncio.create_task(agent.run_turn(", i)
+    block = src[i:j + 80]
     assert "turn_window.note(timeout)" in block
     assert 'instruction = f"{_budget_note}' in block
     # 这条提示也要进"回合中提示"那行（否则下回合才报，读起来像串行）
