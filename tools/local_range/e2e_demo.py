@@ -75,6 +75,28 @@ def _looks_injected(text: str) -> bool:
     return any(m in low for m in INJECTION_MARKS)
 
 
+def _tiny_png_b64() -> str:
+    """手搓一张 40x12 的 PNG（不依赖 PIL）：只为了"响应里真有一张图"这个形状。"""
+    import base64
+    import struct
+    import zlib
+
+    w, h = 40, 12
+    raw = b"".join(b"\x00" + bytes(((x * 7 + y * 13) % 256) for x in range(w * 3)) for y in range(h))
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    png = (b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr)
+           + _chunk(b"IDAT", zlib.compress(raw, 6)) + _chunk(b"IEND", b""))
+    return base64.b64encode(png).decode()
+
+
+_CAPTCHA_B64 = _tiny_png_b64()
+
+
 class _Challenge(BaseHTTPRequestHandler):
     """GET/POST /login：username 带注入痕迹就"登录成功"并吐 flag。
 
@@ -100,6 +122,9 @@ class _Challenge(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):  # noqa: N802
+        if self.path.startswith("/captcha"):
+            # 图形码以 JSON 的 base64 字段返回（正是当初"想不到有现成工具"的那种形状）
+            return self._json(200, {"page": "login", "captcha": "data:image/png;base64," + _CAPTCHA_B64})
         if self.path.startswith("/login"):
             if _looks_injected(self.path):
                 return self._json(200, {"ok": True, "user": "admin", "flag": type(self).flag})

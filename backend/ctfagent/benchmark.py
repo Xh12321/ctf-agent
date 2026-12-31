@@ -3279,6 +3279,18 @@ async def autopilot_tick(parent_id: str) -> dict:
                                        {"level": "info", "message": _ps})
         except Exception:
             pass
+        # 图形码读数（2026-12-24）：出现几次、有几次照做、有几次手搓。
+        try:
+            from .engine.captcha_tax import line as _cap_line
+
+            _cap_reading = _cap_line([(parent or {}).get("id") or ""] + [s["id"] for s in subs])
+            if _cap_reading and _replan_note((parent or {}).get("id") or "", _cap_reading):
+                from .events import emit as _emit_cap
+
+                await _emit_cap((parent or {}).get("id") or "", "log",
+                                {"level": "info", "message": _cap_reading})
+        except Exception:
+            pass
         # 状态读数（2026-12-24）：工作区"读到过的文件后来不见了" = 实例/工作区被重建的最硬信号。
         # 提示文本本身节流（同一项目 30 分钟只说一次），这里给的是**累计量**，用来判要不要做显式快照。
         try:

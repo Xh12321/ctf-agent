@@ -1987,6 +1987,12 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         if gated:
             return _text(gated, is_error=True)
         command = args.get("command", "")
+        try:
+            from ..engine import captcha_tax as _ct2
+
+            _ct2.note_command(ctx.project_id, command)
+        except Exception:
+            pass
         # 反作弊/防偏航（P67）：与 interactive_session start/send 共用同一硬闸。
         denied = _p67_command_error(command)
         if denied:
@@ -2694,6 +2700,10 @@ def build_ctfagent_tools(ctx: AgentContext, *, role: str = "") -> list:
         try:
             from ..engine import captcha_hint as _ch
 
+            if _ch.looks_like_captcha(res.get("body") or "", res.get("headers")):
+                from ..engine import captcha_tax as _ct
+
+                _ct.note_seen(ctx.project_id)
             _cap_note = _ch.note(res.get("body") or "", res.get("headers"))
             if _cap_note:
                 body = body + _tool_hint(ctx, "captcha-hint", _cap_note)
