@@ -127,7 +127,12 @@ def _scoreboard_four_lines(_msgs, keep):
     md = BR.render(BR.collect(db, pid))
     found = [ln for ln in md.splitlines() if ln.startswith("- ") and "：" in ln]
     got = [k for k in ("拒绝", "状态", "图形码", "lead") if f"- {k}：" in md]
-    return len(got) >= 3, f"对账节读到 {len(got)} 行（{'、'.join(got) or '无'}；{len(found)} 条明细）"
+    # 这四条在 `all_readings.json` 里是**刻意都撞出来的**；少任一条 = 那一行读数改坏了。
+    missing = [k for k in ("拒绝", "状态", "图形码", "lead") if k not in got]
+    if missing:
+        return False, (f"对账节少了 {'、'.join(missing)}（读到 {'、'.join(got) or '无'}；"
+                       f"{len(found)} 条明细）—— 多半是那行读数的前缀被改了")
+    return True, f"对账节四行齐全（{len(found)} 条明细）"
 
 
 def _gate_diag(msgs, _keep):
@@ -169,6 +174,46 @@ def _post_score_row(_msgs, keep):
     return False, "对账节里没有「满分后」行（这轮满分之后没有动作调用，或没到满分）"
 
 
+def _postmortem_steps(_msgs, keep):
+    """`tools/run_postmortem.py` 能不能把这轮的六步读出来，且顺序对。
+
+    为什么要这一条：读数的**格式**是判读表的前提。谁改了某个 `🛈` 行的措辞，
+    复盘工具会静默少一步 —— 那不报错，只会让人以为"这一轮没有异常"。
+    """
+    import contextlib
+    import importlib.util
+    import io
+
+    spec = importlib.util.spec_from_file_location("_postmortem", REPO / "tools/run_postmortem.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = mod.main(["--db", str(keep / "data/ctfagent.db")])
+    out = buf.getvalue()
+    if rc != 0:
+        return False, f"退出码 {rc}：{out.strip().splitlines()[-1] if out.strip() else '（无输出）'}"
+    marks = ["① 这轮到底跑满过没有", "② 有没有题根本没被轮到", "③ 0 旗题回来了吗",
+             "④ 钱花在哪", "⑤ 提示接住了没有", "⑥ 最后才看分数"]
+    missing = [m for m in marks if m not in out]
+    if missing:
+        return False, f"少了几步：{'、'.join(m.split()[0] + ' ' + m.split()[1] for m in missing)}"
+    order = [out.index(m) for m in marks]
+    if order != sorted(order):
+        return False, "六步顺序乱了（前提性故障必须印在分数之前）"
+    # 只验"六步都在"还不够：还要确认它**真读到了数据**（不是空跑）。
+    # 这一条才挡得住"某行读数改了措辞、复盘工具静默少一步"。
+    data_rows = [k for k in ("拒绝：", "状态：", "图形码：", "lead：", "满分后：", "遍末：", "遍次：")
+                 if k in out]
+    if "lead：" not in out:
+        return False, "复盘工具没读到 lead 读数（那行的前缀可能被改了）"
+    if len(data_rows) < 2:
+        return False, f"六步都在但几乎没读到数据（只认出 {data_rows or '无'}）—— 某行读数的措辞可能改了"
+    if "合计：" not in out:
+        return False, "没读到分数合计（⑥ 那段是空的）"
+    return True, f"六步齐全、顺序对，读到 {len(data_rows)} 行数据（{len(out.splitlines())} 行输出）"
+
+
 CASES = [
     ("① 拒绝读数", "scope_block.json", [
         ("自家闸 > 0", _deny_guard_gt_zero),
@@ -190,6 +235,7 @@ CASES = [
     ]),
     ("⑤ 对账表", "all_readings.json", [
         ("复盘表里至少三行读数", _scoreboard_four_lines),
+        ("复盘工具六步齐全且有序", _postmortem_steps),
     ]),
 ]
 

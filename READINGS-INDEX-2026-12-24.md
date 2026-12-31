@@ -14,6 +14,10 @@ bash tools/local_range/verify_readings.sh 图形码      # 只跑名字匹配的
 `✅ 六行读数接线全绿` = 这几行读数没坏；**失败就是接线坏了，不是机制变了**。
 （明细见 `tools/local_range/README.md` 第 28/29 条。）
 
+它现在还兼一份**回归**：⑤ 那组要求复盘表四行读数齐全、
+且 `tools/run_postmortem.py` 能真读到它们 —— 谁改了某行读数的前缀，这里会立刻报红
+（反向验证过：把 `🛈 lead 读数：` 改成 `🛈 lead 阅读：` 必报错）。
+
 ## 0.5 跑完一轮，一条命令出复盘
 
 ```bash
