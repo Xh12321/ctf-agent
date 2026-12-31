@@ -30,14 +30,26 @@ def test_prefix_and_take_clears():
     assert txt.startswith("🛈 回合用量读数："), txt
     assert "3 发动作" in txt and "lead 1" in txt and "工人 2" in txt, txt
     assert "run_cmd 2" in txt and "http_request 1" in txt, txt
-    # 取一次就清零：同一回合不会被打两遍
-    assert tu.take_line(PID, RID) == ""
+    # 取一次就清零：同一回合不会被打两遍（第二次读的是"下一回合"，且它是零动作）
+    again = tu.take_line(PID, RID)
+    assert "3 发动作" not in again and "纯文本回合" in again, again
 
 
 def test_worker_only_turn_is_called_out():
     tu.bump(PID, RID, "web-exploit", "run_cmd")
     txt = tu.line(PID, RID)
     assert "全是工人发的" in txt, txt
+
+
+def test_zero_action_turn_is_reported():
+    tu.bump(PID, RID, "lead", "run_cmd")
+    assert "1 发动作" in tu.take_line(PID, RID)
+    # 下一回合一个动作都没有：这也要报，否则"纯文本回合"永远看不见
+    txt = tu.take_line(PID, RID)
+    assert "0 发动作" in txt and "纯文本回合" in txt, txt
+    # 攒到第二回合以后，带上整跑的零动作占比
+    txt2 = tu.take_line(PID, RID)
+    assert "零动作" in txt2 and "%" in txt2, txt2
 
 
 def test_run_isolation():

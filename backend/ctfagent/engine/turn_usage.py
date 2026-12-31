@@ -60,8 +60,10 @@ def bump(project_id, run_id, role, tool) -> None:
             return
         k = _key(project_id, run_id)
         with _LOCK:
-            rec = _STATE.setdefault(k, {"n": 0, "by_side": Counter(), "by_tool": Counter()})
+            rec = _STATE.setdefault(k, {"n": 0, "by_side": Counter(), "by_tool": Counter(),
+                                       "turns": 0, "zero": 0, "seen": False})
             rec["n"] += 1
+            rec["seen"] = True
             rec["by_side"][_side(role)] += 1
             rec["by_tool"][str(tool)] += 1
     except Exception:
@@ -74,15 +76,25 @@ def stats(project_id, run_id) -> dict:
         return {"n": int(rec.get("n") or 0),
                 "lead": int((rec.get("by_side") or {}).get("lead", 0)),
                 "worker": int((rec.get("by_side") or {}).get("工人", 0)),
-                "tools": dict(rec.get("by_tool") or {})}
+                "tools": dict(rec.get("by_tool") or {}),
+                "turns": int(rec.get("turns") or 0),
+                "zero": int(rec.get("zero") or 0),
+                "seen": bool(rec.get("seen"))}
 
 
 def line(project_id, run_id) -> str:
-    """上一回合的分账。一发动作都没有就返回空串（"没发生"不刷日志）。"""
+    """上一回合的分账。一个回合都还没走完就返回空串（"没发生"不刷日志）。"""
     st = stats(project_id, run_id)
-    n = st["n"]
-    if n <= 0:
+    if not st["seen"]:
         return ""
+    n = st["n"]
+    tail = ""
+    if st["turns"] >= 2 and st["zero"]:
+        tail = (f"本跑至今 {st['turns'] + 1} 个回合里 **{st['zero']} 个零动作**"
+                f"（{round(100.0 * st['zero'] / (st['turns'] + 1))}%）—— "
+                "纯文本回合不碰目标，攒多了就是「方案写得很漂亮、一发没发」。")
+    if n <= 0:
+        return "🛈 回合用量读数：上一回合 **0 发动作**（纯文本回合）。" + tail
     tools = "、".join(f"{k} {v}" for k, v in
                      sorted(st["tools"].items(), key=lambda kv: -kv[1])[:4])
     head = (f"🛈 回合用量读数：上一回合 **{n} 发动作**"
@@ -90,27 +102,50 @@ def line(project_id, run_id) -> str:
     if tools:
         head += f"：{tools}"
     if st["worker"] and st["lead"] == 0:
-        return (head + " —— 这一回合的动作**全是工人发的**，lead 一次没上手；"
-                "动作预算按「这一路」合算时，工人先到先得会把 lead 的收手动作挤到下一回合。")
-    if st["worker"] > st["lead"]:
-        return (head + " —— 工人过了半；若收旗那一步排在「下一回合第一发」，"
-                "就要先看这里的额度是不是被侦察吃掉了。")
-    return head + "。"
+        head += (" —— 这一回合的动作**全是工人发的**，lead 一次没上手；"
+                 "动作预算按「这一路」合算时，工人先到先得会把 lead 的收手动作挤到下一回合。")
+    elif st["worker"] > st["lead"]:
+        head += (" —— 工人过了半；若收旗那一步排在「下一回合第一发」，"
+                 "就要先看这里的额度是不是被侦察吃掉了。")
+    else:
+        head += "。"
+    return head + tail
 
 
 def take_line(project_id, run_id) -> str:
-    """取上一回合的分账并清零（回合边界调用一次）。"""
+    """取上一回合的分账并清零（回合边界调用一次）。
+
+    顺带把"这一回合是不是零动作"记进本跑的累计（`turns`/`zero`）——
+    清零前必须先记，否则永远数不到。
+    """
     out = line(project_id, run_id)
-    reset(project_id, run_id)
+    k = _key(project_id, run_id)
+    with _LOCK:
+        rec = _STATE.get(k)
+        if rec is not None and rec.get("seen"):
+            rec["turns"] = int(rec.get("turns") or 0) + 1
+            if int(rec.get("n") or 0) <= 0:
+                rec["zero"] = int(rec.get("zero") or 0) + 1
+    reset(project_id, run_id, keep_turns=True)
     return out
 
 
-def reset(project_id=None, run_id=None) -> None:
+def reset(project_id=None, run_id=None, *, keep_turns: bool = False) -> None:
+    """清零。`keep_turns=True` 时只清本回合的动作，保留整跑的 `turns`/`zero` 累计。"""
     with _LOCK:
         if project_id is None:
             _STATE.clear()
             return
-        _STATE.pop(_key(project_id, run_id), None)
+        k = _key(project_id, run_id)
+        rec = _STATE.get(k)
+        if rec is None:
+            return
+        if keep_turns and (rec.get("turns") or rec.get("zero")):
+            _STATE[k] = {"n": 0, "by_side": Counter(), "by_tool": Counter(),
+                         "turns": int(rec.get("turns") or 0),
+                         "zero": int(rec.get("zero") or 0), "seen": True}
+        else:
+            _STATE.pop(k, None)
 
 
 __all__ = ["ACTION_TOOLS", "bump", "stats", "line", "take_line", "reset"]
