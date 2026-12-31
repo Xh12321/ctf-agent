@@ -21,6 +21,15 @@ PYTHONPATH=/tmp/pylibs python3 tools/notecheck.py
 | 僵尸救援 | `benchmark.py` 里 `sweep(..., revive=True)` | 改成 `revive=False` → 回到"只报不救" |
 | 时间盒硬闸 | `engine/timebox_cap.py` 的 `ACTIONS_PER_TURN` | 调大（如 99）= 事实上关闭 |
 
+## 0.4 跑完先跑这一条（按 §1.5 顺序出全部读数 + 分支）
+
+```bash
+python3 tools/run_postmortem.py --db <ctfagent.db> [--parent <父项目 id>]
+```
+
+只读编排：① 遍末/遍次 → ② 候选 → ③ 0 旗题 → ④ 对账（含 `满分后`）→ ⑤ 机制 → ⑥ 分数，
+每步给出"这一轮的实际值 + 该走哪个分支"。下面是它的数据来源与原始读数。
+
 ## 0.5 机制读数（跑完一条命令，别手抠）
 
 ```bash
