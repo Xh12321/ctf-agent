@@ -2393,14 +2393,20 @@ def schedule_fill_ids(
     difficulty_first: bool = False,
     scored: bool | None = None,
     reserve_ids: set[str] | list[str] | None = None,
+    slots_free: int | None = None,
 ) -> list[str]:
     """空槽填充顺序：覆盖期只开未真正跑过的题号；覆盖完先续啃再 0 flag 回头。
 
     `reserve_ids`（2026-12-24，"回捞名额"的第二半）：这些题是"0 旗、已经跑过"的，
     覆盖期本来会被这里**再过滤一次**（`never`/`fresh` 都要求 attempts<=0），于是
-    `include_in_autopilot` 放进候选也白搭。现在它们排在**覆盖队列之后**：
-    没跑过的题先把槽占满，剩下的槽才给回捞 —— 这就是"每遍至少给 0 旗题留 1 个槽"，
-    而并发上限、跨池配比、桶结构都没动。
+    `include_in_autopilot` 放进候选也白搭。位置按 `slots_free` 决定：
+
+    - `slots_free >= 2`：每个回捞名额排在第 1 个覆盖题**之后**（`[f1, reserved, f2, ...]`）——
+      这就是"每遍至少给 0 旗题留 1 个槽"，但**绝不牺牲最后一个空槽**（覆盖永远先拿到一个）；
+    - `slots_free <= 1`（含未知）：接在覆盖队列**最后** —— 只有一个槽时那个槽必须给没跑过的题。
+
+    这个分档是量出来的：一开始一律接在最后，结果 2 槽 + 多道新题时回捞**永远排不上**
+    （A/B 实测 `回捞` 出现 0 次），等于名额白设。并发上限、跨池配比、桶结构仍然没动。
 
     real_attempts 缺省时等同 attempts。短会话应传入更小的 real_attempts，
     这样从未真正跑过的 0 分题在覆盖期仍算 fresh，覆盖完排在已尝试的 0 分题前面。
@@ -2506,7 +2512,11 @@ def schedule_fill_ids(
         if not extra:
             return [s["id"] for s in base]
         extra.sort(key=_zeros_key)
-        return [s["id"] for s in base] + [s["id"] for s in extra]
+        head = [s["id"] for s in base]
+        if slots_free is not None and int(slots_free) >= 2 and head:
+            # 空槽够用：第一个留给覆盖，第二个起给回捞；剩余覆盖题仍在后面，不会被饿死
+            return head[:1] + [s["id"] for s in extra] + head[1:]
+        return head + [s["id"] for s in extra]
 
     if any_fresh:
         # 从未 launch 的题优先占槽：短会话幽灵（attempts>0 但 real==0）不得挤掉未开过的题。
@@ -3441,7 +3451,9 @@ async def autopilot_tick(parent_id: str) -> dict:
         scores=score_map,
         difficulty_first=bool(getattr(settings, "benchmark_difficulty_first", True)),
         # 回捞名额的第二半（2026-12-24）：光进候选不够，这里还得让它们排进开单队列。
+        # `slots_free` 决定位置：≥2 个空槽才让回捞插到一个覆盖题后面，只剩 1 个槽时覆盖优先。
         reserve_ids=_reserve_set,
+        slots_free=int(slots),
     )
     for sid in ordered:
         if len(started) >= slots:

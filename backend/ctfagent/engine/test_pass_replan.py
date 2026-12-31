@@ -480,3 +480,31 @@ def test_runs_table_wiring_anchor():
     src = (pathlib.Path(__file__).resolve().parents[1] / "benchmark.py").read_text(encoding="utf-8")
     assert "FROM runs WHERE project_id IN" in src
     assert '"runs": int(_runs_map.get(s["id"], 0) or 0),' in src
+
+
+def test_reserve_takes_second_slot_when_two_are_free():
+    """2 个空槽：第 1 个给没跑过的，第 2 个给回捞（"每遍至少留 1 个槽"的真意）。"""
+    from ctfagent import benchmark as bmk
+
+    pool = [_p("f1"), _p("f2"), _p("f3"), _p("old")]
+    order = bmk.schedule_fill_ids(
+        pool, started=set(), running=set(),
+        attempts={"f1": 0, "f2": 0, "f3": 0, "old": 1},
+        progress={"f1": 0, "f2": 0, "f3": 0, "old": 0},
+        any_fresh=True, reserve_ids={"old"}, slots_free=2,
+    )
+    assert order[1] == "old" and order[0] != "old"
+    assert len(order) == 4                 # 覆盖题一道都没丢，只是往后排
+
+
+def test_reserve_stays_last_when_only_one_slot_free():
+    from ctfagent import benchmark as bmk
+
+    pool = [_p("f1"), _p("f2"), _p("old")]
+    order = bmk.schedule_fill_ids(
+        pool, started=set(), running=set(),
+        attempts={"f1": 0, "f2": 0, "old": 1},
+        progress={"f1": 0, "f2": 0, "old": 0},
+        any_fresh=True, reserve_ids={"old"}, slots_free=1,
+    )
+    assert order[-1] == "old"              # 只剩一个槽：必须给没跑过的题

@@ -378,6 +378,24 @@ python3 tools/local_range/e2e_demo.py --keep --no-start-all --challenges 3 --tim
 `pass_n` 只在预算耗尽时 +1、`attempts` 只在重开容器时 +1，所以"被打断后又拉起来"只有 run 条数看得见。
 第二十个剧本实测：读数 `起跑 ≥2 次 1 道 → 2 道`，库里三道题的 runs 分别是 3 / 4 / 1，与读数一致。
 
+第二十一个（2026-12-24）：**回捞名额的 A/B**。同一个形状跑两遍，只差 `CTF_AGENT_BENCHMARK_REPLAN_RESERVE`：
+
+```bash
+for RES in 1 0; do
+  CTF_AGENT_BENCHMARK_REPLAN_RESERVE=$RES CTF_AGENT_LOOP_MAX_TURNS=2 \
+  CTF_AGENT_RUNTIME_HARD_STOP_SEC=600 CTF_AGENT_BENCHMARK_MIN_HUNT_SEC=0 \
+  CTF_AGENT_BENCHMARK_MAX_CONCURRENCY=2 CTF_AGENT_BENCHMARK_SCENE_SLOTS=2 \
+  CTF_AGENT_BENCHMARK_TOTAL_SLOTS=2 \
+  python3 tools/local_range/e2e_demo.py --keep --no-start-all --challenges 3 --timeout 100 \
+      --script tools/local_range/scenarios/target_noise.json
+done
+```
+
+比三样：`回捞` 出现次数（2 vs 0）、`未进候选 …（等覆盖完 …）` 的时刻有没有被填上、
+以及 `runs` 表里 0 旗题的起跑条数（**8 vs 7**，01 是 4 vs 3）。
+注意：**每臂只跑一次**，只能当方向性信号；这个形状下 `跑过 ≥2 遍` 两臂都还是 0（都是 `turn_cap` 收场）。
+预算要设大（600 秒）—— 门槛是"本遍预算用 <30%"，120 秒预算时老题都用了 87%/38%，名额会（正确地）不选它们。
+
 第二十个（2026-12-24）：**把第二遍逼出来**。第二遍只在 `runtime_cap` 之后才存在，所以把预算调到 40 秒，
 再用一个"只碰靶面、永不拿旗"的剧本（60 发 `GET {target}/`）：
 
